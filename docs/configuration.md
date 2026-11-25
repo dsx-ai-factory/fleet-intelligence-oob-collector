@@ -21,20 +21,20 @@ inventory:
       name: node-01
       address: 192.0.2.10
       mac: "00:11:22:33:44:55"
-      credentialsProfile: bmc
+      credentialsProfile: compute
       labels:
         rack: rack-12
     - kind: nvswitch
       name: switch-tray-01
       address: 192.0.2.11
       mac: "02:00:0a:00:00:0b"
-      credentialsProfile: switch
+      credentialsProfile: nvswitch
     - kind: power_shelf
       name: power-shelf-01
       address: 192.0.2.12
       port: 8443
       mac: "02:00:0a:00:00:0c"
-      credentialsProfile: bmc
+      credentialsProfile: power_shelf
 ```
 
 You need at least one target. The chart rejects fields it doesn't recognize, so a typo fails the install instead of being ignored.
@@ -79,11 +79,11 @@ inventory:
     - name: node-01
       address: 192.0.2.10
       mac: "02:00:0a:00:00:0a"
-      credentialsProfile: bmc
+      credentialsProfile: compute
     - name: node-02
       address: 192.0.2.11
       mac: "02:00:0a:00:00:0b"
-      credentialsProfile: bmc
+      credentialsProfile: compute
       computeZone: us-west-dc2
       nodeGroup: gb200-inference
 ```
@@ -110,8 +110,9 @@ The credentials file holds named `profiles` and per-BMC `overrides`, keyed by MA
 ```json
 {
   "profiles": {
-    "bmc": { "username": "admin", "password": "replace-with-bmc-password" },
-    "switch": { "username": "switch-admin", "password": "replace-with-switch-password" }
+    "compute": { "username": "admin", "password": "replace-with-compute-password" },
+    "nvswitch": { "username": "switch-admin", "password": "replace-with-nvswitch-password" },
+    "power_shelf": { "username": "admin", "password": "replace-with-power-shelf-password" }
   },
   "overrides": {
     "02:00:0a:00:00:0b": { "password": "replace-with-target-password" }
@@ -153,14 +154,14 @@ You can change passwords without restarting anything: the collector and NICo bot
 ```yaml
 backend:
   url: https://data.fleet-intelligence.nvidia.com
-  enrollmentToken:
-    existingSecret: fleet-intelligence-enrollment-token
-    secretKey: enrollment-token
+  serviceKey:
+    existingSecret: fleet-intelligence-service-key
+    secretKey: service-key
 ```
 
 `backend.url` defaults to the production endpoint shown above. Change it only if you use a different Fleet Intelligence endpoint. Use the API's base address, without a path such as `/v1/agent`. The URL can't contain a username, password, query string, or fragment.
 
-`backend.enrollmentToken` points to the Secret that holds the enrollment token. The collector and the bundled gateway both use it.
+The collector and bundled gateway use the same service key Secret. An explicit `backend.serviceKey` takes precedence over `backend.agentToken`, which is supported for existing deployments. If you set neither reference, the chart uses `fleet-intelligence-oob-collector-agent-token` with the data key `agent-token`.
 
 ## Components and telemetry
 
