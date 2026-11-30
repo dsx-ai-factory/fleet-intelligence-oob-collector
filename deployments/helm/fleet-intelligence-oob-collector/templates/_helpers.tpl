@@ -65,6 +65,17 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "%s/api/v1/health" (trimSuffix "/" .Values.backend.url) -}}
 {{- end }}
 
+{{- define "fleet-intelligence-oob-collector.serviceKeySecretRef" -}}
+{{- with .Values.backend.serviceKey -}}
+name: {{ required "backend.serviceKey.existingSecret is required" .existingSecret | quote }}
+key: {{ required "backend.serviceKey.secretKey is required" .secretKey | quote }}
+{{- else -}}
+{{- $legacy := .Values.backend.agentToken | default dict -}}
+name: {{ $legacy.existingSecret | default "fleet-intelligence-oob-collector-agent-token" | quote }}
+key: {{ $legacy.secretKey | default "agent-token" | quote }}
+{{- end -}}
+{{- end }}
+
 {{- define "fleet-intelligence-oob-collector.scheduling" -}}
 {{- with .nodeSelector }}
 nodeSelector:
@@ -95,6 +106,7 @@ affinity:
 {{- if eq (default dict .Values.endpointSource).type "nico" -}}
 {{- if not .Values.bmcCollector.enabled -}}{{- fail "NICo discovery requires bmcCollector.enabled=true" -}}{{- end -}}
 {{- if .Values.inventory.targets -}}{{- fail "NICo discovery requires inventory.targets to be empty" -}}{{- end -}}
+{{- if or (trim (.Values.inventory.computeZone | default "")) (trim (.Values.inventory.nodeGroup | default "")) -}}{{- fail "NICo discovery takes compute zone and node group from NICo sites; leave inventory.computeZone and inventory.nodeGroup empty" -}}{{- end -}}
 {{- if or .Values.nicoHardwareHealth.enabled .Values.otelGateway.enabled -}}
 {{- fail "NICo discovery requires nicoHardwareHealth.enabled=false and otelGateway.enabled=false; use the existing site services" -}}
 {{- end -}}

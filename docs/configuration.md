@@ -19,7 +19,7 @@ endpointSource:
     tokenUrl: https://idp.example.com/token
     oauth2CredentialsSecretName: fi-nico-oauth2-credentials
     scopes: [nico] # Use scopes configured by your identity-provider administrator.
-    credentialsProfile: bmc
+    credentialsProfile: compute
     timeoutSeconds: 30
 nicoHardwareHealth:
   enabled: false
@@ -27,11 +27,25 @@ otelGateway:
   enabled: false
 ```
 
-Your platform supplies the OAuth2 client and a Secret with `client_id` and `client_secret` keys. The identity needs permission to list sites and read machine BMC metadata. The collector rereads the mounted files and obtains a fresh token for each discovery; `scopes` defaults to `[]`. `timeoutSeconds` bounds the whole discovery, defaults to 30, and accepts 1–3600 seconds. Discovery reads up to 100,000 machines per organization, 100 per request; raise `timeoutSeconds` for large organizations so every page fits in the budget. A shutdown waits for a discovery in progress. If that takes longer than the pod's 30-second termination grace period, Kubernetes stops the collector before it exits on its own; no collected data is lost, because discovery finishes before collection starts. Keep your existing FI backend, enrollment, and BMC credentials settings; `credentialsProfile` is required and must name an existing shared BMC profile, separate from REST authentication. Newly discovered MACs use that profile; per-MAC credential overrides still apply.
+Your platform supplies the OAuth2 client and a Secret with `client_id` and `client_secret` keys. The identity needs permission to list sites and read machine BMC metadata. The collector rereads the mounted files and obtains a fresh token for each discovery; `scopes` defaults to `[]`. `timeoutSeconds` bounds the whole discovery, defaults to 30, and accepts 1–3600 seconds. Discovery reads up to 100,000 machines per organization; raise `timeoutSeconds` for large organizations so every page fits in the budget. A shutdown waits for a discovery in progress. If that takes longer than the pod's 30-second termination grace period, Kubernetes stops the collector before it exits on its own; no collected data is lost, because discovery finishes before collection starts. Keep your Fleet Intelligence backend settings, service key, and BMC credentials. Set `credentialsProfile` to an existing shared BMC profile, such as `compute` in the example credentials file. Newly discovered MACs use that profile, with per-MAC overrides where configured.
 
-Configured `inventory.nodeGroup` and `inventory.computeZone` take precedence independently. Otherwise, each machine uses its site's name as node group and its lowercased, hyphen-separated country/state/city as compute zone, such as `usa-az-phoenix`. Missing location components are omitted; no usable location leaves compute zone unset. NICo machine labels are ignored.
+Each machine takes its placement from its NICo site: the site's name is its node group, and its lowercased, hyphen-separated country/state/city is its compute zone, such as `usa-az-phoenix`. Leave `inventory.nodeGroup` and `inventory.computeZone` empty; the chart rejects them with NICo discovery, because one value would put every site in the same group. Missing location components are omitted; no usable location leaves compute zone unset. NICo machine labels are ignored.
 
-The collector lists sites for placement, then lists every machine your service identity can see in the organization, without site, lifecycle-status, or missing-on-site query filters, and matches each machine to its site. A site the identity can see but whose machines it can't list doesn't block discovery. Decommissioning/decommissioned machines and machines with invalid BMC metadata, an unspecified BMC address such as `0.0.0.0`, or an oversized hostname are skipped with warnings and counts. If a site's name or location can't be used as a node group or compute zone, the collector logs a warning and leaves that value unset for the site's machines, so your configured `inventory.nodeGroup` or `inventory.computeZone` still applies. All site and machine pages must succeed before BMC collection begins; a failed discovery, including a listing that changes while it is read, skips that cycle instead of using a partial list, and the next cycle discovers again. If discovery fails when the collector starts, for example because NICo or the identity provider isn't reachable yet, the collector exits and Kubernetes restarts it with its usual backoff. Each successful discovery logs one `NICo discovery completed` line with site, machine, target, and skipped-machine counts.
+The collector lists the sites and machines your service identity can see in the organization and matches each machine to its site. A site whose machines the identity can't list doesn't block discovery. Machines that can't be collected safely are skipped, and the rest of the organization is still collected. Each skipped machine logs one `skipping NICo machine` warning with its `machine_id` and `reason`; decommissioned machines are logged only at debug level:
+
+| `reason` in the log | What to check in NICo |
+| --- | --- |
+| `decommissioned or decommissioning` | Nothing; retired machines aren't collected. |
+| `missing BMC metadata` | That the service identity can read machine BMC metadata. If every machine reports this, discovery fails with `no usable BMC targets`. |
+| `missing, invalid, or unspecified BMC IP` | The machine's BMC IP; a placeholder such as `0.0.0.0` counts as unspecified. |
+| `missing or invalid BMC MAC` | The machine's BMC MAC. |
+| `unusable hostname` | The hostname, which must be at most 1024 bytes. |
+| `BMC MAC shared with another machine` | The record that reports the same MAC, given as `shared_bmc`. Neither machine is collected until one record is corrected, because either could be wrong. |
+| `BMC IP shared with another machine` | The record that reports the same IP, given as `shared_bmc`. Neither machine is collected until one record is corrected. |
+
+If a site's name or location can't be used as a node group or compute zone, the collector logs a warning and leaves that value unset for the site's machines. Each successful discovery logs one `NICo discovery completed` line with site, machine, target, and skipped-machine counts.
+
+All site and machine pages must succeed before BMC collection begins. A failed discovery skips that cycle instead of using a partial list, and the next cycle discovers again. If discovery fails when the collector starts, for example because NICo or the identity provider isn't reachable yet, the collector exits and Kubernetes restarts it with its usual backoff.
 
 For TOML, use the optional `[endpoint_source]` section in [config.example.toml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/config.example.toml) and remove the static `[[targets]]` blocks. Run `bmc-collector discover --config config.toml` to inspect discovered IPs, MACs, names, and placement without reading BMC passwords or querying hardware.
 
@@ -50,20 +64,20 @@ inventory:
       name: node-01
       address: 192.0.2.10
       mac: "00:11:22:33:44:55"
-      credentialsProfile: bmc
+      credentialsProfile: compute
       labels:
         rack: rack-12
     - kind: nvswitch
       name: switch-tray-01
       address: 192.0.2.11
       mac: "02:00:0a:00:00:0b"
-      credentialsProfile: switch
+      credentialsProfile: nvswitch
     - kind: power_shelf
       name: power-shelf-01
       address: 192.0.2.12
       port: 8443
       mac: "02:00:0a:00:00:0c"
-      credentialsProfile: bmc
+      credentialsProfile: power_shelf
 ```
 
 You need at least one target. The chart rejects fields it doesn't recognize, so a typo fails the install instead of being ignored.
@@ -84,8 +98,8 @@ These settings apply to every target unless the target overrides them:
 
 | Field | Description |
 | --- | --- |
-| `inventory.computeZone` | Default compute zone. |
-| `inventory.nodeGroup` | Default node group. |
+| `inventory.computeZone` | Default compute zone for static targets. Leave empty with NICo discovery. |
+| `inventory.nodeGroup` | Default node group for static targets. Leave empty with NICo discovery. |
 | `inventory.labels` | Labels for every target. A target label with the same key wins. |
 
 ### Target identity
@@ -108,16 +122,16 @@ inventory:
     - name: node-01
       address: 192.0.2.10
       mac: "02:00:0a:00:00:0a"
-      credentialsProfile: bmc
+      credentialsProfile: compute
     - name: node-02
       address: 192.0.2.11
       mac: "02:00:0a:00:00:0b"
-      credentialsProfile: bmc
+      credentialsProfile: compute
       computeZone: us-west-dc2
       nodeGroup: gb200-inference
 ```
 
-Here `node-01` uses the shared values, while `node-02` is in `us-west-dc2` and `gb200-inference`. If neither place sets a value, the machine is sent without it.
+Here `node-01` uses the shared values, while `node-02` is in `us-west-dc2` and `gb200-inference`. If neither place sets a value, the machine is sent without it. With [NICo discovery](#endpoint-source), each machine takes its placement from its NICo site instead.
 
 The collector sends placement with the inventory and adds it to telemetry as the `compute_zone` and `node_group` labels. Custom labels such as `site` stay labels; they don't set placement.
 
@@ -139,8 +153,9 @@ The credentials file holds named `profiles` and per-BMC `overrides`, keyed by MA
 ```json
 {
   "profiles": {
-    "bmc": { "username": "admin", "password": "replace-with-bmc-password" },
-    "switch": { "username": "switch-admin", "password": "replace-with-switch-password" }
+    "compute": { "username": "admin", "password": "replace-with-compute-password" },
+    "nvswitch": { "username": "switch-admin", "password": "replace-with-nvswitch-password" },
+    "power_shelf": { "username": "admin", "password": "replace-with-power-shelf-password" }
   },
   "overrides": {
     "02:00:0a:00:00:0b": { "password": "replace-with-target-password" }
@@ -182,14 +197,14 @@ You can change passwords without restarting anything: the collector and NICo bot
 ```yaml
 backend:
   url: https://data.fleet-intelligence.nvidia.com
-  enrollmentToken:
-    existingSecret: fleet-intelligence-enrollment-token
-    secretKey: enrollment-token
+  serviceKey:
+    existingSecret: fleet-intelligence-service-key
+    secretKey: service-key
 ```
 
 `backend.url` defaults to the production endpoint shown above. Change it only if you use a different Fleet Intelligence endpoint. Use the API's base address, without a path such as `/v1/agent`. The URL can't contain a username, password, query string, or fragment.
 
-`backend.enrollmentToken` points to the Secret that holds the Fleet Intelligence service key. The collector and the bundled gateway both use it.
+The collector and bundled gateway use the same service key Secret. An explicit `backend.serviceKey` takes precedence over `backend.agentToken`, which is supported for existing deployments. If you set neither reference, the chart uses `fleet-intelligence-oob-collector-agent-token` with the data key `agent-token`.
 
 ## Components and telemetry
 
@@ -269,8 +284,6 @@ Controls apply to all NICo targets, independently of inventory and attestation. 
 Auto fallback uses the configured log-polling fields. Mode changes can replay or miss records when SSE and LogService histories differ; temporary checkpoints can be lost on pod replacement or native directory cleanup. Manager polling normally requires power-shelf metadata, but enabling resource-status logs broadens it to the renderer's generic Redfish endpoints.
 
 Apply with `helm upgrade`, or use flat snake_case fields under `[nico_health]` and restart `fleetint-nico-health.service` on native installations.
-
-Save a working copy before changing NICo settings. Follow the rollback steps for [Kubernetes](installation.md#roll-back-bundled-nico-health-settings) or [Linux packages](host-configuration.md#roll-back-nico-health-settings).
 
 ## Collection settings
 

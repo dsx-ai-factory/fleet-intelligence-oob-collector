@@ -196,7 +196,7 @@ class InstallerTests(unittest.TestCase):
                    no_python=False, display_name="$(touch SENTINEL)", ui="plain", arrows=False, cancel_at=None,
                    no_color=False, ascii_only=False, helm_version="v3.19.0", columns=80, rows=24,
                    color_mode="truecolor", echo=False, terminal=None, input_delay=0, input_signal=None,
-                   missing_stty=False, glyphs=None, chart_token="enrollmentToken", existing_nico="no",
+                   missing_stty=False, glyphs=None, service_key_values="commented", existing_nico="no",
                    version_answer="1.2.3", chart_metadata="appVersion: 9.9.9\nversion: 1.4.2", install_env=None,
                    result_keys=("\n",), workflow="advanced", current_context="test-context", setup_signal=None):
         mock = self.directory / "mock.py"
@@ -229,6 +229,8 @@ if name == 'helm':
     if args[:2] == ['show', 'values']:
         if failure == 'show-values':
             sys.exit(1)
+        if os.environ['REAL_RENDER']:
+            sys.exit(subprocess.run([os.environ['REAL_HELM'], 'show', 'values', os.environ['CHART']]).returncode)
         print(os.environ['CHART_DEFAULTS'])
     if '--values' in args:
         path = pathlib.Path(args[args.index('--values') + 1])
@@ -356,10 +358,19 @@ elif 'logs' in args:
                             f'if [ "$1" = -echo ]; then kill -{setup_signal.name[3:]} "$PPID"; fi\n')
             stty.chmod(0o700)
         env = {key: value for key, value in os.environ.items() if not key.startswith("FLEETINT_INSTALL_")}
+        chart_defaults = "backend:\n" + {
+            "commented": "  # serviceKey:\n  #   existingSecret: fixture\n",
+            "serviceKey": "  serviceKey: {}\n",
+            "legacy-agent": "  agentToken: {}\n",
+            "legacy-enrollment": "  enrollmentToken: {}\n",
+            "legacy-both": "  agentToken: {}\n  enrollmentToken: {}\n",
+            "current-and-legacy": "  enrollmentToken: {}\n  # serviceKey:\n  agentToken: {}\n",
+            "unsupported": "  url: https://example.com\n",
+        }[service_key_values]
         env.update(PATH=str(self.directory) + os.pathsep + os.environ["PATH"],
                    CALL_LOG=str(log), TEST_MODE=mode, FAIL_AT=fail, SAVED_VALUES=str(saved), TEST_HELM_VERSION=helm_version,
                    CHART_METADATA=chart_metadata, CURRENT_CONTEXT=current_context,
-                   CHART_DEFAULTS="backend:\n" + "".join("  " + field + ":\n    existingSecret: fixture\n" for field in (["agentToken", "enrollmentToken"] if chart_token == "both" else [chart_token] if chart_token else [])),
+                   CHART_DEFAULTS=chart_defaults,
                    TMPDIR=str(self.directory), REAL_RENDER="yes" if real_render else "",
                    REAL_HELM=shutil.which("helm") or "", CHART=str(ROOT / "deployments/helm/fleet-intelligence-oob-collector"))
         env.update(install_env or {})
@@ -559,7 +570,7 @@ elif 'logs' in args:
             "address": "192.0.2.1", "mac": "02:00:00:00:00:01", "kind": "compute", "port": 8443,
             "credentialsProfile": "custom-profile",
         }])
-        self.assertEqual(values["backend"]["enrollmentToken"], {"existingSecret": "env-enrollment", "secretKey": "token"})
+        self.assertEqual(values["backend"]["serviceKey"], {"existingSecret": "env-enrollment", "secretKey": "token"})
 
     def test_basic_recovers_from_unavailable_defaults_and_can_decline_installation(self):
         answers = ["chosen-context", "1.2.3", "no", "192.0.2.10", "001122334455", "existing", "existing", ""]
@@ -654,7 +665,7 @@ elif 'logs' in args:
                     }],
                 })
                 self.assertEqual(values["credentials"], {"existingSecret": "env-bmc", "secretKey": "bmc.json"})
-                self.assertEqual(values["backend"], {"url": "https://backend.example", "enrollmentToken": {
+                self.assertEqual(values["backend"], {"url": "https://backend.example", "serviceKey": {
                     "existingSecret": "env-service-key", "secretKey": "key",
                 }})
                 self.assertEqual(values["imagePullSecrets"], [{"name": "env-registry"}])
@@ -674,7 +685,7 @@ elif 'logs' in args:
         self.assertIn("Fleet Intelligence service key", output)
         self.assertIn("Service key Secret: custom-service-key / agent-token", output)
         self.assertNotIn("enrollmentToken", output)
-        self.assertEqual(json.loads(saved.read_text())["backend"]["enrollmentToken"], {
+        self.assertEqual(json.loads(saved.read_text())["backend"]["serviceKey"], {
             "existingSecret": "custom-service-key", "secretKey": "agent-token",
         })
         secret_creates = [c for c in calls if c[0] == "kubectl" and "create" in c and "secret" in c]
@@ -804,14 +815,21 @@ elif 'logs' in args:
         self.assertIn("release lookup forbidden", output)
         self.assertFalse(any(c[0] == "kubectl" or "install" in c for c in calls))
 
-    def test_selected_chart_controls_the_token_values_field(self):
-        for chart_field in ("enrollmentToken", "agentToken", "both"):
-            with self.subTest(chart_field=chart_field), tempfile.TemporaryDirectory() as directory:
+    def test_selected_chart_controls_the_service_key_values_field(self):
+        cases = (
+            ("commented", "serviceKey"),
+            ("serviceKey", "serviceKey"),
+            ("legacy-agent", "agentToken"),
+            ("legacy-enrollment", "enrollmentToken"),
+            ("legacy-both", "enrollmentToken"),
+            ("current-and-legacy", "serviceKey"),
+        )
+        for chart_defaults, expected in cases:
+            with self.subTest(chart_defaults=chart_defaults), tempfile.TemporaryDirectory() as directory:
                 self.directory = Path(directory)
-                code, output, calls, saved = self.run_script(chart_token=chart_field)
+                code, output, calls, saved = self.run_script(service_key_values=chart_defaults)
                 self.assertEqual(code, 0, output)
                 backend = json.loads(saved.read_text())["backend"]
-                expected = "agentToken" if chart_field == "agentToken" else "enrollmentToken"
                 self.assertEqual(set(backend), {"url", expected})
                 self.assertEqual(backend[expected], {"existingSecret": "fleet-intelligence-oob-collector-agent-token", "secretKey": "agent-token"})
                 show = next(c for c in calls if c[:3] == ["helm", "show", "values"])
@@ -823,7 +841,7 @@ elif 'logs' in args:
         self.assertFalse(any("create" in c or "apply" in c or "install" in c for c in calls))
 
     def test_unsupported_chart_defaults_stop_before_cluster_mutations(self):
-        code, _, calls, _ = self.run_script(chart_token="")
+        code, _, calls, _ = self.run_script(service_key_values="unsupported")
         self.assertNotEqual(code, 0)
         self.assertFalse(any("create" in c or "apply" in c or "install" in c for c in calls))
 
@@ -1304,8 +1322,11 @@ elif 'logs' in args:
         if not shutil.which("helm"):
             self.skipTest("Helm is unavailable")
         version = subprocess.run(["helm", "version", "--short"], check=True, text=True, capture_output=True).stdout.strip()
-        code, output, _, _ = self.run_script(real_render=True, helm_version=version)
+        code, output, _, saved = self.run_script(real_render=True, helm_version=version)
         self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads(saved.read_text())["backend"]["serviceKey"], {
+            "existingSecret": "fleet-intelligence-oob-collector-agent-token", "secretKey": "agent-token",
+        })
 
     def test_real_helm4_first_install_creates_workload_without_patching(self):
         helm = shutil.which("helm")

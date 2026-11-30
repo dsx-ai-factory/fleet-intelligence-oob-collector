@@ -7,9 +7,9 @@ Configure the DEB/RPM installation through files under `/etc/fleetint-oob/`. The
 | File | Purpose | Ownership and mode |
 | --- | --- | --- |
 | `/etc/fleetint-oob/config.toml` | Shared targets, placement, credential-file path, and NICo controls | `root:fleetint-oob`, `0640` |
-| `/etc/fleetint-oob/service.conf` | Backend and service key settings, plus service environment variables | `root:root`, `0600`; systemd reads it before starting each service |
+| `/etc/fleetint-oob/service.conf` | Backend and service key settings and service environment variables | `root:root`, `0600`; systemd reads it before starting each service |
 | `/etc/fleetint-oob/credentials/credentials.json` | Operator-created BMC credentials | `root:fleetint-oob`, `0640` |
-| `/etc/fleetint-oob/enrollment-token` | Optional operator-created service key file | `root:fleetint-oob`, `0640` |
+| `/etc/fleetint-oob/service-key` | Optional operator-created service key file | `root:fleetint-oob`, `0640` |
 | `/etc/fleetint-oob/gateway.yaml` | OTLP receivers, backend export, and gateway processing | Installed root-owned, `0644` |
 
 Keep `/etc/fleetint-oob/` and its `credentials/` directory owned by `root:fleetint-oob` with mode `0750`. Installation grants service access to standard configuration and credential paths. Package hooks leave credential symlink targets unchanged. At custom paths or symlink targets, you provide read access for `fleetint-oob`, including access through parent directories. The service sandbox hides home directories and gives services private temporary directories; place persistent service credentials under `/etc`, not a user's home or `/tmp`.
@@ -33,7 +33,7 @@ kind = "compute"
 name = "node-01"
 ip = "192.0.2.10"
 mac = "02:00:00:00:00:01"
-credentials_profile = "bmc"
+credentials_profile = "compute"
 labels = { rack = "rack-12" }
 ```
 
@@ -57,12 +57,12 @@ The shared rules for [target identity](configuration.md#target-identity), [place
 
 ## BMC credentials
 
-For a target with `credentials_profile = "bmc"`, the credentials file can contain:
+For a target with `credentials_profile = "compute"`, the credentials file can contain:
 
 ```json
 {
   "profiles": {
-    "bmc": {
+    "compute": {
       "username": "replace-with-bmc-user",
       "password": "replace-with-bmc-password"
     }
@@ -81,12 +81,12 @@ Set these variables in `service.conf`:
 | `FLEETINT_BACKEND_URL` | `https://data.fleet-intelligence.nvidia.com` | Collector API origin, without an API path. |
 | `BACKEND_ENDPOINT` | `https://data.fleet-intelligence.nvidia.com/api/v1/health` | Gateway telemetry base; exports use `/metrics` and `/logs` beneath it. |
 | `ENROLL_ENDPOINT` | `https://data.fleet-intelligence.nvidia.com/api/v1/health/enroll` | Gateway enrollment URL. |
-| `FLEETINT_ENROLLMENT_TOKEN_FILE` | Empty | Protected service key file used by the collector and gateway. |
-| `FLEETINT_ENROLLMENT_TOKEN` | Empty | Service key supplied directly in `service.conf`. Prefer a separate protected file. |
+| `FLEETINT_SERVICE_KEY_FILE` | Empty | Protected service key file used by the collector and gateway. |
+| `FLEETINT_SERVICE_KEY` | Empty | Alternative setting for the service key in the environment file. Prefer the dedicated key file. |
 
 When using another backend, set all three URL variables explicitly. Systemd environment files do not expand variable references, so `BACKEND_ENDPOINT=${FLEETINT_BACKEND_URL}/api/v1/health` does not construct a URL.
 
-The service key file takes precedence over `FLEETINT_ENROLLMENT_TOKEN`. An explicitly configured file that is unreadable or empty stops collector/gateway startup; it does not fall back to the inline value. The launchers load the key into the process environment so it stays out of command-line arguments. Follow [rotation and ownership](credentials.md#rotation-and-ownership) when changing these credentials.
+The service key file takes precedence over `FLEETINT_SERVICE_KEY`. An explicitly configured file that is unreadable or empty stops collector/gateway startup; it does not fall back to the inline service key. The launchers load the service key into the process environment so it stays out of command-line arguments. Follow [rotation and ownership](credentials.md#rotation-and-ownership) when changing these credentials.
 
 ## Collection settings
 
@@ -132,7 +132,7 @@ logs_sse_max_backoff_seconds = 60
 
 The full [NICo collection controls](configuration.md#nico-collection-controls) table lists TOML names, defaults, and validation shared with Helm. Timing fields preserve a collector's enabled state; set its corresponding `*_enabled` field when enabling an otherwise disabled collector.
 
-NICo regenerates its private configuration from `config.toml` every time its service starts. Restart NICo after changing these controls. Use the source TOML under `/etc` for edits and [rollback](#roll-back-nico-health-settings). Files under `/run/fleetint-nico-health/` are temporary.
+NICo regenerates its private configuration from `config.toml` every time its service starts. Restart NICo after changing these controls. Files under `/run/fleetint-nico-health/` are temporary and replaced on startup; edit the source TOML under `/etc`.
 
 Resource-status settings live in `service.conf`:
 
@@ -159,7 +159,7 @@ Keep the gateway's `sak_token` binding when editing its configuration so it read
 ```yaml
 extensions:
   sakauth:
-    sak_token: ${env:FLEETINT_ENROLLMENT_TOKEN}
+    sak_token: ${env:FLEETINT_SERVICE_KEY}
 ```
 
 ### Component reporting
@@ -172,7 +172,7 @@ Systemd reads `service.conf` before starting each service and passes its values 
 | `collector.config.nicoHealth` | Component enablement, log level, telemetry destination, and explicitly configured `[nico_health]` controls in camelCase. |
 | `collector.config.otelGateway` | Component enablement and log level. |
 
-The runtime report describes the effective collector arguments. Component log levels are reported when their environment variables are present and non-empty; keep `FLEETINT_NICO_LOG_LEVEL` and `FLEETINT_OTEL_GATEWAY_LOG_LEVEL` explicitly set in `service.conf` for complete reports. Only supported, non-sensitive settings are included; tokens and passwords are excluded. Restart affected services after changing their environment settings so the running configuration and subsequent reports use the new values.
+The runtime report describes the effective collector arguments. Component log levels are reported when their environment variables are present and non-empty; keep `FLEETINT_NICO_LOG_LEVEL` and `FLEETINT_OTEL_GATEWAY_LOG_LEVEL` explicitly set in `service.conf` for complete reports. Only supported, non-sensitive settings are included; service keys and passwords are excluded. Restart affected services after changing their environment settings so the running configuration and subsequent reports use the new values.
 
 These environment variables describe the deployment in the collector's backend report:
 
@@ -230,7 +230,7 @@ For password and service key rotation, follow [rotation and ownership](credentia
 
    If you also plan to edit NICo settings in `service.conf`, save it in the same protected directory. In the same terminal, run `sudo install -m 0600 /etc/fleetint-oob/service.conf "${NICO_BACKUP_DIR:?Set the backup directory}/service.conf"`.
 
-2. If the change causes problems, use `sudoedit /etc/fleetint-oob/config.toml` to restore the saved `[nico_health]` section. If you added the section and the saved file has none, remove it. If NICo settings were your only edits to that file, you can replace its entire contents with the backup. Restore any NICo settings you changed in `service.conf` too. Leave the current BMC targets, credential references, and enrollment settings in place.
+2. If the change causes problems, use `sudoedit /etc/fleetint-oob/config.toml` to restore the saved `[nico_health]` section. If you added the section and the saved file has none, remove it. If NICo settings were your only edits to that file, you can replace its entire contents with the backup. Restore any NICo settings you changed in `service.conf` too. Leave the current BMC targets, credential references, and service key settings in place.
 3. Use the NICo restart and log checks under [Apply changes](#apply-changes). Restarting regenerates NICo's configuration from the restored files. Run `sudo systemctl restart fleetint-oob-collector.service` to resume inventory and attestation immediately after restoring the shared configuration. Confirm the services are active and check fresh inventory and health telemetry for the affected BMCs in Fleet Intelligence.
 
 ## Troubleshooting
@@ -238,7 +238,7 @@ For password and service key rotation, follow [rotation and ownership](credentia
 | Problem | What to check |
 | --- | --- |
 | Service stops with exit status `2` | Invalid settings or an unreadable service key file. Check the service log, correct the setting, and restart the affected service. |
-| Collector repeatedly fails to enroll | Service key, backend addresses, host connectivity, proxy, and backend certificate trust. |
+| Collector repeatedly fails to enroll | Service key validity and scope, backend addresses, host connectivity, proxy, and backend certificate trust. |
 | Inventory cannot read a BMC | Target address/MAC, credential profile or MAC override, and BMC certificate trust if you enabled verification. See [proxy and TLS](host-configuration.md#proxy-and-tls). |
 | NICo fails before starting | TOML syntax, a readable credentials file, and valid `[nico_health]` settings. |
 | Services run but telemetry is absent | BMC credentials, NICo logs, the OTLP destination, all gateway URLs, and gateway enrollment/export errors. |

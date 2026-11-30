@@ -1,10 +1,10 @@
 # Install on Linux (DEB/RPM)
 
-Install `fleetint-oob` to run the OOB collector, NICo hardware health, and the telemetry gateway as systemd services. You need administrator access on a DEB or RPM Linux host with systemd and an `amd64` (x86-64) or `arm64` (AArch64) processor. For Kubernetes, follow [Install on Kubernetes](installation.md).
+Install `fleetint-oob` to run the OOB collector, NICo hardware health, and the telemetry gateway as systemd services. You need administrator access, network connectivity to your BMCs and Fleet Intelligence, BMC addresses and real MAC addresses, BMC credentials, and a [service key](credentials.md#get-a-service-key) for Fleet Intelligence with the **Enroll Machines** scope. Use a DEB or RPM Linux host with systemd and an `amd64` (x86-64) or `arm64` (AArch64) processor. For Kubernetes, follow [Install on Kubernetes](installation.md).
 
 ## Plan your installation
 
-Start with one BMC, using its real IP and MAC, its login, and Redfish port `443` unless your hardware uses a different port. Confirm that the Linux host can reach both the BMC and Fleet Intelligence. Have your service key ready before starting the services.
+Start with one BMC, using its real IP and MAC, its login, and Redfish port `443` unless your hardware uses a different port.
 
 For a new setup, use the bundled NICo health service and gateway with their defaults. If NICo already monitors the same BMCs, keep its existing telemetry path and use the [collector-only startup steps](#keep-an-existing-nico-deployment). If you already installed this package, use [Apply changes](host-configuration.md#apply-changes) to update its configuration.
 
@@ -52,7 +52,7 @@ sudo install -m 0640 -o root -g fleetint-oob \
 sudoedit /etc/fleetint-oob/credentials/credentials.json
 ```
 
-Fill in the `bmc` credential profile used by the target below. Keep passwords in this JSON file.
+Fill in the `compute` credential profile used by the target below. Keep passwords in this JSON file.
 
 ### Set the target list
 
@@ -76,7 +76,7 @@ kind = "compute"
 name = "node-01"
 ip = "192.0.2.10"
 mac = "02:00:00:00:00:01"
-credentials_profile = "bmc"
+credentials_profile = "compute"
 ```
 
 Add one `[[targets]]` entry per BMC. The collector and NICo use this shared target list and credential file.
@@ -96,18 +96,18 @@ To change collection later, save the working file first, then add `[nico_health]
 Create a protected file containing only your service key:
 
 ```bash
-sudo install -m 0640 -o root -g fleetint-oob /dev/null /etc/fleetint-oob/enrollment-token
-sudoedit /etc/fleetint-oob/enrollment-token
+sudo install -m 0640 -o root -g fleetint-oob /dev/null /etc/fleetint-oob/service-key
+sudoedit /etc/fleetint-oob/service-key
 sudoedit /etc/fleetint-oob/service.conf
 ```
 
 Set this line in `service.conf`:
 
 ```ini
-FLEETINT_ENROLLMENT_TOKEN_FILE=/etc/fleetint-oob/enrollment-token
+FLEETINT_SERVICE_KEY_FILE=/etc/fleetint-oob/service-key
 ```
 
-The collector and gateway use the same Fleet Intelligence service key. The packaged backend addresses point to Fleet Intelligence. To use another endpoint or change collection settings, see [Configure Linux packages](host-configuration.md).
+The collector and gateway use the same service key. The packaged backend addresses point to Fleet Intelligence. To use another endpoint or change collection settings, see [Configure Linux packages](host-configuration.md).
 
 ## Start and verify collection
 
@@ -195,4 +195,4 @@ For RPM systems:
 sudo dnf remove fleetint-oob
 ```
 
-Debian removal retains package configuration. Use `sudo apt purge fleetint-oob` to remove package-owned configuration. RPM removal saves modified package configuration as `.rpmsave` files. Operator-created BMC credentials and service key files remain, along with the service account. Retire credentials through their issuing systems, then delete unused local copies explicitly. Removing the package does not delete Fleet Intelligence data.
+Debian removal retains package configuration; `sudo apt purge fleetint-oob` removes package-owned configuration. RPM removal saves modified package configuration as `.rpmsave` files. Operator-created credential files and the service account remain. Retire credentials through their issuing systems, then delete unused local copies explicitly. Removing the package does not delete Fleet Intelligence data.

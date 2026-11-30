@@ -955,7 +955,7 @@ fleetint_install() {
     json_quote "$zone"; zone_json=$REPLY
     json_quote "$group"; group_json=$REPLY
     json_quote "$backend"; backend_json=$REPLY
-    values="{\"inventory\":{\"computeZone\":$zone_json,\"nodeGroup\":$group_json,\"targets\":[$targets]},\"credentials\":{\"existingSecret\":\"$credentials_secret\",\"secretKey\":\"$credentials_key\"},\"backend\":{\"url\":$backend_json,\"$token_field\":{\"existingSecret\":\"$token_secret\",\"secretKey\":\"$token_key\"}}"
+    values="{\"inventory\":{\"computeZone\":$zone_json,\"nodeGroup\":$group_json,\"targets\":[$targets]},\"credentials\":{\"existingSecret\":\"$credentials_secret\",\"secretKey\":\"$credentials_key\"},\"backend\":{\"url\":$backend_json,\"$service_key_field\":{\"existingSecret\":\"$token_secret\",\"secretKey\":\"$token_key\"}}"
     if [[ -n "$pull_secret" ]]; then values+=",\"imagePullSecrets\":[{\"name\":\"$pull_secret\"}]"; fi
     values+='}'
   }
@@ -1274,7 +1274,7 @@ fleetint_install() {
   read_chart_version "$work_dir/downloaded-chart.yaml"
   [[ $REPLY == "$version" ]] || fail "The downloaded Helm chart does not match the reviewed version $version."
   run helm show values "$package" > "$work_dir/chart-values.yaml"
-  token_field='' in_backend=no
+  service_key_field='' in_backend=no
   while IFS= read -r line || [[ -n "$line" ]]; do
     case $line in
       backend:) in_backend=yes ;;
@@ -1282,11 +1282,13 @@ fleetint_install() {
     esac
     [[ $in_backend == yes ]] || continue
     case $line in
-      '  enrollmentToken:'*) token_field=enrollmentToken; break ;;
-      '  agentToken:'*) token_field=agentToken ;;
+      # Current charts document serviceKey without setting a default reference.
+      '  serviceKey:'*|'  # serviceKey:'*) service_key_field=serviceKey; break ;;
+      '  enrollmentToken:'*) service_key_field=enrollmentToken ;;
+      '  agentToken:'*) if [[ -z $service_key_field ]]; then service_key_field=agentToken; fi ;;
     esac
   done < "$work_dir/chart-values.yaml"
-  [[ -n "$token_field" ]] || fail 'The selected chart has no supported service key configuration.'
+  [[ -n "$service_key_field" ]] || fail 'The selected chart has no supported service key configuration.'
   build_values
   # The private directory prevents path replacement; set permissions through the open handle.
   (set -C; exec 4> "$work_dir/values.json"; chmod 600 /dev/fd/4; printf '%s\n' "$values" >&4)
