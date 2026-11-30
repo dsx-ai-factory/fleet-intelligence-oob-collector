@@ -39,7 +39,9 @@ const MAX_REDIRECTS: usize = 3;
 const USER_AGENT: &str = "fleet-intelligence-oob-collector";
 const DEFAULT_REDFISH_PORT: u16 = 443;
 
+#[derive(Clone)]
 pub struct RedfishSource {
+    request_timeout: Duration,
     client: nv_redfish::bmc_http::reqwest::Client,
     dispatcher: Arc<Dispatcher>,
     latency_probe: LatencyProbe,
@@ -68,6 +70,7 @@ impl RedfishSource {
                 .max_redirects(MAX_REDIRECTS),
         )?;
         Ok(Self {
+            request_timeout,
             client,
             dispatcher,
             latency_probe: LatencyProbe::Disabled,
@@ -81,11 +84,20 @@ impl RedfishSource {
         timeout: Duration,
     ) -> Result<Self, Box<dyn Error>> {
         if let Some(proxy) = proxy {
+            self.request_timeout = timeout;
             self.client =
                 nv_redfish::bmc_http::reqwest::Client::with_client(proxy.client(timeout)?);
             self.proxy_url = Some(proxy.endpoint()?);
         }
         Ok(self)
+    }
+
+    /// Reopen proxy TLS files while retaining the dispatcher and latency probe.
+    pub fn with_reloaded_proxy(
+        &self,
+        proxy: &bmc_dispatch::proxy::BmcProxyConfig,
+    ) -> Result<Self, Box<dyn Error>> {
+        self.clone().with_proxy(Some(proxy), self.request_timeout)
     }
 
     /// Measure collector-to-BMC latency after each target's Redfish

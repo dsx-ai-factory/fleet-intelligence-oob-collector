@@ -533,7 +533,10 @@ fn resolve_endpoints(
             (resolved.username, resolved.password)
         } else {
             if endpoint.credentials_profile.is_some() {
-                return Err("NICo proxy targets cannot specify credentials_profile".into());
+                return Err(format!(
+                    "{identity}: NICo proxy targets cannot specify credentials_profile"
+                )
+                .into());
             }
             (String::new(), String::new())
         };
@@ -1978,14 +1981,20 @@ mod tests {
         assert!(resolved.credentials_file.is_none());
         assert!(resolved.bmc_proxy.is_some());
         endpoint.credentials_profile = Some("bmc".into());
+        let mac = endpoint.mac;
+        let error = parsed
+            .settings
+            .resolve_from(&ProviderSource(vec![endpoint].into()))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
-            parsed
-                .settings
-                .resolve_from(&ProviderSource(vec![endpoint].into()))
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("cannot specify credentials_profile")
+            error.starts_with(&format!("targets[0] (BMC {mac}):")),
+            "{error}"
+        );
+        assert!(
+            error.contains("cannot specify credentials_profile"),
+            "{error}"
         );
     }
 

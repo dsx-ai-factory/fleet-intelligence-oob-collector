@@ -310,6 +310,8 @@ mod tests {
         let measurement = probe(destination, fast_config()).await;
 
         assert_eq!(measurement.status, LatencyStatus::Unavailable);
+        assert!(measurement.min_us.is_none());
+        assert!(measurement.median_us.is_none());
         assert_eq!(measurement.successes, 0);
         assert!(measurement.error.is_some());
     }

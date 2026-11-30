@@ -1027,6 +1027,25 @@ async fn collect_inventory_with_retry(
         () = shutdown.wait() => return forward_held(held, &sender).await,
         () = tokio::time::sleep(delay) => {}
     }
+    let refreshed_source = if let Some(proxy) = &retry.bmc_proxy {
+        match source
+            .with_reloaded_proxy(proxy)
+            .map_err(|error| error.to_string())
+        {
+            Ok(source) => Some(source),
+            Err(error) => {
+                tracing::warn!(
+                    phase = "inventory", operation = "proxy_tls_reload", outcome = "failed",
+                    error = %error,
+                    "failed to reload proxy TLS files; reporting held inventory without retrying"
+                );
+                return forward_held(held, &sender).await;
+            }
+        }
+    } else {
+        None
+    };
+    let source = refreshed_source.as_ref().unwrap_or(source);
     // The latch stays set: a rejected password is not sent again this cycle,
     // but reloaded credentials are.
     let targets: Vec<_> = held
@@ -2055,6 +2074,91 @@ mod tests {
             forwarded.domain_errors
         );
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn inventory_retry_reloads_proxy_tls_and_never_uses_old_client_on_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const MAC: &str = "00:11:22:33:44:55";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 1024];
+                while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                recorded.fetch_add(1, Ordering::SeqCst);
+                stream.write_all(b"HTTP/1.1 500 Test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+            }
+        });
+        let dispatcher = Arc::new(
+            Dispatcher::start(
+                DispatcherConfig {
+                    global_max_in_flight: 1,
+                    bmc_max_in_flight: 1,
+                    bmc_requests_per_second: 100,
+                    bmc_burst: 100,
+                    workflow_queue_capacity: 8,
+                },
+                [MAC.to_string()],
+            )
+            .unwrap(),
+        );
+        let source =
+            RedfishSource::new(false, Duration::from_secs(1), Arc::clone(&dispatcher)).unwrap();
+        let retry = InventoryRetry {
+            bmc_proxy: Some(bmc_dispatch::proxy::BmcProxyConfig {
+                url: "https://proxy.example.com".into(),
+                ca_cert_path: std::env::temp_dir().join(format!(
+                    "fleetint-retry-missing-{}-ca.pem",
+                    std::process::id()
+                )),
+                client_cert_path: "unused.crt".into(),
+                client_key_path: "unused.key".into(),
+            }),
+            dispatcher,
+            reload_credentials: Box::new(|_| panic!("proxy retries do not reload BMC passwords")),
+            delay: Some(Duration::ZERO),
+        };
+        let target = config::Target {
+            kind: bmc_inventory::models::TargetKind::Compute,
+            name: None,
+            compute_zone: None,
+            node_group: None,
+            ip: "127.0.0.1".parse().unwrap(),
+            port: Some(port),
+            mac: MAC.parse().unwrap(),
+            address: format!("http://127.0.0.1:{port}"),
+            credentials_profile: None,
+            username: String::new(),
+            password: String::new(),
+            labels: Default::default(),
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let (_signal, shutdown) = watch::channel(false);
+        collect_inventory_with_retry(&source, vec![target], 1, &retry, sender, Shutdown(shutdown))
+            .await
+            .unwrap();
+        let held = receiver.try_recv().unwrap();
+        assert_eq!(held.source.mac, MAC);
+        assert!(held.target_error.as_ref().unwrap().contains("500"));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "retry must not reuse the phase's old HTTP client"
+        );
+        server.abort();
     }
 
     #[tokio::test]

@@ -54,22 +54,32 @@ impl BmcProxyConfig {
     /// Always verify the proxy, regardless of the direct-BMC insecure TLS flag.
     pub fn client(&self, timeout: Duration) -> Result<reqwest::Client, Box<dyn Error>> {
         self.endpoint()?;
-        let ca =
-            std::fs::read(&self.ca_cert_path).map_err(|_| "failed to read bmc_proxy CA bundle")?;
-        let certificates = reqwest::Certificate::from_pem_bundle(&ca)
-            .map_err(|_| "invalid bmc_proxy CA bundle")?;
+        let ca = read_tls_file(&self.ca_cert_path, "CA bundle")?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&ca).map_err(|error| {
+            format!(
+                "invalid bmc_proxy CA bundle {}: {}",
+                self.ca_cert_path.display(),
+                error_chain(&error)
+            )
+        })?;
         if certificates.is_empty() {
-            return Err("bmc_proxy CA bundle contains no certificates".into());
+            return Err(format!(
+                "bmc_proxy CA bundle {} contains no certificates",
+                self.ca_cert_path.display()
+            )
+            .into());
         }
-        let mut identity = std::fs::read(&self.client_cert_path)
-            .map_err(|_| "failed to read bmc_proxy client certificate")?;
+        let mut identity = read_tls_file(&self.client_cert_path, "client certificate")?;
         identity.push(b'\n');
-        identity.extend(
-            std::fs::read(&self.client_key_path)
-                .map_err(|_| "failed to read bmc_proxy client key")?,
-        );
-        let identity = reqwest::Identity::from_pem(&identity)
-            .map_err(|_| "invalid bmc_proxy client certificate or key")?;
+        identity.extend(read_tls_file(&self.client_key_path, "client key")?);
+        let identity = reqwest::Identity::from_pem(&identity).map_err(|error| {
+            format!(
+                "invalid bmc_proxy client certificate {} or key {}: {}",
+                self.client_cert_path.display(),
+                self.client_key_path.display(),
+                error_chain(&error)
+            )
+        })?;
         let mut builder = reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
@@ -82,10 +92,38 @@ impl BmcProxyConfig {
         for certificate in certificates {
             builder = builder.add_root_certificate(certificate);
         }
-        builder
-            .build()
-            .map_err(|_| "failed to build bmc_proxy TLS client".into())
+        builder.build().map_err(|error| {
+            format!(
+                "failed to build bmc_proxy TLS client: {}",
+                error_chain(&error)
+            )
+            .into()
+        })
     }
+}
+
+fn read_tls_file(path: &Path, description: &str) -> Result<Vec<u8>, std::io::Error> {
+    std::fs::read(path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to read bmc_proxy {description} {} ({:?}): {error}",
+                path.display(),
+                error.kind()
+            ),
+        )
+    })
+}
+
+fn error_chain(error: &dyn Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 /// MAC routing preserves the configured Fleet identity even if the BMC IP changes.
@@ -115,6 +153,59 @@ mod tests {
             client_cert_path: "client.pem".into(),
             client_key_path: "client.key".into(),
         }
+    }
+
+    #[test]
+    fn tls_file_diagnostics_preserve_path_kind_and_parse_cause() {
+        let directory =
+            std::env::temp_dir().join(format!("fleetint-proxy-errors-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut config = config("https://proxy.example.com");
+        config.ca_cert_path = directory.join("missing.pem");
+        let missing = config.client(Duration::from_secs(1)).unwrap_err();
+        assert_eq!(
+            missing.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(
+            missing
+                .to_string()
+                .contains(config.ca_cert_path.to_str().unwrap())
+        );
+        assert!(missing.to_string().contains("NotFound"));
+        let directory_error = read_tls_file(&directory, "CA bundle").unwrap_err();
+        assert!(
+            directory_error
+                .to_string()
+                .contains(directory.to_str().unwrap())
+        );
+        assert!(
+            directory_error
+                .to_string()
+                .contains(&format!("{:?}", directory_error.kind()))
+        );
+        config.ca_cert_path = directory.join("invalid.pem");
+        std::fs::write(
+            &config.ca_cert_path,
+            "-----BEGIN CERTIFICATE-----\nnot-base64-sensitive-value\n-----END CERTIFICATE-----",
+        )
+        .unwrap();
+        let invalid = config
+            .client(Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            invalid.contains(config.ca_cert_path.to_str().unwrap()),
+            "{invalid}"
+        );
+        assert!(invalid.contains("invalid bmc_proxy CA bundle"), "{invalid}");
+        let parser_error =
+            reqwest::Certificate::from_pem_bundle(&std::fs::read(&config.ca_cert_path).unwrap())
+                .unwrap_err();
+        let cause = parser_error.source().unwrap().to_string();
+        assert!(invalid.contains(&cause), "{invalid}");
+        assert!(!invalid.contains("sensitive-value"), "{invalid}");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
