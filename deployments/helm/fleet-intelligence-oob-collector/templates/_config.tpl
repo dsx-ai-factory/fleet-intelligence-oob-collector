@@ -21,20 +21,20 @@ validation checks them, so a whitespace-only value is omitted, never empty. */}}
 {{- if eq (default dict .Values.endpointSource).type "nico" }}
 [endpoint_source]
 type = "nico"
-api_url = {{ required "endpointSource.nico.apiUrl is required" .Values.endpointSource.nico.apiUrl | toJson }}
-org = {{ required "endpointSource.nico.org is required" .Values.endpointSource.nico.org | toJson }}
-{{ with .Values.endpointSource.nico.siteId }}site_id = {{ toJson . }}
+api_url = {{ required "endpointSource.apiUrl is required" .Values.endpointSource.apiUrl | toJson }}
+org = {{ required "endpointSource.org is required" .Values.endpointSource.org | toJson }}
+{{ with .Values.endpointSource.siteId }}site_id = {{ toJson . }}
 {{ end -}}
-timeout_seconds = {{ .Values.endpointSource.nico.timeoutSeconds | default 30 }}
+timeout_seconds = {{ .Values.endpointSource.timeoutSeconds | default 30 }}
 
 [endpoint_source.oauth2]
-token_url = {{ required "endpointSource.nico.tokenUrl is required" .Values.endpointSource.nico.tokenUrl | toJson }}
+token_url = {{ required "endpointSource.oauth2.tokenUrl is required" .Values.endpointSource.oauth2.tokenUrl | toJson }}
 client_id_file = "/run/secrets/nico-oauth2/client_id"
 client_secret_file = "/run/secrets/nico-oauth2/client_secret"
-scopes = {{ .Values.endpointSource.nico.scopes | default list | toJson }}
+scopes = {{ .Values.endpointSource.oauth2.scopes | default list | toJson }}
 
 [endpoint_source.bmc_proxy]
-url = {{ required "endpointSource.nico.bmcProxy.url is required" .Values.endpointSource.nico.bmcProxy.url | toJson }}
+url = {{ required "endpointSource.bmcProxy.url is required" .Values.endpointSource.bmcProxy.url | toJson }}
 ca_cert_file = "/run/secrets/nico-bmc-proxy/ca.crt"
 client_cert_file = "/run/secrets/nico-bmc-proxy/tls.crt"
 client_key_file = "/run/secrets/nico-bmc-proxy/tls.key"

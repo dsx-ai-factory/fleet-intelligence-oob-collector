@@ -14,22 +14,20 @@ inventory:
   nodeGroup: "" # Default node group for every static target; leave empty for NICo.
   labels: {} # Default labels applied to every target.
 
-# Helm groups NICo-only deployment settings under endpointSource.nico.
-# Generated TOML nests login under endpoint_source.oauth2 and transport under
-# endpoint_source.bmc_proxy; see docs/configuration.md for the mapping.
+# Endpoint source configuration mirrors collector TOML using camelCase keys.
 endpointSource:
   type: static # static | nico
-  nico:
-    apiUrl: "" # HTTPS REST prefix, including /v2.
-    org: ""
-    siteId: "" # Optional proxy site; unset requires discovered machines to share one site.
+  apiUrl: "" # NICo HTTPS REST prefix, including /v2.
+  org: ""
+  siteId: "" # Optional proxy site; unset requires discovered machines to share one site.
+  timeoutSeconds: 30 # Whole-discovery budget (1-3600); raise for large organizations.
+  oauth2:
     tokenUrl: "" # OAuth2 token endpoint.
-    oauth2CredentialsSecretName: "" # Keys: client_id and client_secret.
+    credentialsSecretName: "" # Keys: client_id and client_secret.
     scopes: [] # Scopes required by the configured identity provider.
-    timeoutSeconds: 30 # Whole-discovery budget (1-3600); raise for large organizations.
-    bmcProxy:
-      url: "" # Required HTTPS origin for NICo's authenticated BMC proxy.
-      tlsSecretName: "" # Required Secret keys: ca.crt, tls.crt, tls.key.
+  bmcProxy:
+    url: "" # Required HTTPS origin for NICo's authenticated BMC proxy.
+    tlsSecretName: "" # Required Secret keys: ca.crt, tls.crt, tls.key.
 
 # Shared BMC JSON file; credential values belong in the Secret.
 credentials:

@@ -27,7 +27,7 @@ Each target needs a unique BMC MAC and an IP address in `address`. Set `port` se
 
 The two Secrets hold the [BMC credentials file](../../../credentials.example.json) and the service key for Fleet Intelligence with the **Enroll Machines** scope. Create them by hand, or sync them from Vault or OpenBao with the [examples](../examples/) and the [credentials guide](../../../docs/credentials.md).
 
-See [Fleet Intelligence connection](../../../docs/configuration.md#fleet-intelligence-connection) for how the chart selects the service key Secret, including compatibility with existing deployments.
+See [Fleet Intelligence connection](../../../docs/configuration.md#fleet-intelligence-connection) for how the chart selects the service key Secret.
 
 ## Choosing components
 
@@ -56,6 +56,4 @@ After you change values, run `helm upgrade`. See [rotation and ownership](../../
 
 ## NICo REST target discovery
 
-Set `endpointSource.type=nico` and configure REST access through `endpointSource.nico`. Set `endpointSource.nico.bmcProxy.url` and `endpointSource.nico.bmcProxy.tlsSecretName` (keys `ca.crt`, `tls.crt`, `tls.key`). Optionally set `endpointSource.nico.siteId` to the site served by that proxy. When unset, discovery lists machines across the organization and rejects a listing spanning multiple sites. NICo mode mounts the OAuth2 and proxy TLS Secrets instead of BMC credentials. Omit `inventory.targets` and disable the bundled health and gateway workloads. See [endpoint source configuration](../../../docs/configuration.md#endpoint-source) for the values and Secret requirements.
-
-The Helm values intentionally group NICo settings under `endpointSource.nico`; generated TOML groups authentication and transport under `endpoint_source.oauth2` and `endpoint_source.bmc_proxy`. See the [Helm-to-TOML mapping](../../../docs/configuration.md#endpoint-source) for exact field names and Secret-file references.
+Set `endpointSource.type=nico` and configure REST access through `endpointSource.apiUrl`, `endpointSource.org`, and `endpointSource.oauth2`. Set `endpointSource.bmcProxy.url` and `endpointSource.bmcProxy.tlsSecretName` (keys `ca.crt`, `tls.crt`, `tls.key`). Optionally set `endpointSource.siteId` to the site served by that proxy. When unset, discovery lists machines across the organization and rejects a listing spanning multiple sites. NICo mode mounts the OAuth2 and proxy TLS Secrets instead of BMC credentials. Omit `inventory.targets` and disable the bundled health and gateway workloads. See [endpoint source configuration](../../../docs/configuration.md#endpoint-source) for the values and Secret requirements.

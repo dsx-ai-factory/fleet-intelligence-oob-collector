@@ -51,12 +51,12 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
     def render(self, **overrides):
         settings = {
             "endpointSource.type": "nico",
-            "endpointSource.nico.apiUrl": "https://nico.example.com/v2",
-            "endpointSource.nico.org": "example-org",
-            "endpointSource.nico.oauth2CredentialsSecretName": "nico-oauth2-credentials",
-            "endpointSource.nico.tokenUrl": "https://idp.example.com/token",
-            "endpointSource.nico.bmcProxy.url": "https://proxy.example.com:1079",
-            "endpointSource.nico.bmcProxy.tlsSecretName": "nico-bmc-proxy-client",
+            "endpointSource.apiUrl": "https://nico.example.com/v2",
+            "endpointSource.org": "example-org",
+            "endpointSource.oauth2.credentialsSecretName": "nico-oauth2-credentials",
+            "endpointSource.oauth2.tokenUrl": "https://idp.example.com/token",
+            "endpointSource.bmcProxy.url": "https://proxy.example.com:1079",
+            "endpointSource.bmcProxy.tlsSecretName": "nico-bmc-proxy-client",
             "nicoHardwareHealth.enabled": False,
             "otelGateway.enabled": False,
         } | overrides
@@ -101,29 +101,29 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
         self.assertIn("mountPath: /run/secrets/nico-bmc-proxy", result.stdout)
 
     def test_optional_nico_site_is_rendered_for_scoped_discovery(self):
-        result = self.render(**{"endpointSource.nico.siteId": "site-a"})
+        result = self.render(**{"endpointSource.siteId": "site-a"})
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
         self.assertEqual(config["endpoint_source"]["site_id"], "site-a")
 
     def test_configured_oauth2_scopes_are_rendered(self):
-        result = self.render(**{"endpointSource.nico.scopes": ["inventory.read", "site.read"]})
+        result = self.render(**{"endpointSource.oauth2.scopes": ["inventory.read", "site.read"]})
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
         self.assertEqual(config["endpoint_source"]["oauth2"]["scopes"], ["inventory.read", "site.read"])
 
     def test_null_oauth2_scopes_render_as_an_empty_toml_array(self):
-        result = self.render(**{"endpointSource.nico.scopes": None})
+        result = self.render(**{"endpointSource.oauth2.scopes": None})
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
         self.assertEqual(config["endpoint_source"]["oauth2"]["scopes"], [])
 
     def test_missing_timeout_renders_the_default(self):
-        # --reuse-values upgrades omit defaults added after the original install.
-        result = self.render(**{"endpointSource.nico.timeoutSeconds": None})
+        # An omitted discovery budget uses its default.
+        result = self.render(**{"endpointSource.timeoutSeconds": None})
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
@@ -143,13 +143,15 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
                     self.assertNotIn("node_group", config)
 
     def test_discovery_rejects_missing_access_and_ambiguous_deployments(self):
-        cases = [{f"endpointSource.nico.{key}": ""} for key in ("apiUrl", "org", "tokenUrl", "oauth2CredentialsSecretName", "bmcProxy.url", "bmcProxy.tlsSecretName")]
+        cases = [{f"endpointSource.{key}": ""} for key in ("apiUrl", "org", "oauth2.tokenUrl", "oauth2.credentialsSecretName", "bmcProxy.url", "bmcProxy.tlsSecretName")]
         cases.extend([
-            {"endpointSource.nico.credentialsProfile": "bmc"},
-            {"endpointSource.nico.bmcProxy.url": "http://proxy.example.com"},
-            {"endpointSource.nico.bmcProxy.tlsSecretName": "   "},
-            {"endpointSource.nico.apiName": "carbide"},
-            {"endpointSource.nico.siteId": "   "},
+            {"endpointSource.credentialsProfile": "bmc"},
+            {"endpointSource.unexpectedSetting": "unused"},
+            {"endpointSource.oauth2.unexpectedSetting": "unused"},
+            {"endpointSource.bmcProxy.unexpectedSetting": "unused"},
+            {"endpointSource.bmcProxy.url": "http://proxy.example.com"},
+            {"endpointSource.bmcProxy.tlsSecretName": "   "},
+            {"endpointSource.siteId": "   "},
             {"inventory.targets": [{"address": "192.0.2.1", "mac": "00:11:22:33:44:55"}]},
             {"inventory.computeZone": "zone-a"},
             {"inventory.nodeGroup": "group-a"},
@@ -163,11 +165,11 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
 
 
 class NicoHelmTests(unittest.TestCase):
-    def test_legacy_static_values_allow_missing_endpoint_source_settings(self):
-        # --reuse-values can omit defaults introduced after the original install.
-        # Helm removes null keys during coalescing, reproducing those value shapes.
+    def test_static_source_allows_missing_optional_source_settings(self):
+        # Missing optional source settings do not change static rendering.
+        # Helm removes null keys during value coalescing.
         expected = (CHART / "ci/expected-configmap.yaml").read_text()
-        for missing in ["endpointSource", "endpointSource.type", "endpointSource.nico"]:
+        for missing in ["endpointSource", "endpointSource.type", "endpointSource.oauth2", "endpointSource.bmcProxy"]:
             with self.subTest(missing=missing):
                 result = subprocess.run([
                     "helm", "template", "test", str(CHART),

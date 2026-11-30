@@ -121,7 +121,7 @@ spec:
         {{- if eq (default dict .Values.endpointSource).type "nico" }}
         - name: nico-oauth2-credentials
           secret:
-            secretName: {{ required "endpointSource.nico.oauth2CredentialsSecretName is required" .Values.endpointSource.nico.oauth2CredentialsSecretName | quote }}
+            secretName: {{ required "endpointSource.oauth2.credentialsSecretName is required" .Values.endpointSource.oauth2.credentialsSecretName | quote }}
             defaultMode: 0440
             items:
               - key: client_id
@@ -130,7 +130,7 @@ spec:
                 path: client_secret
         - name: nico-bmc-proxy-tls
           secret:
-            secretName: {{ .Values.endpointSource.nico.bmcProxy.tlsSecretName | default "" | trim | required "endpointSource.nico.bmcProxy.tlsSecretName is required" | quote }}
+            secretName: {{ .Values.endpointSource.bmcProxy.tlsSecretName | default "" | trim | required "endpointSource.bmcProxy.tlsSecretName is required" | quote }}
             defaultMode: 0440
             items:
               - key: ca.crt
