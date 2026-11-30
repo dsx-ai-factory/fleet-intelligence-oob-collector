@@ -28,6 +28,19 @@ OOB collector ──────────────► inventory and attest
 
 The OOB collector enrolls with Fleet Intelligence and uploads inventory from configured BMCs in batches. It preserves successfully collected data when an individual Redfish domain fails. GPU attestation uses backend-issued nonces and configured BMC MACs. Attestation needs the node's inventory to have been uploaded at least once. NICo reads the shared target configuration and BMC credentials to export metrics and logs through the gateway.
 
+## Getting started
+
+For a first Kubernetes installation, start with one BMC and use the bundled NICo health service and telemetry gateway. If NICo already monitors that BMC, use the [manual Helm steps for an existing NICo deployment](docs/installation.md#keep-an-existing-nico-deployment).
+
+Run the interactive installer from a terminal with Bash 3.2 or later, Helm 3 or 4, and `kubectl`:
+
+```bash
+curl --fail --silent --show-error \
+  https://raw.githubusercontent.com/dsx-ai-factory/fleet-intelligence-oob-collector/main/install.sh | bash
+```
+
+See [interactive installation](docs/installation.md#interactive-installation) for installer options and prerequisites.
+
 ## Documentation
 
 - For Kubernetes and Linux installation, target discovery, credentials, and troubleshooting, see the [OOB Collector documentation](https://docs.nvidia.com/fleet-intel/oob-collector). Choose the version that matches your Helm chart or Linux package release.
