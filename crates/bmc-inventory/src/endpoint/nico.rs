@@ -36,15 +36,22 @@ pub struct NicoRestConfig {
     /// Optional site served by the required BMC proxy.
     #[serde(default)]
     pub site_id: Option<String>,
+    pub oauth2: NicoOAuth2Config,
+    pub bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig,
+    /// Whole-discovery budget, including credential loading, OAuth2, and all pages.
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NicoOAuth2Config {
     pub token_url: String,
     pub client_id_file: PathBuf,
     pub client_secret_file: PathBuf,
     /// Scopes requested from the identity provider; empty omits the scope parameter.
     #[serde(default)]
     pub scopes: Vec<String>,
-    /// Whole-discovery budget, including credential loading, OAuth2, and all pages.
-    #[serde(default = "default_timeout")]
-    pub timeout_seconds: u64,
 }
 
 fn default_timeout() -> u64 {
@@ -66,12 +73,12 @@ impl NicoRestEndpointSource {
     /// the config directory by the caller before constructing this source.
     pub fn new(config: NicoRestConfig) -> Result<Self> {
         let mut url = https_url("NICo api_url", &config.api_url)?;
-        let token_url = https_url("OAuth2 token_url", &config.token_url)?;
+        let token_url = https_url("OAuth2 token_url", &config.oauth2.token_url)?;
         if config.org.trim().is_empty()
             || config.org == "."
             || config.org == ".."
-            || !config.client_id_file.is_absolute()
-            || !config.client_secret_file.is_absolute()
+            || !config.oauth2.client_id_file.is_absolute()
+            || !config.oauth2.client_secret_file.is_absolute()
             || !(1..=3600).contains(&config.timeout_seconds)
         {
             return Err("NICo requires organization, absolute OAuth2 client credential paths, timeout_seconds in 1..=3600".into());
@@ -109,8 +116,8 @@ impl NicoRestEndpointSource {
         let started = Instant::now();
         // Read mounted Secret files for every exchange. A new discovery never
         // reuses credentials or a bearer token across a Vault/VSO rotation.
-        let client_id = read_client_credential(&self.config.client_id_file).await?;
-        let client_secret = read_client_credential(&self.config.client_secret_file).await?;
+        let client_id = read_client_credential(&self.config.oauth2.client_id_file).await?;
+        let client_secret = read_client_credential(&self.config.oauth2.client_secret_file).await?;
         let authorization = self
             .request_access_token(&client_id, &client_secret)
             .await?;
@@ -123,8 +130,8 @@ impl NicoRestEndpointSource {
     /// HTTP Basic client authentication.
     fn token_request(&self, client_id: &str, client_secret: &str) -> reqwest::RequestBuilder {
         let mut form = vec![("grant_type", "client_credentials".to_string())];
-        if !self.config.scopes.is_empty() {
-            form.push(("scope", self.config.scopes.join(" ")));
+        if !self.config.oauth2.scopes.is_empty() {
+            form.push(("scope", self.config.oauth2.scopes.join(" ")));
         }
         // RFC 6749 section 2.3.1 form-encodes both values before Basic
         // encoding, so a `:` in the client ID cannot split the pair.
@@ -805,10 +812,18 @@ mod tests {
             api_url: "https://nico.example.com/v2/".into(),
             org: "example".into(),
             site_id: None,
-            token_url: "https://idp.example.com/token".into(),
-            client_id_file: path.with_extension("id"),
-            client_secret_file: path,
-            scopes: vec!["test-scope".into()],
+            oauth2: NicoOAuth2Config {
+                token_url: "https://idp.example.com/token".into(),
+                client_id_file: path.with_extension("id"),
+                client_secret_file: path,
+                scopes: vec!["test-scope".into()],
+            },
+            bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig {
+                url: "https://proxy.example.com".into(),
+                ca_cert_file: "/unused/ca.crt".into(),
+                client_cert_file: "/unused/client.crt".into(),
+                client_key_file: "/unused/client.key".into(),
+            },
             timeout_seconds: 2,
         }
     }
@@ -897,7 +912,7 @@ mod tests {
         let token = CredentialFiles::new("fixture-secret");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut source = NicoRestEndpointSource::new(config(token.0.clone())).unwrap();
-        source.config.scopes = scopes;
+        source.config.oauth2.scopes = scopes;
         source.machines_url = Url::parse(&format!(
             "http://{}/v2/org/example/nico/machine",
             listener.local_addr().unwrap()
@@ -909,7 +924,7 @@ mod tests {
             .build()
             .unwrap();
         source.sites_url = source.machines_url.join("site").unwrap();
-        let requested_scopes = source.config.scopes.join(" ");
+        let requested_scopes = source.config.oauth2.scopes.join(" ");
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
             let mut replies = replies.into_iter().peekable();
@@ -1085,7 +1100,7 @@ mod tests {
             body(&request),
             "grant_type=client_credentials&scope=test-scope"
         );
-        source.config.scopes = vec![];
+        source.config.oauth2.scopes = vec![];
         let request = source.token_request("id", "secret").build().unwrap();
         assert_eq!(body(&request), "grant_type=client_credentials");
     }

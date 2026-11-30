@@ -244,7 +244,7 @@ impl fmt::Debug for Target {
 #[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
-    nico_health: NicoHealthSettings,
+    nico_health: Option<NicoHealthSettings>,
     #[serde(default)]
     compute_zone: Option<String>,
     #[serde(default)]
@@ -253,9 +253,6 @@ struct Config {
     labels: BTreeMap<String, String>,
     #[serde(default)]
     credentials: Option<CredentialsConfig>,
-    // NICo-only transport policy; other endpoint sources connect directly.
-    #[serde(default)]
-    bmc_proxy: Option<bmc_dispatch::proxy::BmcProxyConfig>,
     #[serde(default)]
     targets: Vec<RawTargetConfig>,
     #[serde(default)]
@@ -267,7 +264,7 @@ struct Config {
 enum SourceSelection {
     #[default]
     Static,
-    Nico(NicoRestConfig),
+    Nico(Box<NicoRestConfig>),
 }
 
 #[derive(Deserialize)]
@@ -398,7 +395,8 @@ impl ParsedConfig {
         match self.source {
             SourceSelection::Nico(config) => Ok(SourceConfig {
                 source: Box::new(
-                    NicoRestEndpointSource::new(config).map_err(|error| error as Box<dyn Error>)?,
+                    NicoRestEndpointSource::new(*config)
+                        .map_err(|error| error as Box<dyn Error>)?,
                 ),
                 settings: self.settings,
             }),
@@ -437,7 +435,7 @@ fn parse_raw_config(contents: &str, path: &str) -> Result<Config, Box<dyn Error>
     toml::from_str(contents).map_err(|error: toml::de::Error| {
         // Invalid input may contain secrets; never echo TOML input.
         let offset = error.span().map(|span| span.start).unwrap_or_default();
-        format!("invalid TOML config {path} at byte {offset}; expected static targets with [credentials].file or a NICo endpoint_source with [bmc_proxy]").into()
+        format!("invalid TOML config {path} at byte {offset}; expected static targets with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
     })
 }
 
@@ -457,20 +455,21 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
             if config.credentials.is_some() {
                 return Err("NICo mode uses bmc_proxy mTLS; remove [credentials]".into());
             }
-            if config.bmc_proxy.is_none() {
-                return Err("NICo mode requires [bmc_proxy]".into());
+            if config.nico_health.is_some() {
+                return Err(
+                    "NICo mode uses the site's existing health service; remove [nico_health]"
+                        .into(),
+                );
             }
         }
         SourceSelection::Static => {
-            if config.bmc_proxy.is_some() {
-                return Err("bmc_proxy requires NICo endpoint_source".into());
-            }
             if config.credentials.is_none() {
                 return Err("static targets require [credentials].file".into());
             }
         }
     }
-    config.nico_health.validate()?;
+    let nico_health = config.nico_health.unwrap_or_default();
+    nico_health.validate()?;
     validate_nico_labels("labels", &config.labels)?;
     let defaults = EndpointDefaults {
         compute_zone: normalize_config_value("compute_zone", config.compute_zone)?,
@@ -478,29 +477,33 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
         labels: config.labels,
     };
     let config_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
-    if let SourceSelection::Nico(source) = &mut config.endpoint_source {
-        for path in [&mut source.client_id_file, &mut source.client_secret_file] {
+    let bmc_proxy = if let SourceSelection::Nico(source) = &mut config.endpoint_source {
+        for path in [
+            &mut source.oauth2.client_id_file,
+            &mut source.oauth2.client_secret_file,
+        ] {
             if path.as_os_str().is_empty() {
                 return Err("OAuth2 client credential paths must not be empty".into());
             }
             *path = std::path::absolute(config_dir.join(&*path))?;
         }
-    }
+        source.bmc_proxy.resolve_paths(config_dir)?;
+        Some(source.bmc_proxy.clone())
+    } else {
+        None
+    };
     // Keep symlinks intact so atomic credential-file replacement still works.
     let credentials_file = config
         .credentials
         .map(|credentials| std::path::absolute(config_dir.join(credentials.file)))
         .transpose()?;
-    if let Some(proxy) = &mut config.bmc_proxy {
-        proxy.resolve_paths(config_dir)?;
-    }
     Ok(ParsedConfig {
         targets: config.targets,
         source: config.endpoint_source,
         settings: EndpointConfig {
             credentials_file,
-            bmc_proxy: config.bmc_proxy,
-            nico_health: config.nico_health,
+            bmc_proxy,
+            nico_health,
             defaults,
         },
     })
@@ -1904,31 +1907,23 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let _cleanup = TestDirectoryCleanup(directory.clone());
         let path = directory.join("config.toml");
-        let input = r#"
-            [bmc_proxy]
-            url = "https://proxy.example.com"
-            ca_cert_path = "proxy-ca.pem"
-            client_cert_path = "client.pem"
-            client_key_path = "client.key"
-            [endpoint_source]
-            type = "nico"
-            api_url = "https://nico.example.com/v2"
-            org = "example"
-            token_url = "https://idp.example.com/token"
-            client_id_file = "client_id"
-            client_secret_file = "client_secret"
-        "#;
-        std::fs::write(&path, input).unwrap();
+        let input = NICO_PROXY_CONFIG
+            .replace("oauth-id", "client_id")
+            .replace("oauth-secret", "client_secret");
+        std::fs::write(&path, &input).unwrap();
         // An invalid client ID proves the rooted credential file was read. No request is
         // sent and the nonexistent BMC credential file must not be consulted.
         std::fs::write(directory.join("client_id"), "invalid\nheader-value").unwrap();
         let path = path.to_str().unwrap();
-        let parsed = parse_config_parts(input, path).unwrap();
+        let parsed = parse_config_parts(&input, path).unwrap();
         let SourceSelection::Nico(config) = parsed.source else {
             panic!("NICo source not selected")
         };
-        assert_eq!(config.client_id_file, directory.join("client_id"));
-        assert_eq!(config.client_secret_file, directory.join("client_secret"));
+        assert_eq!(config.oauth2.client_id_file, directory.join("client_id"));
+        assert_eq!(
+            config.oauth2.client_secret_file,
+            directory.join("client_secret")
+        );
         let selected = load_source_config(path).await.unwrap();
         let discovery_error = selected.source.discover().await.unwrap_err().to_string();
         assert!(discovery_error.contains("OAuth2 client credential files"));
@@ -1944,18 +1939,21 @@ mod tests {
     }
 
     const NICO_PROXY_CONFIG: &str = r#"
+        [labels]
+        environment = "production"
         [endpoint_source]
         type = "nico"
         api_url = "https://nico.example.com/v2"
         org = "example"
+        [endpoint_source.oauth2]
         token_url = "https://idp.example.com/token"
         client_id_file = "oauth-id"
         client_secret_file = "oauth-secret"
-        [bmc_proxy]
+        [endpoint_source.bmc_proxy]
         url = "https://proxy.example.com:1079"
-        ca_cert_path = "proxy-ca.pem"
-        client_cert_path = "client.pem"
-        client_key_path = "client.key"
+        ca_cert_file = "proxy-ca.pem"
+        client_cert_file = "client.pem"
+        client_key_file = "client.key"
     "#;
 
     #[tokio::test]
@@ -1965,7 +1963,7 @@ mod tests {
         assert!(parsed.settings.credentials_file.is_none());
         let proxy = parsed.settings.bmc_proxy.as_ref().unwrap();
         assert_eq!(
-            proxy.client_key_path,
+            proxy.client_key_file,
             path.parent().unwrap().join("client.key")
         );
         let mut endpoint = provider_endpoint();
@@ -1978,6 +1976,13 @@ mod tests {
         assert!(resolved.targets[0].username.is_empty());
         assert!(resolved.targets[0].password.is_empty());
         assert!(resolved.targets[0].credentials_profile.is_none());
+        assert_eq!(
+            resolved.targets[0]
+                .labels
+                .get("environment")
+                .map(String::as_str),
+            Some("production")
+        );
         assert!(resolved.credentials_file.is_none());
         assert!(resolved.bmc_proxy.is_some());
         endpoint.credentials_profile = Some("bmc".into());
@@ -1999,19 +2004,45 @@ mod tests {
     }
 
     #[test]
-    fn nico_requires_proxy_and_rejects_local_bmc_credentials() {
+    fn nico_requires_nested_auth_and_rejects_static_or_health_settings() {
         for (input, expected) in [
             (
                 NICO_PROXY_CONFIG
-                    .split("[bmc_proxy]")
+                    .split("[endpoint_source.bmc_proxy]")
                     .next()
                     .unwrap()
                     .to_string(),
-                "requires [bmc_proxy]",
+                "invalid TOML",
+            ),
+            (
+                NICO_PROXY_CONFIG.replace("[endpoint_source.oauth2]", "[oauth2]"),
+                "invalid TOML",
+            ),
+            (
+                NICO_PROXY_CONFIG.replace("[endpoint_source.bmc_proxy]", "[bmc_proxy]"),
+                "invalid TOML",
             ),
             (
                 format!("{NICO_PROXY_CONFIG}\n[credentials]\nfile='never-read.json'"),
                 "remove [credentials]",
+            ),
+            (
+                format!("{NICO_PROXY_CONFIG}\n[nico_health]"),
+                "remove [nico_health]",
+            ),
+            (
+                format!("{NICO_PROXY_CONFIG}\n[nico_health]\nsensors_enabled=false"),
+                "remove [nico_health]",
+            ),
+            (
+                format!(
+                    "{NICO_PROXY_CONFIG}\n[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'"
+                ),
+                "cannot be combined",
+            ),
+            (
+                format!("credentials_profile='bmc'\n{NICO_PROXY_CONFIG}"),
+                "invalid TOML",
             ),
             (
                 NICO_PROXY_CONFIG.replace(
@@ -2025,11 +2056,9 @@ mod tests {
                 "require [credentials].file",
             ),
             (
-                format!(
-                    "[credentials]\nfile='unused.json'\n[bmc_proxy]{}",
-                    NICO_PROXY_CONFIG.split("[bmc_proxy]").nth(1).unwrap()
-                ),
-                "requires NICo endpoint_source",
+                "[credentials]\nfile='unused.json'\n[bmc_proxy]\nurl='https://proxy.example.com'"
+                    .into(),
+                "invalid TOML",
             ),
         ] {
             let error = parse_config_parts(&input, "config.toml")
@@ -2063,7 +2092,7 @@ mod tests {
                 .len(),
             1
         );
-        let nico = "[bmc_proxy]\nurl='https://proxy.example.com'\nca_cert_path='ca.pem'\nclient_cert_path='client.pem'\nclient_key_path='client.key'\n[endpoint_source]\ntype='nico'\napi_url='https://nico.example.com/v2'\norg='example'\ntoken_url='https://idp.example.com/token'\nclient_id_file='client_id'\nclient_secret_file='client_secret'\n";
+        let nico = NICO_PROXY_CONFIG;
         let mixed = format!("{nico}\n[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'");
         assert!(
             parse_config_parts(&mixed, "config.toml")
@@ -2081,12 +2110,12 @@ mod tests {
             assert!(error.contains("from NICo sites"), "{error}");
         }
         for invalid in [
-            nico.replace("type='nico'", "type='netbox'"),
+            nico.replace("type = \"nico\"", "type = \"netbox\""),
             nico.replace(
-                "token_url='https://idp.example.com/token'\nclient_id_file='client_id'\nclient_secret_file='client_secret'",
-                "token_url='https://idp.example.com/token'\nclient_id_file='client_id'\nclient_secret_file='client_secret'\npassword='private-value'",
+                "[endpoint_source.oauth2]",
+                "[endpoint_source.oauth2]\npassword='private-value'",
             ),
-            nico.replace("client_id_file='client_id'", "client_id_file=''"),
+            nico.replace("client_id_file = \"oauth-id\"", "client_id_file = \"\""),
         ] {
             let error = parse_config_parts(&invalid, "config.toml")
                 .err()

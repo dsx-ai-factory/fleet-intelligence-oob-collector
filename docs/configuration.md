@@ -59,6 +59,8 @@ All site and machine pages must succeed before BMC collection begins. A failed d
 
 Deploy NICo integration on Kubernetes through Helm. Configure discovery and proxy access with the values above, and disable the bundled NICo health and telemetry gateway workloads. NICo integration is not supported by the Linux packages. For local development tests, [config.nico.example.toml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/config.nico.example.toml) exercises the same NICo API and BMC proxy path. See [rotation and ownership](credentials.md#rotation-and-ownership) for certificate renewal. Use `bmc-collector discover --config config.nico.example.toml` with your local test endpoints and OAuth2 credential paths to inspect discovered targets without contacting BMCs.
 
+The local NICo configuration keeps REST authentication in `[endpoint_source.oauth2]` and proxy transport in `[endpoint_source.bmc_proxy]`. Set the proxy TLS paths with `ca_cert_file`, `client_cert_file`, and `client_key_file`. Optional top-level `[labels]` apply to every discovered target. NICo mode rejects top-level `compute_zone` and `node_group`, `[credentials]`, `[[targets]]`, `credentials_profile`, and `[nico_health]`; placement comes from the site and health collection stays with the existing NICo service.
+
 ## Targets
 
 List one entry under `inventory.targets` for each BMC. The collector and NICo hardware health both read this list.

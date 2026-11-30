@@ -79,22 +79,26 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
         self.assertNotIn("targets", config)
         self.assertEqual(config["endpoint_source"], {
             "type": "nico", "api_url": "https://nico.example.com/v2", "org": "example-org",
-            "token_url": "https://idp.example.com/token",
-            "client_id_file": "/run/secrets/nico-oauth2/client_id",
-            "client_secret_file": "/run/secrets/nico-oauth2/client_secret",
-            "scopes": [],
             "timeout_seconds": 30,
+            "oauth2": {
+                "token_url": "https://idp.example.com/token",
+                "client_id_file": "/run/secrets/nico-oauth2/client_id",
+                "client_secret_file": "/run/secrets/nico-oauth2/client_secret",
+                "scopes": [],
+            },
+            "bmc_proxy": {
+                "url": "https://proxy.example.com:1079",
+                "ca_cert_file": "/run/secrets/nico-bmc-proxy/ca.crt",
+                "client_cert_file": "/run/secrets/nico-bmc-proxy/tls.crt",
+                "client_key_file": "/run/secrets/nico-bmc-proxy/tls.key",
+            },
         })
         self.assertNotIn("credentials", config)
+        self.assertNotIn("nico_health", config)
+        self.assertNotIn("bmc_proxy", config)
         self.assertNotIn("name: bmc-credentials", result.stdout)
         self.assertIn('secretName: "nico-bmc-proxy-client"', result.stdout)
         self.assertIn("mountPath: /run/secrets/nico-bmc-proxy", result.stdout)
-        self.assertEqual(config["bmc_proxy"], {
-            "url": "https://proxy.example.com:1079",
-            "ca_cert_path": "/run/secrets/nico-bmc-proxy/ca.crt",
-            "client_cert_path": "/run/secrets/nico-bmc-proxy/tls.crt",
-            "client_key_path": "/run/secrets/nico-bmc-proxy/tls.key",
-        })
 
     def test_optional_nico_site_is_rendered_for_scoped_discovery(self):
         result = self.render(**{"endpointSource.nico.siteId": "site-a"})
@@ -108,14 +112,14 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
-        self.assertEqual(config["endpoint_source"]["scopes"], ["inventory.read", "site.read"])
+        self.assertEqual(config["endpoint_source"]["oauth2"]["scopes"], ["inventory.read", "site.read"])
 
     def test_null_oauth2_scopes_render_as_an_empty_toml_array(self):
         result = self.render(**{"endpointSource.nico.scopes": None})
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
-        self.assertEqual(config["endpoint_source"]["scopes"], [])
+        self.assertEqual(config["endpoint_source"]["oauth2"]["scopes"], [])
 
     def test_missing_timeout_renders_the_default(self):
         # --reuse-values upgrades omit defaults added after the original install.

@@ -25,17 +25,19 @@ api_url = {{ required "endpointSource.nico.apiUrl is required" .Values.endpointS
 org = {{ required "endpointSource.nico.org is required" .Values.endpointSource.nico.org | toJson }}
 {{ with .Values.endpointSource.nico.siteId }}site_id = {{ toJson . }}
 {{ end -}}
+timeout_seconds = {{ .Values.endpointSource.nico.timeoutSeconds | default 30 }}
+
+[endpoint_source.oauth2]
 token_url = {{ required "endpointSource.nico.tokenUrl is required" .Values.endpointSource.nico.tokenUrl | toJson }}
 client_id_file = "/run/secrets/nico-oauth2/client_id"
 client_secret_file = "/run/secrets/nico-oauth2/client_secret"
 scopes = {{ .Values.endpointSource.nico.scopes | default list | toJson }}
-timeout_seconds = {{ .Values.endpointSource.nico.timeoutSeconds | default 30 }}
 
-[bmc_proxy]
+[endpoint_source.bmc_proxy]
 url = {{ required "endpointSource.nico.bmcProxy.url is required" .Values.endpointSource.nico.bmcProxy.url | toJson }}
-ca_cert_path = "/run/secrets/nico-bmc-proxy/ca.crt"
-client_cert_path = "/run/secrets/nico-bmc-proxy/tls.crt"
-client_key_path = "/run/secrets/nico-bmc-proxy/tls.key"
+ca_cert_file = "/run/secrets/nico-bmc-proxy/ca.crt"
+client_cert_file = "/run/secrets/nico-bmc-proxy/tls.crt"
+client_key_file = "/run/secrets/nico-bmc-proxy/tls.key"
 {{- else }}
 
 [credentials]
@@ -86,7 +88,7 @@ file = "/run/secrets/bmc/credentials.json"
 {{- $value := get $config $key -}}
 {{- if and (hasKey $config $key) (ne $value nil) -}}{{- $_ := set $nico $key $value -}}{{- end -}}
 {{- end }}
-{{ if $nico }}
+{{ if and $nico (ne (default dict .Values.endpointSource).type "nico") }}
 [nico_health]
 {{ range $key := keys $nico | sortAlpha -}}
 {{ regexReplaceAll "([A-Z])" $key "_${1}" | lower }} = {{ get $nico $key | toJson }}

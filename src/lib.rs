@@ -2119,12 +2119,12 @@ mod tests {
         let retry = InventoryRetry {
             bmc_proxy: Some(bmc_dispatch::proxy::BmcProxyConfig {
                 url: "https://proxy.example.com".into(),
-                ca_cert_path: std::env::temp_dir().join(format!(
+                ca_cert_file: std::env::temp_dir().join(format!(
                     "fleetint-retry-missing-{}-ca.pem",
                     std::process::id()
                 )),
-                client_cert_path: "unused.crt".into(),
-                client_key_path: "unused.key".into(),
+                client_cert_file: "unused.crt".into(),
+                client_key_file: "unused.key".into(),
             }),
             dispatcher,
             reload_credentials: Box::new(|_| panic!("proxy retries do not reload BMC passwords")),
