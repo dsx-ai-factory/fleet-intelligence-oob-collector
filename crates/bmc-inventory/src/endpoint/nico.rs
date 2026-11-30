@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -15,7 +14,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
-use super::{Endpoint, EndpointSnapshot, EndpointSource, EndpointSourceError};
+use super::{Endpoint, EndpointSnapshot, EndpointSource, EndpointSourceError, OAuth2Config};
 use crate::models::TargetKind;
 
 type Result<T> = std::result::Result<T, EndpointSourceError>;
@@ -36,22 +35,11 @@ pub struct NicoRestConfig {
     /// Optional site served by the required BMC proxy.
     #[serde(default)]
     pub site_id: Option<String>,
-    pub oauth2: NicoOAuth2Config,
+    pub oauth2: OAuth2Config,
     pub bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig,
     /// Whole-discovery budget, including credential loading, OAuth2, and all pages.
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct NicoOAuth2Config {
-    pub token_url: String,
-    pub client_id_file: PathBuf,
-    pub client_secret_file: PathBuf,
-    /// Scopes requested from the identity provider; empty omits the scope parameter.
-    #[serde(default)]
-    pub scopes: Vec<String>,
 }
 
 fn default_timeout() -> u64 {
@@ -783,6 +771,7 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -812,7 +801,7 @@ mod tests {
             api_url: "https://nico.example.com/v2/".into(),
             org: "example".into(),
             site_id: None,
-            oauth2: NicoOAuth2Config {
+            oauth2: OAuth2Config {
                 token_url: "https://idp.example.com/token".into(),
                 client_id_file: path.with_extension("id"),
                 client_secret_file: path,
