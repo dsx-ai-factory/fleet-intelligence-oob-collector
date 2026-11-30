@@ -23,6 +23,8 @@ validation checks them, so a whitespace-only value is omitted, never empty. */}}
 type = "nico"
 api_url = {{ required "endpointSource.nico.apiUrl is required" .Values.endpointSource.nico.apiUrl | toJson }}
 org = {{ required "endpointSource.nico.org is required" .Values.endpointSource.nico.org | toJson }}
+{{ with .Values.endpointSource.nico.siteId }}site_id = {{ toJson . }}
+{{ end -}}
 token_url = {{ required "endpointSource.nico.tokenUrl is required" .Values.endpointSource.nico.tokenUrl | toJson }}
 client_id_file = "/run/secrets/nico-oauth2/client_id"
 client_secret_file = "/run/secrets/nico-oauth2/client_secret"

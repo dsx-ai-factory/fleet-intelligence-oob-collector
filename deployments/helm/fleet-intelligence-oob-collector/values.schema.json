@@ -48,6 +48,10 @@
             "org": {
               "type": "string"
             },
+            "siteId": {
+              "type": "string",
+              "pattern": "^$|^[^\\s]+$"
+            },
             "oauth2CredentialsSecretName": {
               "type": "string"
             },

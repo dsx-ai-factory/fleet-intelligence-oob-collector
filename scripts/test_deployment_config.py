@@ -96,6 +96,13 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
             "client_key_path": "/run/secrets/nico-bmc-proxy/tls.key",
         })
 
+    def test_optional_nico_site_is_rendered_for_scoped_discovery(self):
+        result = self.render(**{"endpointSource.nico.siteId": "site-a"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
+        config = tomllib.loads(textwrap.dedent(contents))
+        self.assertEqual(config["endpoint_source"]["site_id"], "site-a")
+
     def test_configured_oauth2_scopes_are_rendered(self):
         result = self.render(**{"endpointSource.nico.scopes": ["inventory.read", "site.read"]})
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -138,7 +145,7 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
             {"endpointSource.nico.bmcProxy.url": "http://proxy.example.com"},
             {"endpointSource.nico.bmcProxy.tlsSecretName": "   "},
             {"endpointSource.nico.apiName": "carbide"},
-            {"endpointSource.nico.siteId": "obsolete-site"},
+            {"endpointSource.nico.siteId": "   "},
             {"inventory.targets": [{"address": "192.0.2.1", "mac": "00:11:22:33:44:55"}]},
             {"inventory.computeZone": "zone-a"},
             {"inventory.nodeGroup": "group-a"},

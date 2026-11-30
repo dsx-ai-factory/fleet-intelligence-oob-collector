@@ -9,6 +9,7 @@
 type = "nico"
 api_url = "https://nico.example.com/v2"
 org = "example-org"
+# site_id = "example-site" # Optional; unset requires machines to share one site.
 token_url = "https://idp.example.com/token"
 client_id_file = "/run/secrets/nico-oauth2/client_id"
 client_secret_file = "/run/secrets/nico-oauth2/client_secret"
