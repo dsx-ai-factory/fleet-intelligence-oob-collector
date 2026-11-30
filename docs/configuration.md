@@ -29,6 +29,22 @@ otelGateway:
   enabled: false
 ```
 
+The Helm layout intentionally differs from the collector TOML. Helm groups NICo-only deployment settings under `endpointSource.nico`, while the generated TOML nests REST authentication under `[endpoint_source.oauth2]` and proxy transport under `[endpoint_source.bmc_proxy]`. The BMC proxy is required only for the NICo source; static targets use direct access.
+
+The following Helm keys are relative to `endpointSource.nico`, and the TOML paths are relative to `endpoint_source`:
+
+| Helm key | Generated collector TOML |
+| --- | --- |
+| `apiUrl` | `api_url` |
+| `org` | `org` |
+| `siteId` | `site_id`, omitted when unset |
+| `timeoutSeconds` | `timeout_seconds` |
+| `tokenUrl` | `oauth2.token_url` |
+| `scopes` | `oauth2.scopes` |
+| `oauth2CredentialsSecretName` | Mounted Secret files referenced by `oauth2.client_id_file` and `oauth2.client_secret_file` |
+| `bmcProxy.url` | `bmc_proxy.url` |
+| `bmcProxy.tlsSecretName` | Mounted Secret files referenced by `bmc_proxy.ca_cert_file`, `bmc_proxy.client_cert_file`, and `bmc_proxy.client_key_file` |
+
 Your platform supplies the OAuth2 client and a Secret with `client_id` and `client_secret` keys. The identity needs permission to read the configured site, or list visible sites when `siteId` is unset, and read machine BMC metadata. The collector rereads the mounted files and obtains a fresh token for each discovery; `scopes` defaults to `[]`. `timeoutSeconds` bounds the whole discovery, defaults to 30, and accepts 1–3600 seconds. Discovery reads up to 100,000 machines per organization; raise `timeoutSeconds` for large organizations so every page fits in the budget. A shutdown waits for a discovery in progress. If that takes longer than the pod's 30-second termination grace period, Kubernetes stops the collector before it exits on its own; no collected data is lost, because discovery finishes before collection starts. Keep your Fleet Intelligence backend settings and service key. NICo mode requires the authenticated BMC proxy for inventory and attestation and uses no local BMC credential file or profile.
 
 Provide the proxy client identity and CA bundle in `endpointSource.nico.bmcProxy.tlsSecretName`, using the keys `tls.crt`, `tls.key`, and `ca.crt`. NICo must trust and authorize that client identity for the inventory GET requests and attestation measurement POST, data GET, and task-poll GET requests. The collector identifies each BMC with its MAC in a `Forwarded` header; the proxy resolves the target and supplies BMC credentials. The collector verifies the proxy certificate against this CA bundle even when `bmcCollector.redfish.insecureTls` is enabled. Proxy traffic bypasses environment HTTP/SOCKS proxies, and neither redirects nor proxy failures cause a direct Redfish connection to a BMC. The proxy must support MAC target selection and follow any required same-origin BMC redirects itself.

@@ -14,7 +14,9 @@ inventory:
   nodeGroup: "" # Default node group for every static target; leave empty for NICo.
   labels: {} # Default labels applied to every target.
 
-# Target source; NICo REST uses mounted OAuth2 client credentials.
+# Helm groups NICo-only deployment settings under endpointSource.nico.
+# Generated TOML nests login under endpoint_source.oauth2 and transport under
+# endpoint_source.bmc_proxy; see docs/configuration.md for the mapping.
 endpointSource:
   type: static # static | nico
   nico:
