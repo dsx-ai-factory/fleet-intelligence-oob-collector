@@ -180,6 +180,11 @@ impl EndpointDefaults {
 }
 
 impl EndpointConfig {
+    /// Absolute credential-file path for consumers of the selected source.
+    pub fn credentials_file(&self) -> Option<&Path> {
+        self.credentials_file.as_deref()
+    }
+
     /// Discover from any provider and apply shared Fleet normalization and
     /// credentials. No static target definitions are needed.
     pub async fn resolve_from(
@@ -288,6 +293,21 @@ struct NicoSourceConfig {
 pub async fn load_source_config(path: &str) -> Result<SourceConfig, Box<dyn Error>> {
     let contents = tokio::fs::read_to_string(path).await?;
     parse_config_parts(&contents, path)?.into_source()
+}
+
+/// Load the endpoint server source, allowing an explicitly empty static listing.
+/// Collector and diagnostic loaders retain their existing nonempty validation.
+pub async fn load_provider_source_config(path: &str) -> Result<SourceConfig, Box<dyn Error>> {
+    let contents = tokio::fs::read_to_string(path).await?;
+    let parsed = parse_config_parts(&contents, path)?;
+    if matches!(parsed.source, SourceSelection::Static) && parsed.targets.is_empty() {
+        let config = parsed.into_static()?;
+        return Ok(SourceConfig {
+            source: Box::new(config.source),
+            settings: config.settings,
+        });
+    }
+    parsed.into_source()
 }
 
 /// Synchronous static-only loader for configuration tools such as

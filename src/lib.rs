@@ -248,7 +248,8 @@ fn backend_error_kind(error: &(dyn Error + 'static)) -> &'static str {
     "other"
 }
 
-async fn shutdown_signal() -> io::Result<()> {
+/// Wait for SIGINT or SIGTERM; reusable by standalone service commands.
+pub async fn shutdown_signal() -> io::Result<()> {
     #[cfg(unix)]
     {
         let mut terminate =
