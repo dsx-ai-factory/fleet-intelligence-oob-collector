@@ -61,6 +61,8 @@ The collector protects BMCs from overload. By default, it reads 64 BMCs at a tim
 
 Inventory and attestation share these limits. The scheduler takes turns between BMCs and between inventory and attestation, so one slow BMC or one busy workflow can't hold up the others. NICo schedules its own requests separately, and these limits don't cover it.
 
+Where a BMC supports it, the collector reads a collection, such as a node's chassis, together with its members in one request. BMCs running AMI firmware advertise this but can return incomplete members, which would lose the whole collection or details such as firmware versions, so the collector reads their members one request at a time. Collecting an AMI-based BMC therefore takes more requests and longer within these limits.
+
 See [collection settings](configuration.md#collection-settings) to change the limits.
 
 ## Security

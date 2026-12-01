@@ -686,6 +686,14 @@ impl<E: BmcError + 'static> BmcError for DispatchError<E> {
     }
 }
 
+// `RulesBmc` requires this to report a document that no longer decodes after
+// the caller's rules the way the transport reports its own decode failures.
+impl<E: From<DecodeError>> From<DecodeError> for DispatchError<E> {
+    fn from(error: DecodeError) -> Self {
+        Self::Transport(E::from(error))
+    }
+}
+
 impl<E: CacheableError> CacheableError for DispatchError<E> {
     fn is_cached(&self) -> bool {
         matches!(self, Self::Transport(error) if error.is_cached())
@@ -1039,6 +1047,17 @@ mod tests {
             BmcErrorClass::HttpResponse { status: 401 },
             "a skipped request reports the authentication failure that caused it"
         );
+    }
+
+    #[test]
+    fn decode_failures_convert_to_transport_parse_errors() {
+        use nv_redfish::bmc_http::reqwest::BmcError as HttpError;
+        use nv_redfish::core::AdditionalProperties as Json;
+        use nv_redfish::core::repair::decode;
+
+        let error = DispatchError::<HttpError>::from(decode::<u32>(Json::Null).unwrap_err());
+        assert_eq!(error.error_class(), BmcErrorClass::ResponseParse);
+        assert!(error.into_decode_error().is_ok());
     }
 
     #[derive(Debug)]

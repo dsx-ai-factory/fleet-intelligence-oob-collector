@@ -31,18 +31,29 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(root: Value, chassis: Value, extra: BTreeMap<String, Value>) -> Self {
+        Self::new_with_expanded(root, chassis, extra, BTreeMap::new()).await
+    }
+
+    /// `expanded` answers `$expand` reads of its paths.
+    async fn new_with_expanded(
+        root: Value,
+        chassis: Value,
+        extra: BTreeMap<String, Value>,
+        expanded: BTreeMap<String, Value>,
+    ) -> Self {
         let mut routes = extra;
         routes.insert("/redfish/v1".into(), root);
         routes.insert("/redfish/v1/Chassis/1".into(), chassis);
         // Lite-On's root repair also supplies an unadvertised UpdateService link.
-        routes.insert(
-            "/redfish/v1/UpdateService".into(),
-            json!({
-                "@odata.id": "/redfish/v1/UpdateService",
-                "@odata.type": "#UpdateService.v1_11_0.UpdateService",
-                "Id": "UpdateService", "Name": "Update service"
-            }),
-        );
+        routes
+            .entry("/redfish/v1/UpdateService".into())
+            .or_insert_with(|| {
+                json!({
+                    "@odata.id": "/redfish/v1/UpdateService",
+                    "@odata.type": "#UpdateService.v1_11_0.UpdateService",
+                    "Id": "UpdateService", "Name": "Update service"
+                })
+            });
         for (path, schema, members) in [
             ("Managers", "ManagerCollection", json!([])),
             ("Systems", "ComputerSystemCollection", json!([])),
@@ -82,8 +93,14 @@ impl Fixture {
                     .unwrap()
                     .to_string();
                 recorded.lock().unwrap().push(path.clone());
-                // Query strings are deliberately unmatched: affected BMCs reject $expand.
-                let (status, body) = match routes.get(path.trim_end_matches('/')) {
+                // Other query strings are deliberately unmatched: affected BMCs reject $expand.
+                let route = match path.split_once('?') {
+                    Some((resource, query)) if query.starts_with("$expand=") => {
+                        expanded.get(resource)
+                    }
+                    _ => routes.get(path.trim_end_matches('/')),
+                };
+                let (status, body) = match route {
                     Some(body) => ("200 OK", body.to_string()),
                     None => (
                         "404 Not Found",
@@ -216,6 +233,140 @@ async fn gb300_inventory_avoids_advertised_but_broken_expand() {
             "{requests:?}"
         );
     }
+}
+
+fn advertise_expand(root: &mut Value) {
+    root["ProtocolFeaturesSupported"] = json!({
+        "ExpandQuery": {"ExpandAll": true, "NoLinks": true, "Levels": true, "MaxLevels": 6}
+    });
+}
+
+/// `$expand` reads of the chassis collection inline `member`.
+fn expanded_chassis(member: Value) -> BTreeMap<String, Value> {
+    BTreeMap::from([(
+        "/redfish/v1/Chassis".into(),
+        json!({
+            "@odata.id": "/redfish/v1/Chassis",
+            "@odata.type": "#ChassisCollection.ChassisCollection",
+            "Name": "Chassis", "Members": [member]
+        }),
+    )])
+}
+
+#[tokio::test]
+async fn ami_inventory_reads_members_without_advertised_expand() {
+    // Modeled on an AMI BMC that proxies an HGX baseboard and that no platform
+    // quirk covers. It advertises $expand, but the proxied members it inlines
+    // are stubs: a chassis stub without `Name` fails the whole chassis
+    // collection, and a firmware stub decodes without its `Version`. Each
+    // member read on its own is complete. OEMs can ship AMI firmware under
+    // their own vendor name.
+    let firmware = "/redfish/v1/UpdateService/FirmwareInventory";
+    let gpu_firmware = format!("{firmware}/HGX_FW_GPU_0");
+    let firmware_collection = |member: Value| {
+        json!({
+            "@odata.id": firmware,
+            "@odata.type": "#SoftwareInventoryCollection.SoftwareInventoryCollection",
+            "Name": "Firmware inventory", "Members": [member]
+        })
+    };
+    let extra = BTreeMap::from([
+        (
+            "/redfish/v1/UpdateService".into(),
+            json!({
+                "@odata.id": "/redfish/v1/UpdateService",
+                "@odata.type": "#UpdateService.v1_11_0.UpdateService",
+                "Id": "UpdateService", "Name": "Update service",
+                "FirmwareInventory": {"@odata.id": firmware}
+            }),
+        ),
+        (
+            firmware.into(),
+            firmware_collection(json!({"@odata.id": gpu_firmware})),
+        ),
+        (
+            gpu_firmware.clone(),
+            json!({
+                "@odata.id": gpu_firmware,
+                "@odata.type": "#SoftwareInventory.v1_10_0.SoftwareInventory",
+                "Id": "HGX_FW_GPU_0", "Name": "HGX_FW_GPU_0", "Version": "SYNTHETIC-FW-1"
+            }),
+        ),
+    ]);
+    let mut truncated = chassis();
+    truncated.as_object_mut().unwrap().remove("Name");
+    let mut expanded = expanded_chassis(truncated);
+    expanded.insert(
+        firmware.into(),
+        firmware_collection(json!({
+            "@odata.id": gpu_firmware, "Id": "HGX_FW_GPU_0", "Name": "HGX_FW_GPU_0"
+        })),
+    );
+    let mut oem_root = root("Fixture OEM");
+    oem_root["Oem"] = json!({"Ami": {}});
+    for mut root in [root("AMI"), oem_root] {
+        advertise_expand(&mut root);
+        root["UpdateService"] = json!({"@odata.id": "/redfish/v1/UpdateService"});
+        let fixture =
+            Fixture::new_with_expanded(root, chassis(), extra.clone(), expanded.clone()).await;
+        let inventory = fixture.collect().await;
+        assert!(
+            inventory.target_error.is_none(),
+            "{:?}",
+            inventory.target_error
+        );
+        let firmware_versions: Vec<_> = inventory
+            .firmware
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.version.as_deref()))
+            .collect();
+        assert_eq!(
+            firmware_versions,
+            [("HGX_FW_GPU_0", Some("SYNTHETIC-FW-1"))]
+        );
+        assert!(
+            inventory.domain_errors.is_empty(),
+            "{:?}",
+            inventory.domain_errors
+        );
+        assert_eq!(inventory.chassis.len(), 1);
+        assert_eq!(
+            inventory.chassis[0].serial_number.as_deref(),
+            Some("SYNTHETIC-1")
+        );
+        let requests = fixture.requests.lock().unwrap();
+        assert!(
+            requests.iter().all(|path| !path.contains('?')),
+            "{requests:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_ami_inventory_keeps_advertised_expand() {
+    let mut root = root("Fixture");
+    advertise_expand(&mut root);
+    let fixture = Fixture::new_with_expanded(
+        root,
+        chassis(),
+        BTreeMap::new(),
+        expanded_chassis(chassis()),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert!(
+        inventory.domain_errors.is_empty(),
+        "{:?}",
+        inventory.domain_errors
+    );
+    assert_eq!(inventory.chassis.len(), 1);
+    let requests = fixture.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|path| path.starts_with("/redfish/v1/Chassis?$expand=")),
+        "{requests:?}"
+    );
 }
 
 #[tokio::test]

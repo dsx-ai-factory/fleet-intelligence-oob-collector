@@ -23,6 +23,8 @@ use async_trait::async_trait;
 use bmc_dispatch::{Dispatcher, DispatchingHttpClient};
 use nv_redfish::ServiceRoot;
 use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
+use nv_redfish::quirks::{Match, RulesBmc, UserRule};
+use serde_json::Value;
 use url::Url;
 
 use super::resources::collect_report_from_root;
@@ -32,7 +34,7 @@ use crate::source::assembly::assemble;
 use crate::source::tcp_probe::{self, LatencyProbe};
 use crate::source::{InventorySource, RedfishReport, now_rfc3339};
 
-type RedfishBmc = HttpBmc<DispatchingHttpClient<nv_redfish::bmc_http::reqwest::Client>>;
+type RedfishBmc = RulesBmc<HttpBmc<DispatchingHttpClient<nv_redfish::bmc_http::reqwest::Client>>>;
 
 const MAX_REDIRECTS: usize = 3;
 /// Identifies collector traffic in BMC access logs.
@@ -161,16 +163,49 @@ impl RedfishSource {
             .dispatcher
             .inventory_gate(&target.mac.to_string())
             .ok_or_else(|| format!("no dispatcher endpoint for target {:?}", target.mac))?;
-        let bmc = Arc::new(HttpBmc::with_custom_headers(
-            DispatchingHttpClient::new(self.client.clone(), gate)
-                .with_proxy_url(self.proxy_url.clone()),
-            bmc_url(&target.address)?,
-            credentials,
-            CacheSettings::with_capacity(32),
-            headers,
+        let bmc = Arc::new(RulesBmc::new(
+            HttpBmc::with_custom_headers(
+                DispatchingHttpClient::new(self.client.clone(), gate)
+                    .with_proxy_url(self.proxy_url.clone()),
+                bmc_url(&target.address)?,
+                credentials,
+                CacheSettings::with_capacity(32),
+                headers,
+            ),
+            redfish_rules(),
         ));
         Ok((ServiceRoot::new(bmc.clone()).await?, bmc))
     }
+}
+
+/// Repairs the collector applies after nv-redfish's own platform quirks.
+fn redfish_rules() -> Vec<UserRule> {
+    vec![UserRule::new(
+        "ami-expand-returns-incomplete-members",
+        Match::Type("ServiceRoot".into()),
+        without_ami_expand,
+    )]
+}
+
+/// AMI firmware advertises `$expand`, but the members it inlines can be
+/// incomplete, as with the HGX resources an AMI BMC proxies, while each member
+/// read on its own is complete. A missing required field such as `Name` fails
+/// the whole collection, and missing optional fields such as a firmware
+/// `Version` are lost without an error. Without the advertisement, nv-redfish
+/// reads each member on its own, as its `ExpandIsNotWorkingProperly` quirk
+/// already does for the AMI platforms it recognizes. OEMs can ship AMI
+/// firmware under their own `Vendor`, with an `Oem.Ami` object in the root.
+fn without_ami_expand(mut root: Value) -> Value {
+    let ami = root.get("Vendor").and_then(Value::as_str) == Some("AMI")
+        || root.pointer("/Oem/Ami").is_some();
+    if ami
+        && let Some(features) = root
+            .get_mut("ProtocolFeaturesSupported")
+            .and_then(Value::as_object_mut)
+    {
+        features.remove("ExpandQuery");
+    }
+    root
 }
 
 #[async_trait]
@@ -541,6 +576,29 @@ mod tests {
         };
 
         assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn ami_roots_stop_advertising_expand_only() {
+        use serde_json::json;
+
+        let features = json!({"ExpandQuery": {"NoLinks": true}, "FilterQuery": true});
+        let ami = json!({"Vendor": "AMI", "ProtocolFeaturesSupported": features});
+        let oem = json!({
+            "Vendor": "Fixture OEM", "Oem": {"Ami": {}}, "ProtocolFeaturesSupported": features
+        });
+        for root in [ami, oem] {
+            assert_eq!(
+                without_ami_expand(root)["ProtocolFeaturesSupported"],
+                json!({"FilterQuery": true})
+            );
+        }
+        for root in [
+            json!({"Vendor": "Fixture", "ProtocolFeaturesSupported": features}),
+            json!({"Vendor": "AMI"}),
+        ] {
+            assert_eq!(without_ami_expand(root.clone()), root);
+        }
     }
 
     #[test]
