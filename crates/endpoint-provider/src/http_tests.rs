@@ -11,36 +11,122 @@ use crate::{Endpoint as SourceEndpoint, EndpointKind, StaticEndpointSource};
 
 const MAC: &str = "00:11:22:33:44:55";
 
-async fn fixture() -> (
+#[derive(Default)]
+struct Device {
+    creates: Arc<AtomicUsize>,
+    deletes: AtomicUsize,
+    validations: AtomicUsize,
+    creation_status: std::sync::atomic::AtomicU16,
+    validation_status: std::sync::atomic::AtomicU16,
+    public_service: AtomicBool,
+    disabled_service: AtomicBool,
+    location: std::sync::Mutex<Option<String>>,
+    body: std::sync::Mutex<Option<Value>>,
+    password: std::sync::Mutex<Option<String>>,
+}
+
+type Fixture = (
     Arc<Provider>,
     UrlFixture,
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
     Arc<AtomicUsize>,
-) {
-    let creates = Arc::new(AtomicUsize::new(0));
-    let count = creates.clone();
+);
+
+async fn fixture() -> Fixture {
+    fixture_with_device(Arc::new(Device::default())).await
+}
+
+async fn fixture_with_device(device: Arc<Device>) -> Fixture {
+    use axum::response::IntoResponse;
+    let creates = device.creates.clone();
+    let service = device.clone();
+    let collection = device.clone();
+    let cleanup = device.clone();
     let hardware = Router::new()
-        .route("/redfish/v1/", get(|| async { Json(json!({"SessionService": {"@odata.id": "/redfish/v1/SessionService"}})) }))
-        .route("/redfish/v1/SessionService", get(|| async { Json(json!({
-            "SessionTimeout": 180, "Sessions": {"@odata.id": "/redfish/v1/SessionService/Sessions"},
-        })) }))
-        .route("/redfish/v1/SessionService/Sessions", post(move |Json(body): Json<Value>| {
-            let count = count.clone();
-            async move {
-                assert_eq!(body["UserName"], "fixture-user");
-                assert_eq!(body["Password"], "fixture-password");
-                let generation = count.fetch_add(1, Ordering::SeqCst) + 1;
-                (StatusCode::CREATED, [
-                    ("X-Auth-Token", format!("fixture-token-{generation}")),
-                    ("Location", "/redfish/v1/SessionService/Sessions/1".to_string()),
-                ])
-            }
-        }))
-        .route("/redfish/v1/SessionService/Sessions/1", get(|headers: HeaderMap| async move {
-            assert!(headers.contains_key("X-Auth-Token"));
-            Json(json!({"Id": "1"}))
-        }).delete(|| async { StatusCode::NO_CONTENT }));
+        .route(
+            "/redfish/v1/SessionService",
+            get(move |headers: HeaderMap| {
+                let device = service.clone();
+                async move {
+                    if !headers.contains_key("x-auth-token")
+                        && !device.public_service.load(Ordering::SeqCst)
+                    {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if let Some(token) = headers.get("x-auth-token") {
+                        assert!(token.to_str().unwrap().starts_with("fixture-token-"));
+                    }
+                    device.validations.fetch_add(1, Ordering::SeqCst);
+                    let status = device.validation_status.load(Ordering::SeqCst);
+                    if status != 0 {
+                        return StatusCode::from_u16(status).unwrap().into_response();
+                    }
+                    // No SessionTimeout: token issuance does not invent device expiry.
+                    Json(json!({"ServiceEnabled": !device.disabled_service.load(Ordering::SeqCst)}))
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/redfish/v1/SessionService/Sessions",
+            post(move |Json(body): Json<Value>| {
+                let device = collection.clone();
+                async move {
+                    assert_eq!(body["UserName"], "fixture-user");
+                    let password = device
+                        .password
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| "fixture-password".into());
+                    assert_eq!(body["Password"], password);
+                    let generation = device.creates.fetch_add(1, Ordering::SeqCst) + 1;
+                    let status = device.creation_status.load(Ordering::SeqCst);
+                    if status != 0 {
+                        return StatusCode::from_u16(status).unwrap().into_response();
+                    }
+                    let location = device
+                        .location
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| "/redfish/v1/SessionService/Sessions/1".into());
+                    let body = device.body.lock().unwrap().clone().unwrap_or_else(
+                        || json!({"Id": "1", "@odata.id": "/redfish/v1/SessionService/Sessions/1"}),
+                    );
+                    (
+                        StatusCode::CREATED,
+                        [
+                            ("X-Auth-Token", format!("fixture-token-{generation}")),
+                            ("Location", location),
+                        ],
+                        Json(body),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/redfish/v1/SessionService/Sessions/1",
+            axum::routing::delete(move || {
+                let device = cleanup.clone();
+                async move {
+                    device.deletes.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        )
+        .route(
+            "/redfish/v1/Systems/1",
+            axum::routing::delete(move || {
+                let device = device.clone();
+                async move {
+                    device.deletes.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let bmc = tokio::spawn(async move { axum::serve(listener, hardware).await.unwrap() });
@@ -91,7 +177,8 @@ impl UrlFixture {
 
 #[tokio::test]
 async fn discovery_sessions_replacement_and_retirement() {
-    let (provider, url, bmc, server, creates) = fixture().await;
+    let device = Arc::new(Device::default());
+    let (provider, url, bmc, server, creates) = fixture_with_device(device.clone()).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let response = client
         .get(format!("{}/v1/endpoints", url.0))
@@ -124,11 +211,11 @@ async fn discovery_sessions_replacement_and_retirement() {
     while let Some(result) = callers.join_next().await {
         let grant = result.unwrap();
         assert_eq!(grant["scheme"], "redfish_session");
+        assert!(grant.get("expires_at").is_none());
         generation = grant["generation"].as_str().unwrap().to_string();
     }
     assert_eq!(creates.load(Ordering::SeqCst), 1);
     let endpoint = provider.registry.read().await.endpoints[MAC].clone();
-    endpoint.session.lock().await.expire_validation();
     let grant: Value = client
         .post(url.session())
         .json(&json!({}))
@@ -140,7 +227,12 @@ async fn discovery_sessions_replacement_and_retirement() {
         .unwrap();
     assert_eq!(
         grant["generation"], generation,
-        "lease renewal reuses the validated device token"
+        "ordinary requests reuse the token without renewal"
+    );
+    assert_eq!(
+        device.validations.load(Ordering::SeqCst),
+        1,
+        "cached reads do not perform periodic validation"
     );
     for _ in 0..12 {
         let request = client
@@ -268,61 +360,6 @@ async fn expiry_and_hardware_failure_do_not_issue_grants_or_storm_logins() {
 }
 
 #[tokio::test]
-async fn unix_socket_serves_without_provider_auth_and_cleans_up_its_own_path() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let directory = std::env::temp_dir().join(format!("ep-{}", &Uuid::new_v4().to_string()[..8]));
-    let path = directory.join("endpoints.sock");
-    let (provider, _, bmc, plain, _) = fixture().await;
-    let (listener, file) = socket::bind(&path).unwrap();
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o660
-    );
-    assert!(
-        socket::bind(&path).is_err(),
-        "an existing listener must not be replaced"
-    );
-    let server =
-        tokio::spawn(async move { axum::serve(listener, provider.router()).await.unwrap() });
-    let client = reqwest::Client::builder()
-        .unix_socket(path.as_path())
-        .no_proxy()
-        .build()
-        .unwrap();
-    let snapshot: Value = client
-        .get("http://localhost/v1/endpoints")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(snapshot["endpoints"][0]["id"], MAC);
-    let grant: Value = client
-        .post(format!("http://localhost/v1/endpoints/{MAC}/token"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(grant["scheme"], "redfish_session");
-    server.abort();
-    drop(file);
-    assert!(!path.exists());
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(
-        socket::bind(&path).is_err(),
-        "the parent directory is the access boundary"
-    );
-    std::fs::remove_dir(directory).unwrap();
-    bmc.abort();
-    plain.abort();
-}
-
-#[tokio::test]
 async fn server_is_disabled_by_default_without_reading_config_or_binding() {
     let config = Config::default();
     assert_eq!(config.mode, ServerMode::None);
@@ -337,76 +374,72 @@ async fn server_is_disabled_by_default_without_reading_config_or_binding() {
 }
 
 #[tokio::test]
-async fn tcp_and_uds_modes_serve_the_same_api_through_production_startup() {
+async fn tcp_serves_both_routes_through_production_startup() {
     let (provider, _, bmc, plain, _) = fixture().await;
     let mut endpoint = provider.registry.read().await.endpoints[MAC]
         .endpoint
         .clone();
     endpoint.credentials_profile = Some("fixture".into());
-    for use_tcp in [true, false] {
-        let directory =
-            std::env::temp_dir().join(format!("ep-{}", &Uuid::new_v4().to_string()[..8]));
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::write(
-            directory.join("credentials.json"),
-            r#"{"profiles":{"fixture":{"username":"fixture-user","password":"fixture-password"}}}"#,
-        )
+    let directory = std::env::temp_dir().join(format!("ep-{}", Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(
+        directory.join("credentials.json"),
+        r#"{"profiles":{"fixture":{"username":"fixture-user","password":"fixture-password"}}}"#,
+    )
+    .unwrap();
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
+    drop(reservation);
+    let origin = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
         .unwrap();
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reservation.local_addr().unwrap();
-        drop(reservation);
-        let socket = directory.join("provider").join("endpoints.sock");
-        let mut client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(1));
-        let origin = if use_tcp {
-            format!("http://{address}")
-        } else {
-            client = client.unix_socket(socket.as_path());
-            "http://localhost".into()
-        };
-        let client = client.build().unwrap();
-        let mut server = Box::pin(serve(
-            Arc::new(StaticEndpointSource::new(vec![endpoint.clone()])),
-            Some(directory.join("credentials.json")),
-            Config {
-                mode: if use_tcp {
-                    ServerMode::Tcp(address)
-                } else {
-                    ServerMode::Uds(socket.clone())
-                },
-                bmc_ca: None,
-            },
-            std::future::pending(),
-        ));
-        let verify = async {
-            loop {
-                if let Ok(response) = client.get(format!("{origin}/v1/endpoints")).send().await {
-                    assert_eq!(response.status(), StatusCode::OK);
-                    let snapshot: Value = response.json().await.unwrap();
-                    assert_eq!(snapshot["endpoints"][0]["id"], MAC);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve(
+        Arc::new(StaticEndpointSource::new(vec![endpoint])),
+        Some(directory.join("credentials.json")),
+        Config {
+            mode: ServerMode::Tcp(address),
+            bmc_ca: None,
+        },
+        async {
+            stopped.await.unwrap();
+            Ok(())
+        },
+    ));
+    let verify = async {
+        loop {
+            if let Ok(response) = client.get(format!("{origin}/v1/endpoints")).send().await {
+                assert_eq!(response.status(), StatusCode::OK);
+                let snapshot: Value = response.json().await.unwrap();
+                assert_eq!(snapshot["endpoints"][0]["id"], MAC);
+                break;
             }
-            let response = client
-                .post(format!("{origin}/v1/endpoints/{MAC}/token"))
-                .json(&json!({}))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let grant: Value = response.json().await.unwrap();
-            assert_eq!(grant["scheme"], "redfish_session");
-        };
-        tokio::select! {
-            result = &mut server => panic!("server stopped before verification: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(5), verify) => result.unwrap(),
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        drop(server);
-        assert!(!socket.exists());
-        std::fs::remove_dir_all(directory).unwrap();
-    }
+        let response = client
+            .post(format!("{origin}/v1/endpoints/{MAC}/token"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let grant: Value = response.json().await.unwrap();
+        assert_eq!(grant["scheme"], "redfish_session");
+        assert!(grant.get("expires_at").is_none());
+    };
+    tokio::time::timeout(Duration::from_secs(5), verify)
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
     bmc.abort();
     plain.abort();
 }
@@ -615,4 +648,257 @@ async fn token_route_rejects_invalid_requests_before_contacting_hardware() {
     assert_eq!(creates.load(Ordering::SeqCst), 0);
     bmc.abort();
     server.abort();
+}
+
+#[tokio::test]
+async fn invalid_creation_responses_never_authorize_cleanup() {
+    for (location, body) in [
+        (
+            "/redfish/v1/Systems/1",
+            json!({"Id":"1", "@odata.id":"/redfish/v1/Systems/1"}),
+        ),
+        (
+            "/redfish/v1/SessionService/Sessions/1",
+            json!({"Id":"2", "@odata.id":"/redfish/v1/SessionService/Sessions/1"}),
+        ),
+        (
+            "/redfish/v1/SessionService/Sessions/1",
+            json!({"Id":"1", "@odata.id":"/redfish/v1/SessionService/Sessions/2"}),
+        ),
+        (
+            "/redfish/v1/SessionService/Sessions/1",
+            json!({"Id":"1", "@odata.id":"/redfish/v1/SessionService/Sessions/1", "padding": "x".repeat(64*1024)}),
+        ),
+    ] {
+        let device = Arc::new(Device::default());
+        *device.location.lock().unwrap() = Some(location.into());
+        *device.body.lock().unwrap() = Some(body);
+        let (_, url, bmc, server, _) = fixture_with_device(device.clone()).await;
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(url.session())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(response.text().await.unwrap().is_empty());
+        let repeated = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(url.session())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            repeated.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an uncertain creation must not immediately repeat POST"
+        );
+        assert_eq!(device.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            device.deletes.load(Ordering::SeqCst),
+            0,
+            "unverified locations cannot authorize DELETE"
+        );
+        bmc.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn tokens_require_successful_protected_validation_before_publication() {
+    for (public, status, disabled) in [
+        (true, 0, false),
+        (false, 401, false),
+        (false, 403, false),
+        (false, 0, true),
+    ] {
+        let device = Arc::new(Device::default());
+        device.public_service.store(public, Ordering::SeqCst);
+        device.validation_status.store(status, Ordering::SeqCst);
+        device.disabled_service.store(disabled, Ordering::SeqCst);
+        let (provider, url, bmc, server, _) = fixture_with_device(device.clone()).await;
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(url.session())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(response.text().await.unwrap().is_empty());
+        assert_eq!(device.creates.load(Ordering::SeqCst), usize::from(!public));
+        assert_eq!(
+            device.deletes.load(Ordering::SeqCst),
+            usize::from(!public),
+            "only known unpublished sessions are cleaned up"
+        );
+        let endpoint = provider.registry.read().await.endpoints[MAC].clone();
+        let state = endpoint.session.lock().await;
+        assert!(state.cached_is_empty());
+        assert!(
+            !state.login_is_rejected(),
+            "token validation failures do not reject the stored account"
+        );
+        bmc.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn rejected_password_is_latched_across_refresh_until_credentials_change() {
+    let device = Arc::new(Device::default());
+    device.creation_status.store(401, Ordering::SeqCst);
+    let (provider, url, bmc, server, _) = fixture_with_device(device.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(
+        client
+            .post(url.session())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
+    let previous = provider.registry.read().await.endpoints[MAC].clone();
+    previous.session.lock().await.clear_backoff();
+    let mut renamed = previous.endpoint.clone();
+    renamed.name = Some("renamed".into());
+    provider
+        .accept(vec![renamed].into(), Some(&credentials()))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            client
+                .post(url.session())
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(
+        device.creates.load(Ordering::SeqCst),
+        1,
+        "unchanged rejected credentials are never retried"
+    );
+    let path = std::env::temp_dir().join(format!("ep-rotation-{}.json", Uuid::new_v4()));
+    std::fs::write(&path, r#"{"overrides":{"00:11:22:33:44:55":{"username":"fixture-user","password":"rotated-password"}}}"#).unwrap();
+    let rotated = CredentialStore::load(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    device.creation_status.store(0, Ordering::SeqCst);
+    *device.password.lock().unwrap() = Some("rotated-password".into());
+    provider
+        .accept(vec![previous.endpoint.clone()].into(), Some(&rotated))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .post(url.session())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(device.creates.load(Ordering::SeqCst), 2);
+    bmc.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn permission_denial_backs_off_without_latching_the_password() {
+    let device = Arc::new(Device::default());
+    device.creation_status.store(403, Ordering::SeqCst);
+    let (provider, url, bmc, server, _) = fixture_with_device(device.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(
+        client
+            .post(url.session())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(
+        client
+            .post(url.session())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let endpoint = provider.registry.read().await.endpoints[MAC].clone();
+    {
+        let mut state = endpoint.session.lock().await;
+        assert!(!state.login_is_rejected());
+        state.clear_backoff();
+    }
+    device.creation_status.store(0, Ordering::SeqCst);
+    assert_eq!(
+        client
+            .post(url.session())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(device.creates.load(Ordering::SeqCst), 2);
+    bmc.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn listener_rejects_non_loopback_addresses_before_loading_secrets() {
+    let error = serve(
+        Arc::new(StaticEndpointSource::new(Vec::new())),
+        Some("/nonexistent/credentials.json".into()),
+        Config {
+            mode: ServerMode::Tcp("0.0.0.0:8080".parse().unwrap()),
+            bmc_ca: None,
+        },
+        std::future::pending(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("loopback"));
+}
+
+#[tokio::test]
+async fn configured_bmc_ca_must_contain_certificates() {
+    let path = std::env::temp_dir().join(format!("ep-empty-ca-{}.pem", Uuid::new_v4()));
+    std::fs::write(&path, "").unwrap();
+    let result = serve(
+        Arc::new(StaticEndpointSource::new(Vec::new())),
+        None,
+        Config {
+            mode: ServerMode::Tcp("127.0.0.1:0".parse().unwrap()),
+            bmc_ca: Some(path.clone()),
+        },
+        std::future::pending(),
+    )
+    .await;
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        result.is_err(),
+        "an empty CA file must not silently use only public roots"
+    );
 }

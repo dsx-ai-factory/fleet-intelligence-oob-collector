@@ -57,5 +57,4 @@ pub(super) struct SessionGrant {
     pub scheme: &'static str,
     pub token: String,
     pub generation: String,
-    pub expires_at: u64,
 }
