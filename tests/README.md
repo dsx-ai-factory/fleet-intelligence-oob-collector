@@ -18,7 +18,7 @@ Where to look:
 | Runtime cycle, shutdown, upload batching, re-enrollment | `tests/shutdown.rs`, which runs the collector as a child process against localhost fixtures |
 | Attestation uploads and response matching | `crates/bmc-attestation/src/sink/backend_tests.rs` |
 | BMC credential reload and retry | Attestation source unit tests in `crates/bmc-attestation/src/source/` |
-| Endpoint snapshots, token reuse/replacement, TCP/UDS serving, expiry, cancellation, credential rotation | `crates/endpoint-provider/src/http_tests.rs`, session unit tests, and `tests/endpoint_server.rs` |
+| Endpoint snapshots, token reuse/replacement, loopback TCP, snapshot expiry, cancellation, credential rotation, and session validation | `crates/endpoint-provider/src/http_tests.rs`, session unit tests, and `tests/endpoint_server.rs` |
 | Backend URL validation, endpoint paths, enrollment, HTTP errors | `crates/backend-client/src/lib.rs` |
 
 Run `make debian-test` for a real three-component Debian package installation, non-root daemon startup, authenticated telemetry export to loopback fixtures, upgrade/reinstall behavior, removal, and purge. These checks use shell scripts in Docker.

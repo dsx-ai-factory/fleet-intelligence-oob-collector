@@ -5,37 +5,70 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderValue, StatusCode};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
 use super::http::{ApiResult, ManagedEndpoint, Provider, now};
 use super::wire::SessionGrant;
 
+const SERVICE: &str = "/redfish/v1/SessionService";
+const SESSIONS: &str = "/redfish/v1/SessionService/Sessions";
+const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 pub(super) struct SessionState {
     cached: Option<CachedSession>,
     retry_after: Option<Instant>,
     last_replacement: Option<Instant>,
+    // Cleared only when the endpoint's resolved account or address changes.
+    login_rejected: bool,
 }
 
 #[cfg(test)]
 impl SessionState {
-    pub(super) fn cached_is_empty(&self) -> bool {
-        self.cached.is_none()
+    pub(super) fn clear_backoff(&mut self) {
+        self.retry_after = None;
     }
 
-    pub(super) fn expire_validation(&mut self) {
-        self.cached.as_mut().unwrap().validated_until = now() - 1;
+    pub(super) fn login_is_rejected(&self) -> bool {
+        self.login_rejected
+    }
+
+    pub(super) fn cached_is_empty(&self) -> bool {
+        self.cached.is_none()
     }
 }
 
 struct CachedSession {
-    token: String,
+    token: HeaderValue,
     generation: String,
     location: Url,
-    lease_seconds: u64,
-    validated_until: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum SessionError {
+    LoginRejected,
+    PermissionDenied,
+    InvalidResponse,
+    Transport,
+}
+
+type SessionResult<T> = Result<T, SessionError>;
+
+#[derive(Deserialize)]
+struct CreatedSession {
+    #[serde(rename = "Id")]
+    id: String,
+    #[serde(rename = "@odata.id")]
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct Service {
+    #[serde(rename = "ServiceEnabled")]
+    enabled: Option<bool>,
 }
 
 impl Provider {
@@ -49,201 +82,223 @@ impl Provider {
         if !endpoint.active.load(Ordering::Acquire) || valid_until <= now() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        if state
-            .retry_after
-            .is_some_and(|deadline| deadline > Instant::now())
-        {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let _permit = self
-            .admission
-            .acquire()
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        // Set before any I/O: cancellation or uncertain session creation must
-        // also back off instead of repeatedly consuming BMC session slots.
-        state.retry_after = Some(Instant::now() + Duration::from_secs(60));
-        if endpoint.credentials.is_none() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if state
+        let replacing = state
             .cached
             .as_ref()
-            .is_some_and(|session| rejected == Some(&session.generation))
-        {
-            if state
+            .is_some_and(|session| rejected == Some(session.generation.as_str()));
+        if replacing
+            && state
                 .last_replacement
-                .is_some_and(|last| last.elapsed() < Duration::from_secs(60))
-            {
+                .is_some_and(|last| last.elapsed() < FAILURE_BACKOFF)
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if state.login_rejected
+            || endpoint.credentials.is_none()
+            || state
+                .retry_after
+                .is_some_and(|deadline| deadline > Instant::now())
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if replacing {
+            state.last_replacement = Some(Instant::now());
+        }
+        if state.cached.is_none() || replacing {
+            let _permit = self
+                .admission
+                .acquire()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            // A queued operation must not use a retired endpoint binding.
+            if !endpoint.active.load(Ordering::Acquire) || valid_until <= now() {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-            state.last_replacement = Some(Instant::now());
-            // Retire the known session before replacing it. Never delete a URI
-            // supplied by the consumer, and never replay a failed create.
-            let session = state.cached.take().ok_or(StatusCode::BAD_GATEWAY)?;
-            let response = self
-                .send(
-                    self.hardware
-                        .delete(session.location)
-                        .header("X-Auth-Token", secret_header(&session.token)?),
-                )
-                .await?;
-            if !response.status().is_success()
-                && !matches!(response.status().as_u16(), 401 | 403 | 404)
-            {
-                return Err(StatusCode::BAD_GATEWAY);
+            // Cancellation or an uncertain POST must back off instead of
+            // immediately consuming another BMC session slot.
+            state.retry_after = Some(Instant::now() + FAILURE_BACKOFF);
+            if let Some(previous) = state.cached.take() {
+                // Only validated, provider-owned session locations reach DELETE.
+                // The rejected token may already have expired on the device.
+                let _ = self
+                    .send(
+                        self.hardware
+                            .delete(previous.location)
+                            .header("X-Auth-Token", previous.token),
+                    )
+                    .await;
             }
-        }
-        if let Some(session) = &mut state.cached
-            && session.validated_until <= now()
-        {
-            let response = self
-                .send(
-                    self.hardware
-                        .get(session.location.clone())
-                        .header("X-Auth-Token", secret_header(&session.token)?),
-                )
-                .await?;
-            match response.status().as_u16() {
-                200 => session.validated_until = now() + session.lease_seconds,
-                401 | 403 | 404 => state.cached = None,
-                _ => return Err(StatusCode::BAD_GATEWAY),
+            match self.create(endpoint).await {
+                Ok(session) => state.cached = Some(session),
+                Err(error) => {
+                    state.login_rejected = error == SessionError::LoginRejected;
+                    tracing::warn!(endpoint_id = %endpoint.record.id, reason = ?error,
+                        "BMC session creation failed");
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
             }
-        }
-        if state.cached.is_none() {
-            state.cached = Some(self.create(endpoint).await?);
+            state.retry_after = None;
         }
         let session = state.cached.as_ref().ok_or(StatusCode::BAD_GATEWAY)?;
-        let grant = SessionGrant {
+        Ok(SessionGrant {
             endpoint_id: endpoint.record.id.clone(),
             scheme: "redfish_session",
-            token: session.token.clone(),
+            token: session
+                .token
+                .to_str()
+                .map_err(|_| StatusCode::BAD_GATEWAY)?
+                .to_owned(),
             generation: session.generation.clone(),
-            expires_at: session.validated_until.min(valid_until),
-        };
-        state.retry_after = None;
-        Ok(grant)
+        })
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> ApiResult<reqwest::Response> {
-        request.send().await.map_err(|_| StatusCode::BAD_GATEWAY)
+    async fn send(&self, request: reqwest::RequestBuilder) -> SessionResult<reqwest::Response> {
+        request.send().await.map_err(|_| SessionError::Transport)
     }
 
-    async fn create(&self, endpoint: &ManagedEndpoint) -> ApiResult<CachedSession> {
+    async fn create(&self, endpoint: &ManagedEndpoint) -> SessionResult<CachedSession> {
         let metadata = &endpoint.endpoint;
         let credentials = endpoint
             .credentials
             .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            .ok_or(SessionError::InvalidResponse)?;
         let scheme = if metadata.port == Some(80) || (cfg!(test) && metadata.ip.is_loopback()) {
             "http"
         } else {
             "https"
         };
         let origin = Url::parse(&format!("{scheme}://{}/", metadata.address()))
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let root = self
-            .send(
-                self.hardware.get(
-                    origin
-                        .join("redfish/v1/")
-                        .map_err(|_| StatusCode::BAD_GATEWAY)?,
-                ),
-            )
-            .await?;
-        let root = object(root).await?;
-        let service = link(&origin, root.pointer("/SessionService/@odata.id"))?;
-        let response = self
+            .map_err(|_| SessionError::InvalidResponse)?;
+        let service = origin
+            .join(SERVICE)
+            .map_err(|_| SessionError::InvalidResponse)?;
+        // A public resource cannot prove that a token authenticates successfully.
+        let probe = self
             .send(
                 self.hardware
-                    .get(service)
-                    .basic_auth(&credentials.username, Some(&credentials.password)),
+                    .get(service.clone())
+                    .header("Cache-Control", "no-cache, no-store"),
             )
             .await?;
-        let service = object(response).await?;
-        let timeout = service
-            .get("SessionTimeout")
-            .and_then(Value::as_u64)
-            .filter(|timeout| *timeout >= 6)
-            .ok_or(StatusCode::BAD_GATEWAY)?;
-        let collection = link(&origin, service.pointer("/Sessions/@odata.id"))?;
+        if !matches!(probe.status().as_u16(), 401 | 403) {
+            return Err(SessionError::InvalidResponse);
+        }
+        drop(probe);
+        let collection = origin
+            .join(SESSIONS)
+            .map_err(|_| SessionError::InvalidResponse)?;
         let response = self
             .send(self.hardware.post(collection).json(&json!({
                 "UserName": credentials.username, "Password": credentials.password,
             })))
             .await?;
-        if response.status() != StatusCode::CREATED {
-            return Err(StatusCode::BAD_GATEWAY);
+        match response.status() {
+            StatusCode::CREATED => {}
+            StatusCode::UNAUTHORIZED => return Err(SessionError::LoginRejected),
+            StatusCode::FORBIDDEN => return Err(SessionError::PermissionDenied),
+            _ => return Err(SessionError::InvalidResponse),
         }
-        let token = response
+        let mut token = response
             .headers()
             .get("X-Auth-Token")
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty() && value.len() <= 16 * 1024)
-            .ok_or(StatusCode::BAD_GATEWAY)?
-            .to_string();
+            .filter(|value| !value.is_empty() && value.len() <= 4096 && value.to_str().is_ok())
+            .cloned()
+            .ok_or(SessionError::InvalidResponse)?;
+        token.set_sensitive(true);
         let location = response
             .headers()
             .get("Location")
             .and_then(|value| value.to_str().ok())
-            .ok_or(StatusCode::BAD_GATEWAY)?;
-        let location = checked_url(&origin, location)?;
-        let lease_seconds = (timeout / 3).min(60);
-        Ok(CachedSession {
+            .ok_or(SessionError::InvalidResponse)?;
+        let location = session_location(&origin, location)?;
+        let body: CreatedSession = object(response).await?;
+        let id = location
+            .path()
+            .rsplit('/')
+            .next()
+            .ok_or(SessionError::InvalidResponse)?;
+        if body.id != id || session_location(&origin, &body.path)? != location {
+            return Err(SessionError::InvalidResponse);
+        }
+        let session = CachedSession {
             token,
-            generation: Uuid::new_v4().to_string(),
             location,
-            lease_seconds,
-            validated_until: now() + lease_seconds,
-        })
+            generation: Uuid::new_v4().to_string(),
+        };
+        let validation = async {
+            let response = self
+                .send(
+                    self.hardware
+                        .get(service)
+                        .header("X-Auth-Token", session.token.clone())
+                        .header("Cache-Control", "no-cache, no-store"),
+                )
+                .await?;
+            if response.status() == StatusCode::FORBIDDEN {
+                return Err(SessionError::PermissionDenied);
+            }
+            if response.status() != StatusCode::OK {
+                return Err(SessionError::InvalidResponse);
+            }
+            let service: Service = object(response).await?;
+            if service.enabled == Some(false) {
+                return Err(SessionError::InvalidResponse);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = validation {
+            // Creation is known, but this token was never published to a client.
+            let _ = self
+                .send(
+                    self.hardware
+                        .delete(session.location)
+                        .header("X-Auth-Token", session.token),
+                )
+                .await;
+            return Err(error);
+        }
+        Ok(session)
     }
 }
 
-fn secret_header(token: &str) -> ApiResult<HeaderValue> {
-    let mut header = HeaderValue::from_str(token).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    header.set_sensitive(true);
-    Ok(header)
-}
-
-async fn object(response: reqwest::Response) -> ApiResult<Value> {
-    if response.status() != StatusCode::OK {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-    // Bound responses even when the device omits Content-Length.
-    let mut response = response;
+async fn object<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> SessionResult<T> {
+    // Bound both session resources and validation bodies, including chunked responses.
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .map_err(|_| SessionError::Transport)?
     {
-        if bytes.len() + chunk.len() > 1024 * 1024 {
-            return Err(StatusCode::BAD_GATEWAY);
+        if bytes.len() + chunk.len() > 64 * 1024 {
+            return Err(SessionError::InvalidResponse);
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)
+    serde_json::from_slice(&bytes).map_err(|_| SessionError::InvalidResponse)
 }
 
-fn link(origin: &Url, value: Option<&Value>) -> ApiResult<Url> {
-    checked_url(
-        origin,
-        value
-            .and_then(Value::as_str)
-            .ok_or(StatusCode::BAD_GATEWAY)?,
-    )
-}
-
-fn checked_url(origin: &Url, value: &str) -> ApiResult<Url> {
-    let url = origin.join(value).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if url.origin() != origin.origin()
+fn session_location(origin: &Url, value: &str) -> SessionResult<Url> {
+    let url = origin
+        .join(value)
+        .map_err(|_| SessionError::InvalidResponse)?;
+    let id = url
+        .path()
+        .strip_prefix(&format!("{SESSIONS}/"))
+        .filter(|id| {
+            !id.is_empty() && !id.contains('/') && !id.contains('%') && *id != "." && *id != ".."
+        })
+        .ok_or(SessionError::InvalidResponse)?;
+    if id.len() > 1024
+        || url.origin() != origin.origin()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !url.path().starts_with("/redfish/v1/")
     {
-        return Err(StatusCode::BAD_GATEWAY);
+        return Err(SessionError::InvalidResponse);
     }
     Ok(url)
 }
@@ -253,15 +308,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hardware_links_are_confined_to_redfish_origin() {
+    fn locations_identify_one_session_on_the_bmc_origin() {
         let origin = Url::parse("https://192.0.2.1/").unwrap();
-        for link in [
-            "https://other.example/redfish/v1/Sessions/1",
-            "//other.example/redfish/v1/",
-            "/secret",
-            "/redfish/v1/?token=secret",
+        for path in [
+            "https://other.example/redfish/v1/SessionService/Sessions/1",
+            "/redfish/v1/Systems/1",
+            "/redfish/v1/SessionService/Sessions",
+            "/redfish/v1/SessionService/Sessions/1/child",
+            "/redfish/v1/SessionService/Sessions/%31",
+            "/redfish/v1/SessionService/Sessions/1?secret=value",
+            "/redfish/v1/SessionService/Sessions/1#fragment",
         ] {
-            assert!(checked_url(&origin, link).is_err());
+            assert!(session_location(&origin, path).is_err(), "{path}");
         }
+        assert_eq!(
+            session_location(&origin, "/redfish/v1/SessionService/Sessions/1")
+                .unwrap()
+                .path(),
+            "/redfish/v1/SessionService/Sessions/1"
+        );
     }
 }

@@ -6,14 +6,13 @@
 use crate::{
     BasicAuthCredentials, CredentialStore, EndpointSnapshot, EndpointSource, EndpointSourceError,
 };
-use crate::{session, socket, wire};
+use crate::{session, wire};
 
 use std::collections::BTreeMap;
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,8 +38,6 @@ pub enum ServerMode {
     None,
     /// Serve plain HTTP on this TCP address.
     Tcp(SocketAddr),
-    /// Serve HTTP on a Unix socket whose directory controls access.
-    Uds(PathBuf),
 }
 
 /// Endpoint-provider settings, independent of CLI parsing.
@@ -253,8 +250,11 @@ pub async fn serve(
     config: Config,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), EndpointSourceError> {
-    if config.mode == ServerMode::None {
+    let ServerMode::Tcp(address) = config.mode else {
         return Ok(());
+    };
+    if !address.ip().is_loopback() {
+        return Err("endpoint API requires a loopback TCP address".into());
     }
     let mut hardware = reqwest::Client::builder()
         .no_proxy()
@@ -262,7 +262,11 @@ pub async fn serve(
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10));
     if let Some(path) = config.bmc_ca {
-        for cert in reqwest::Certificate::from_pem_bundle(&tokio::fs::read(path).await?)? {
+        let certificates = reqwest::Certificate::from_pem_bundle(&tokio::fs::read(path).await?)?;
+        if certificates.is_empty() {
+            return Err("BMC CA file contains no certificates".into());
+        }
+        for cert in certificates {
             hardware = hardware.add_root_certificate(cert);
         }
     }
@@ -282,33 +286,13 @@ pub async fn serve(
         result = provider.refresh(source.as_ref(), credentials_file.as_deref()) => result?,
     }
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
-    let mut _socket_file = None;
-    let server: Pin<Box<dyn Future<Output = io::Result<()>> + Send>> = match config.mode {
-        ServerMode::None => return Ok(()),
-        ServerMode::Tcp(address) => {
-            let listener = tokio::net::TcpListener::bind(address).await?;
-            tracing::info!(address = %listener.local_addr()?, "endpoint provider listening over TCP");
-            Box::pin(
-                axum::serve(listener, provider.clone().router())
-                    .with_graceful_shutdown(async move {
-                        let _ = stopped.changed().await;
-                    })
-                    .into_future(),
-            )
-        }
-        ServerMode::Uds(path) => {
-            let (listener, file) = socket::bind(&path)?;
-            _socket_file = Some(file);
-            tracing::info!(socket = %path.display(), "endpoint provider listening on Unix socket");
-            Box::pin(
-                axum::serve(listener, provider.clone().router())
-                    .with_graceful_shutdown(async move {
-                        let _ = stopped.changed().await;
-                    })
-                    .into_future(),
-            )
-        }
-    };
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    tracing::info!(address = %listener.local_addr()?, "endpoint provider listening over TCP");
+    let server = axum::serve(listener, provider.clone().router())
+        .with_graceful_shutdown(async move {
+            let _ = stopped.changed().await;
+        })
+        .into_future();
     tokio::pin!(server);
     let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -319,7 +303,7 @@ pub async fn serve(
             result = &mut shutdown => { result?; break; },
             _ = refresh.tick() => {
                 // Finish discovery before accepting it. Failed refreshes never
-                // change membership or extend the last good snapshot's lease.
+                // change membership or extend the last good snapshot's deadline.
                 let result = provider.refresh(source.as_ref(), credentials_file.as_deref());
                 tokio::select! {
                     result = &mut server => return result.map_err(Into::into),

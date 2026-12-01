@@ -3,15 +3,13 @@ info:
   title: Endpoint Provider API
   version: 1.0.0
   description: >-
-    Backend-independent Redfish endpoint discovery and memory-only session grants.
-    Disabled by default. When enabled, HTTP runs over TCP or a Unix domain socket.
-    There is no provider TLS or application authentication. UDS access is controlled
-    by filesystem permissions; TCP access belongs within a trusted pod or network.
-    Accepted connections can obtain tokens for all configured endpoints.
-    Clocks must be synchronized for lease deadlines.
+    Endpoint discovery and memory-only shared Redfish session tokens for one provider instance.
+    Disabled by default. When enabled, HTTP listens only on a loopback TCP address.
+    There is no provider TLS or application authentication; local callers can obtain
+    tokens for every configured endpoint. Tokens have no provider-issued expiry.
 servers:
-  - url: http://localhost:8080
-    description: Default TCP address; UDS uses the same HTTP routes through a shared socket
+  - url: http://127.0.0.1:8080
+    description: Default loopback TCP address
 security: []
 paths:
   /v1/endpoints:
@@ -39,22 +37,22 @@ paths:
   /v1/endpoints/{id}/token:
     post:
       operationId: getEndpointSession
-      summary: Obtain or renew a shared Redfish session grant
+      summary: Obtain or replace a shared Redfish session token
       description: >-
-        Sessions are created on demand and shared per endpoint. An ordinary
-        request reuses the current device token; expired provider validation
-        triggers a protected session-resource GET before renewing its lease.
-        Report rejected_generation only after the BMC rejects that generation.
-        Concurrent requests rejecting the same generation share one replacement;
-        further replacements are limited to one per 60 seconds per endpoint.
-        Without local BMC credentials, issuance returns HTTP 503.
-        Device session creation is never automatically replayed after an uncertain
-        result. Failures back off for 60 seconds. Requests have a 20-second total
-        deadline, including lock/admission waits and BMC I/O. Grants are bounded by
-        the endpoint snapshot deadline and at most 60 seconds or one third of the
-        BMC's reported idle timeout. Clients must renew before admitting new BMC
-        work after expiry. Expiry is an authorization deadline, not proof of device
-        token revocation. Retired and shutdown sessions expire on the device.
+        Sessions are created on demand and shared per endpoint. Ordinary requests
+        return the cached token without contacting the BMC. Clients cache the token
+        and send rejected_generation only after a BMC HTTP 401 for that token;
+        HTTP 403 is a permission failure and must not trigger token replacement.
+        Concurrent reports for the same generation share one replacement. Further
+        replacements are limited to one per 60 seconds per endpoint. There is no
+        expires_at field, periodic renewal, or background keepalive. Idle sessions
+        expire under the BMC policy and clients recover on the next HTTP 401.
+        The provider verifies each newly created session resource and token before
+        returning it. A rejected password blocks new logins until the resolved
+        account or address changes, or the provider restarts. Other failures and
+        uncertain creation back off for 60 seconds without automatic POST replay.
+        Requests have a 20-second deadline including lock/admission waits and BMC
+        I/O. Without local BMC credentials, issuance returns HTTP 503.
       parameters:
         - name: id
           in: path
@@ -70,7 +68,7 @@ paths:
               properties:
                 rejected_generation:
                   type: [string, 'null']
-                  description: Generation rejected by the BMC; absent or null for normal acquisition or renewal
+                  description: Generation rejected by the BMC; absent or null for normal acquisition
                   maxLength: 128
             examples:
               acquire:
@@ -79,7 +77,7 @@ paths:
                 value: { rejected_generation: 'c2f27c56-e098-4d38-93f3-1ca7b587c07a' }
       responses:
         '200':
-          description: Secret-bearing grant, with Cache-Control no-store
+          description: Secret-bearing token response, with Cache-Control no-store
           headers:
             Cache-Control:
               schema: { type: string, const: no-store }
@@ -92,7 +90,7 @@ paths:
         '415': { description: Request Content-Type is not application/json }
         '422': { description: Request does not match the JSON schema }
         '502': { description: 'BMC transport, authentication, protocol, or session failure; body omits upstream details' }
-        '503': { description: 'Snapshot expired, endpoint retired, credentials unavailable, or session issuance in cooldown' }
+        '503': { description: 'Snapshot expired, endpoint retired, credentials unavailable or rejected, or session issuance in cooldown' }
         '504': { description: 'Session request deadline exceeded; result may be uncertain' }
 components:
   schemas:
@@ -138,7 +136,7 @@ components:
           description: Endpoint labels from the source; collector-generated labels are excluded
     SessionGrant:
       type: object
-      required: [endpoint_id, scheme, token, generation, expires_at]
+      required: [endpoint_id, scheme, token, generation]
       properties:
         endpoint_id:
           type: string
@@ -147,14 +145,10 @@ components:
         token:
           type: string
           minLength: 1
-          maxLength: 16384
+          maxLength: 4096
           description: Secret X-Auth-Token header value; never log or persist
         generation:
           type: string
           minLength: 1
           maxLength: 128
           description: Opaque device-session generation, unique across provider restarts
-        expires_at:
-          type: integer
-          format: int64
-          description: UTC Unix seconds; renewal required before admitting new BMC work after this deadline

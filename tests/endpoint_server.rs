@@ -37,7 +37,10 @@ async fn standalone_cli_serves_metadata_and_empty_static_populations_then_shuts_
         let directory = Directory::new();
         let config = directory.0.join("config.toml");
         let credentials = directory.0.join("credentials.json");
-        let socket = directory.0.join("p/e.sock");
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let origin = format!("http://{address}");
         let entries = if empty {
             ""
         } else {
@@ -50,17 +53,16 @@ async fn standalone_cli_serves_metadata_and_empty_static_populations_then_shuts_
         )
         .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
-            .args(["serve-endpoints", "--server-mode", "uds", "--config"])
+            .args(["serve-endpoints", "--server-mode", "tcp", "--config"])
             .arg(&config)
-            .arg("--server-socket")
-            .arg(&socket)
+            .arg("--server-address")
+            .arg(address.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
         let client = reqwest::Client::builder()
-            .unix_socket(socket.as_path())
             .no_proxy()
             .timeout(Duration::from_secs(1))
             .build()
@@ -71,7 +73,7 @@ async fn standalone_cli_serves_metadata_and_empty_static_populations_then_shuts_
                     child.try_wait().unwrap().is_none(),
                     "server exited before responding"
                 );
-                if let Ok(response) = client.get("http://localhost/v1/endpoints").send().await {
+                if let Ok(response) = client.get(format!("{origin}/v1/endpoints")).send().await {
                     assert_eq!(response.status(), reqwest::StatusCode::OK);
                     assert_eq!(response.headers()["cache-control"], "no-store");
                     let text = response.text().await.unwrap();
@@ -107,7 +109,10 @@ async fn standalone_cli_serves_metadata_and_empty_static_populations_then_shuts_
                 .unwrap()
                 .success()
         );
-        assert!(!socket.exists(), "graceful shutdown removes its socket");
+        assert!(
+            tokio::net::TcpStream::connect(address).await.is_err(),
+            "shutdown closes the listener"
+        );
     }
 }
 

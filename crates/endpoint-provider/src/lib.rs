@@ -14,7 +14,6 @@ use async_trait::async_trait;
 
 pub mod http;
 mod session;
-mod socket;
 mod wire;
 
 pub use http::{Config, ServerMode, serve};

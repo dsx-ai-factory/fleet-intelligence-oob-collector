@@ -41,7 +41,6 @@ struct ServeEndpointsArgs {
 enum ServerMode {
     None,
     Tcp,
-    Uds,
 }
 
 #[derive(Debug, Args)]
@@ -49,12 +48,9 @@ struct ServerArgs {
     /// Endpoint API listener; disabled unless explicitly enabled.
     #[arg(long = "server-mode", value_enum, default_value = "none")]
     mode: ServerMode,
-    /// Plain HTTP bind address for TCP mode.
+    /// Loopback HTTP bind address for TCP mode.
     #[arg(long = "server-address", default_value = "127.0.0.1:8080")]
     address: std::net::SocketAddr,
-    /// Shared Unix socket path for UDS mode.
-    #[arg(long = "server-socket", default_value = "/run/fleetint/endpoints.sock")]
-    socket: std::path::PathBuf,
     /// Additional PEM trust anchors used by the server's BMC session client.
     #[arg(long = "server-bmc-ca")]
     bmc_ca: Option<std::path::PathBuf>,
@@ -66,7 +62,6 @@ impl From<ServerArgs> for endpoint_provider::Config {
             mode: match args.mode {
                 ServerMode::None => endpoint_provider::ServerMode::None,
                 ServerMode::Tcp => endpoint_provider::ServerMode::Tcp(args.address),
-                ServerMode::Uds => endpoint_provider::ServerMode::Uds(args.socket),
             },
             bmc_ca: args.bmc_ca,
         }
