@@ -15,9 +15,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use bmc_inventory::models::{
-    FabricInventory, INVENTORY_SCHEMA_VERSION, InventoryCondition, InventoryReference,
-    InventorySourceInfo, InventoryStatus, NodeInventory, NvidiaSwitchInventory, SwitchInventory,
-    TargetKind,
+    EndpointKind, FabricInventory, INVENTORY_SCHEMA_VERSION, InventoryCondition,
+    InventoryReference, InventorySourceInfo, InventoryStatus, NodeInventory, NvidiaSwitchInventory,
+    SwitchInventory,
 };
 use serde_json::json;
 
@@ -26,7 +26,7 @@ fn failed_inventory() -> NodeInventory {
         schema_version: INVENTORY_SCHEMA_VERSION.to_string(),
         collected_at: "2026-01-01T00:00:00Z".to_string(),
         enrolled_at: None,
-        kind: TargetKind::Unknown,
+        kind: EndpointKind::Unknown,
         name: None,
         compute_zone: None,
         node_group: None,
@@ -44,7 +44,7 @@ fn failed_inventory() -> NodeInventory {
         firmware: Vec::new(),
         fabrics: Vec::new(),
         domain_errors: Vec::new(),
-        target_error: Some("connection refused".into()),
+        endpoint_error: Some("connection refused".into()),
         latency: Vec::new(),
     }
 }
@@ -83,9 +83,9 @@ fn condition_serializes_diagnostic_fields() {
 }
 
 #[test]
-fn target_error_inventory_uses_mac_without_node_identity() {
+fn endpoint_error_inventory_uses_mac_without_node_identity() {
     let actual =
-        serde_json::to_value(failed_inventory()).expect("serialize failed target inventory");
+        serde_json::to_value(failed_inventory()).expect("serialize failed endpoint inventory");
     assert_eq!(
         actual,
         json!({

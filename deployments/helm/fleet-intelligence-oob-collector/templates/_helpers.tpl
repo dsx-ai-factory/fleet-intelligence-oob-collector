@@ -105,13 +105,13 @@ affinity:
 {{- define "fleet-intelligence-oob-collector.validate" -}}
 {{- if eq (default dict .Values.endpointSource).type "nico" -}}
 {{- if not .Values.bmcCollector.enabled -}}{{- fail "NICo discovery requires bmcCollector.enabled=true" -}}{{- end -}}
-{{- if .Values.inventory.targets -}}{{- fail "NICo discovery requires inventory.targets to be empty" -}}{{- end -}}
+{{- if .Values.inventory.endpoints -}}{{- fail "NICo discovery requires inventory.endpoints to be empty" -}}{{- end -}}
 {{- if or (trim (.Values.inventory.computeZone | default "")) (trim (.Values.inventory.nodeGroup | default "")) -}}{{- fail "NICo discovery takes compute zone and node group from NICo sites; leave inventory.computeZone and inventory.nodeGroup empty" -}}{{- end -}}
 {{- if or .Values.nicoHardwareHealth.enabled .Values.otelGateway.enabled -}}
 {{- fail "NICo discovery requires nicoHardwareHealth.enabled=false and otelGateway.enabled=false; use the existing site services" -}}
 {{- end -}}
 {{- else -}}
-{{- if not .Values.inventory.targets -}}{{- fail "inventory.targets must contain at least one BMC for the static source" -}}{{- end -}}
+{{- if not .Values.inventory.endpoints -}}{{- fail "inventory.endpoints must contain at least one BMC for the static source" -}}{{- end -}}
 {{- end -}}
 {{- if not (or .Values.bmcCollector.enabled .Values.nicoHardwareHealth.enabled) -}}
 {{- fail "enable at least one of bmcCollector or nicoHardwareHealth" -}}
@@ -135,9 +135,9 @@ affinity:
 {{- fail "nicoHardwareHealth.config.logsSseMaxBackoffSeconds must be at least logsSseInitialBackoffSeconds" -}}
 {{- end -}}
 {{- $seen := dict -}}
-{{- range .Values.inventory.targets -}}
+{{- range .Values.inventory.endpoints -}}
 {{- $mac := upper (replace "-" "" (replace ":" "" .mac)) -}}
-{{- if hasKey $seen $mac -}}{{- fail "inventory.targets contains a duplicate BMC MAC" -}}{{- end -}}
+{{- if hasKey $seen $mac -}}{{- fail "inventory.endpoints contains a duplicate BMC MAC" -}}{{- end -}}
 {{- $_ := set $seen $mac true -}}
 {{- end -}}
 {{- end }}

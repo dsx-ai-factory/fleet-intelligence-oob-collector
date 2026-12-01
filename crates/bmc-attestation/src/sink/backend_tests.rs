@@ -40,15 +40,18 @@ fn response_mac_formats_share_lookup_and_duplicate_detection() {
                 serde_json::from_value(serde_json::json!({"results": results})).unwrap();
             let outcome = response.outcomes(&batch());
             assert_eq!(
-                outcome.targets[FIRST_MAC],
+                outcome.endpoints[FIRST_MAC],
                 if duplicate {
-                    TargetUploadOutcome::Duplicate
+                    EndpointUploadOutcome::Duplicate
                 } else {
-                    TargetUploadOutcome::Accepted
+                    EndpointUploadOutcome::Accepted
                 },
                 "{alias}"
             );
-            assert_eq!(outcome.targets[SECOND_MAC], TargetUploadOutcome::Accepted);
+            assert_eq!(
+                outcome.endpoints[SECOND_MAC],
+                EndpointUploadOutcome::Accepted
+            );
             assert_eq!(outcome.unexpected_results, 0);
         }
     }
@@ -66,22 +69,25 @@ fn invalid_response_macs_stay_unconfirmed_without_exposing_input() {
     }))
     .unwrap();
     let outcome = response.outcomes(&batch());
-    assert_eq!(outcome.targets[FIRST_MAC], TargetUploadOutcome::Missing);
-    assert_eq!(outcome.targets[SECOND_MAC], TargetUploadOutcome::Accepted);
+    assert_eq!(outcome.endpoints[FIRST_MAC], EndpointUploadOutcome::Missing);
+    assert_eq!(
+        outcome.endpoints[SECOND_MAC],
+        EndpointUploadOutcome::Accepted
+    );
     assert_eq!(outcome.unexpected_results, 3);
     assert!(!format!("{outcome:?}").contains("secret"));
 }
 
 #[test]
-fn preserves_accepted_targets_in_partial_or_invalid_responses() {
+fn preserves_accepted_endpoints_in_partial_or_invalid_responses() {
     let cases = [
         (
             serde_json::json!([
                 {"bmcMac": SECOND_MAC, "status": "OK"},
                 {"bmcMac": FIRST_MAC, "status": "OK"}
             ]),
-            TargetUploadOutcome::Accepted,
-            TargetUploadOutcome::Accepted,
+            EndpointUploadOutcome::Accepted,
+            EndpointUploadOutcome::Accepted,
             0,
         ),
         (
@@ -89,8 +95,8 @@ fn preserves_accepted_targets_in_partial_or_invalid_responses() {
                 {"bmcMac": FIRST_MAC, "status": "OK"},
                 {"bmcMac": SECOND_MAC, "status": "INTERNAL_ERROR"}
             ]),
-            TargetUploadOutcome::Accepted,
-            TargetUploadOutcome::Rejected {
+            EndpointUploadOutcome::Accepted,
+            EndpointUploadOutcome::Rejected {
                 status: SanitizedErrorMessage::new("INTERNAL_ERROR"),
                 reason: None,
             },
@@ -98,8 +104,8 @@ fn preserves_accepted_targets_in_partial_or_invalid_responses() {
         ),
         (
             serde_json::json!([{"bmcMac": FIRST_MAC, "status": "OK"}]),
-            TargetUploadOutcome::Accepted,
-            TargetUploadOutcome::Missing,
+            EndpointUploadOutcome::Accepted,
+            EndpointUploadOutcome::Missing,
             0,
         ),
         (
@@ -108,8 +114,8 @@ fn preserves_accepted_targets_in_partial_or_invalid_responses() {
                 {"bmcMac": SECOND_MAC, "status": "OK"},
                 {"bmcMac": SECOND_MAC, "status": "ERROR"}
             ]),
-            TargetUploadOutcome::Accepted,
-            TargetUploadOutcome::Duplicate,
+            EndpointUploadOutcome::Accepted,
+            EndpointUploadOutcome::Duplicate,
             0,
         ),
         (
@@ -119,14 +125,14 @@ fn preserves_accepted_targets_in_partial_or_invalid_responses() {
                 {"bmcMac": "00:11:22:33:44:77", "status": "OK"},
                 {"status": "INVALID_MAC"}
             ]),
-            TargetUploadOutcome::Accepted,
-            TargetUploadOutcome::Accepted,
+            EndpointUploadOutcome::Accepted,
+            EndpointUploadOutcome::Accepted,
             2,
         ),
         (
             serde_json::json!([]),
-            TargetUploadOutcome::Missing,
-            TargetUploadOutcome::Missing,
+            EndpointUploadOutcome::Missing,
+            EndpointUploadOutcome::Missing,
             0,
         ),
     ];
@@ -134,8 +140,8 @@ fn preserves_accepted_targets_in_partial_or_invalid_responses() {
         let response: BatchResponse =
             serde_json::from_value(serde_json::json!({"results": results})).unwrap();
         let outcome = response.outcomes(&batch());
-        assert_eq!(outcome.targets[FIRST_MAC], first);
-        assert_eq!(outcome.targets[SECOND_MAC], second);
+        assert_eq!(outcome.endpoints[FIRST_MAC], first);
+        assert_eq!(outcome.endpoints[SECOND_MAC], second);
         assert_eq!(outcome.unexpected_results, unexpected);
     }
 }
@@ -220,7 +226,7 @@ async fn submit_response(status: u16, body: &str) -> Result<BatchUploadOutcome, 
 }
 
 #[tokio::test]
-async fn http_success_returns_per_target_outcomes() {
+async fn http_success_returns_per_endpoint_outcomes() {
     let outcome = submit_response(
         200,
         &serde_json::json!({"results": [
@@ -231,8 +237,14 @@ async fn http_success_returns_per_target_outcomes() {
     )
     .await
     .expect("accepted");
-    assert_eq!(outcome.targets[FIRST_MAC], TargetUploadOutcome::Accepted);
-    assert_eq!(outcome.targets[SECOND_MAC], TargetUploadOutcome::Accepted);
+    assert_eq!(
+        outcome.endpoints[FIRST_MAC],
+        EndpointUploadOutcome::Accepted
+    );
+    assert_eq!(
+        outcome.endpoints[SECOND_MAC],
+        EndpointUploadOutcome::Accepted
+    );
 
     let partial = submit_response(
         200,
@@ -244,17 +256,20 @@ async fn http_success_returns_per_target_outcomes() {
     )
     .await
     .unwrap();
-    assert_eq!(partial.targets[FIRST_MAC], TargetUploadOutcome::Accepted);
+    assert_eq!(
+        partial.endpoints[FIRST_MAC],
+        EndpointUploadOutcome::Accepted
+    );
     assert!(matches!(
-        partial.targets[SECOND_MAC],
-        TargetUploadOutcome::Rejected { .. }
+        partial.endpoints[SECOND_MAC],
+        EndpointUploadOutcome::Rejected { .. }
     ));
     assert_eq!(
         submit_response(200, r#"{"results":[]}"#)
             .await
             .unwrap()
-            .targets[FIRST_MAC],
-        TargetUploadOutcome::Missing
+            .endpoints[FIRST_MAC],
+        EndpointUploadOutcome::Missing
     );
 
     for body in [r#"{}"#, "not JSON", ""] {

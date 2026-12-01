@@ -94,8 +94,8 @@ file = "/run/secrets/bmc/credentials.json"
 {{ regexReplaceAll "([A-Z])" $key "_${1}" | lower }} = {{ get $nico $key | toJson }}
 {{ end -}}
 {{ end -}}
-{{ range .Values.inventory.targets }}
-[[targets]]
+{{ range .Values.inventory.endpoints }}
+[[endpoints]]
 kind = {{ default "unknown" .kind | toJson }}
 ip = {{ .address | toJson }}
 mac = {{ .mac | toJson }}

@@ -33,7 +33,8 @@ pub struct BatchAttestation {
 #[serde(rename_all = "camelCase")]
 pub struct NodeAttestation {
     pub bmc_mac: String,
-    pub target_name: String,
+    #[serde(rename = "targetName")]
+    pub endpoint_name: String,
     pub bmc_address: String,
     pub success: bool,
     pub error_message: Option<SanitizedErrorMessage>,
@@ -120,14 +121,14 @@ impl BatchAttestation {
 impl NodeAttestation {
     pub fn failed(
         bmc_mac: String,
-        target_name: String,
+        endpoint_name: String,
         bmc_address: String,
         message: impl Into<String>,
     ) -> Self {
         let message = message.into();
         Self {
             bmc_mac,
-            target_name,
+            endpoint_name,
             bmc_address,
             success: false,
             error_message: Some(SanitizedErrorMessage::new(message)),
@@ -171,7 +172,7 @@ mod tests {
             "2026-01-01T00:00:00Z".to_string(),
             vec![NodeAttestation {
                 bmc_mac: "00:11:22:33:44:55".to_string(),
-                target_name: "node-a".to_string(),
+                endpoint_name: "node-a".to_string(),
                 bmc_address: "10.0.0.1".to_string(),
                 success: true,
                 error_message: None,
@@ -192,6 +193,9 @@ mod tests {
         let value = serde_json::to_value(batch).expect("json");
 
         assert_eq!(value["schemaVersion"], "attestation.v1alpha1");
+        let node = &value["resultsByBmcMac"]["00:11:22:33:44:55"];
+        assert_eq!(node["targetName"], "node-a");
+        assert!(node.get("endpointName").is_none());
         assert_eq!(
             value["resultsByBmcMac"]["00:11:22:33:44:55"]["evidences"][0]["arch"],
             "BLACKWELL"

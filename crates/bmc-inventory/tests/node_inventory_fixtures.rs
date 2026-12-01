@@ -38,14 +38,14 @@ fn links<const N: usize>(
 ) -> std::collections::BTreeMap<String, InventoryLink> {
     relations
         .into_iter()
-        .map(|(relation, targets)| {
-            let targets = targets
+        .map(|(relation, endpoints)| {
+            let endpoints = endpoints
                 .iter()
-                .map(|target| InventoryLinkReference {
-                    odata_id: (*target).into(),
+                .map(|endpoint| InventoryLinkReference {
+                    odata_id: (*endpoint).into(),
                 })
                 .collect();
-            (relation.to_string(), targets)
+            (relation.to_string(), endpoints)
         })
         .collect()
 }
@@ -59,7 +59,7 @@ fn compute_node_inventory_serializes_expected_json() {
         schema_version: INVENTORY_SCHEMA_VERSION.to_string(),
         collected_at: "2026-01-01T00:00:00Z".to_string(),
         enrolled_at: Some("2026-01-02T00:00:00Z".to_string()),
-        kind: TargetKind::Compute,
+        kind: EndpointKind::Compute,
         name: Some("node-01".to_string()),
         compute_zone: Some("us-west-dc1".to_string()),
         node_group: Some("gb200-training".to_string()),
@@ -77,7 +77,7 @@ fn compute_node_inventory_serializes_expected_json() {
         firmware: Vec::new(),
         fabrics: Vec::new(),
         domain_errors: Vec::new(),
-        target_error: None,
+        endpoint_error: None,
         latency: Vec::new(),
     };
     inventory.managers.push(ManagerInventory {
@@ -413,7 +413,7 @@ fn nvswitch_node_inventory_serializes_expected_json() {
         schema_version: INVENTORY_SCHEMA_VERSION.to_string(),
         collected_at: "2026-01-01T00:00:00Z".to_string(),
         enrolled_at: Some("2026-01-02T00:00:00Z".to_string()),
-        kind: TargetKind::NvSwitch,
+        kind: EndpointKind::NvSwitch,
         name: Some("nvswitch-01".to_string()),
         compute_zone: Some("us-west-dc1".to_string()),
         node_group: Some("gb200-training".to_string()),
@@ -545,7 +545,7 @@ fn nvswitch_node_inventory_serializes_expected_json() {
             links: Default::default(),
         }],
         domain_errors: Vec::new(),
-        target_error: None,
+        endpoint_error: None,
         latency: Vec::new(),
     };
 

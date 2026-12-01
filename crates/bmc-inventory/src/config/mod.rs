@@ -14,15 +14,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+mod endpoints;
 mod nico;
 mod nico_collectors;
 mod services;
-mod targets;
 
-pub use crate::models::TargetKind;
+pub use crate::models::EndpointKind;
+pub use endpoints::{
+    CollectorConfig, EndpointConfig, ResolvedEndpoint, SourceConfig, load_config,
+    load_config_async, load_endpoint_credentials, load_source_config,
+};
 pub use nico::{NicoConfigOptions, render_nico_config};
 pub use services::{NicoHealthSettings, NicoLogMode, NicoReachabilityLogMode};
-pub use targets::{
-    CollectorConfig, EndpointConfig, SourceConfig, Target, load_config, load_config_async,
-    load_source_config, load_target_credentials,
-};

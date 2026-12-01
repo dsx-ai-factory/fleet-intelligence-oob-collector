@@ -41,7 +41,7 @@ struct BatchItemResult {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum TargetUploadOutcome {
+pub enum EndpointUploadOutcome {
     Accepted,
     Rejected {
         status: SanitizedErrorMessage,
@@ -53,18 +53,18 @@ pub enum TargetUploadOutcome {
 
 #[derive(Debug)]
 pub struct BatchUploadOutcome {
-    pub targets: BTreeMap<String, TargetUploadOutcome>,
+    pub endpoints: BTreeMap<String, EndpointUploadOutcome>,
     pub unexpected_results: usize,
 }
 
 impl BatchResponse {
-    /// Preserve each target's outcome even when other response rows are invalid.
+    /// Preserve each endpoint's outcome even when other response rows are invalid.
     fn outcomes(self, batch: &BatchAttestation) -> BatchUploadOutcome {
         let mut outcome = BatchUploadOutcome {
-            targets: batch
+            endpoints: batch
                 .results_by_bmc_mac
                 .keys()
-                .map(|mac| (mac.clone(), TargetUploadOutcome::Missing))
+                .map(|mac| (mac.clone(), EndpointUploadOutcome::Missing))
                 .collect(),
             unexpected_results: 0,
         };
@@ -73,18 +73,18 @@ impl BatchResponse {
                 .bmc_mac
                 .as_deref()
                 .and_then(|mac| mac.trim().parse::<MacAddress>().ok())
-                .and_then(|mac| outcome.targets.get_mut(&mac.to_string()))
+                .and_then(|mac| outcome.endpoints.get_mut(&mac.to_string()))
             else {
                 // Do not echo arbitrary backend-provided identifiers or messages.
                 outcome.unexpected_results += 1;
                 continue;
             };
-            *result = if *result != TargetUploadOutcome::Missing {
-                TargetUploadOutcome::Duplicate
+            *result = if *result != EndpointUploadOutcome::Missing {
+                EndpointUploadOutcome::Duplicate
             } else if item.status.eq_ignore_ascii_case("OK") {
-                TargetUploadOutcome::Accepted
+                EndpointUploadOutcome::Accepted
             } else {
-                TargetUploadOutcome::Rejected {
+                EndpointUploadOutcome::Rejected {
                     status: SanitizedErrorMessage::new(item.status),
                     reason: item.message.map(SanitizedErrorMessage::new),
                 }

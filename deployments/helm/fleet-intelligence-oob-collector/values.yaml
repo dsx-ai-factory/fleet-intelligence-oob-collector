@@ -4,15 +4,15 @@
 # Shared hardware inventory.
 inventory:
   # address is the BMC IP; mac also keys credential overrides.
-  targets: []
+  endpoints: []
   # - kind: compute # compute | nvswitch | power_shelf | unknown
   #   name: node-01
   #   address: 192.0.2.10
   #   mac: "00:11:22:33:44:55"
   #   credentialsProfile: compute # Profile name in the credentials file.
-  computeZone: "" # Default compute zone for every static target; leave empty for NICo.
-  nodeGroup: "" # Default node group for every static target; leave empty for NICo.
-  labels: {} # Default labels applied to every target.
+  computeZone: "" # Default compute zone for every static endpoint; leave empty for NICo.
+  nodeGroup: "" # Default node group for every static endpoint; leave empty for NICo.
+  labels: {} # Default labels applied to every endpoint.
 
 # Endpoint source configuration mirrors collector TOML using camelCase keys.
 endpointSource:
@@ -73,7 +73,7 @@ bmcCollector:
   podAnnotations: {}
   logLevel: info
   intervalSeconds: 86400
-  targetConcurrency: 64
+  endpointConcurrency: 64
   redfish:
     maxInFlight: 2
     requestsPerSecond: 10

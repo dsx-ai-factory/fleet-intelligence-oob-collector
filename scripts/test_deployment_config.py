@@ -38,8 +38,8 @@ def render(settings, template="configmap.yaml", workload=None, *, use_ci_values=
     if use_ci_values:
         command.extend(["--values", str(CHART / "ci/test-values.yaml")])
     else:
-        targets = [{"address": "192.0.2.10", "mac": "02:00:00:00:00:01"}]
-        command.extend(["--set-json", f"inventory.targets={json.dumps(targets)}"])
+        endpoints = [{"address": "192.0.2.10", "mac": "02:00:00:00:00:01"}]
+        command.extend(["--set-json", f"inventory.endpoints={json.dumps(endpoints)}"])
     for key, value in settings.items():
         command.extend(["--set-json", f"nicoHardwareHealth.config.{key}={json.dumps(value)}"])
     for key, value in (workload or {}).items():
@@ -76,7 +76,7 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
         self.assertNotIn("subPath:", result.stdout)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
-        self.assertNotIn("targets", config)
+        self.assertNotIn("endpoints", config)
         self.assertEqual(config["endpoint_source"], {
             "type": "nico", "api_url": "https://nico.example.com/v2", "org": "example-org",
             "timeout_seconds": 30,
@@ -152,7 +152,7 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
             {"endpointSource.bmcProxy.url": "http://proxy.example.com"},
             {"endpointSource.bmcProxy.tlsSecretName": "   "},
             {"endpointSource.siteId": "   "},
-            {"inventory.targets": [{"address": "192.0.2.1", "mac": "00:11:22:33:44:55"}]},
+            {"inventory.endpoints": [{"address": "192.0.2.1", "mac": "00:11:22:33:44:55"}]},
             {"inventory.computeZone": "zone-a"},
             {"inventory.nodeGroup": "group-a"},
             {"nicoHardwareHealth.enabled": True},
@@ -224,8 +224,8 @@ class NicoHelmTests(unittest.TestCase):
                 if concurrency is not None:
                     expected["bmc_request_concurrency"] = concurrency
                 self.assertEqual(config.get("nico_health", {}), expected)
-                self.assertEqual(len(config["targets"]), 3)
-                self.assertEqual(config["targets"][0]["credentials_profile"], "bmc")
+                self.assertEqual(len(config["endpoints"]), 3)
+                self.assertEqual(config["endpoints"][0]["credentials_profile"], "bmc")
                 self.assertEqual(config["credentials"]["file"], "/run/secrets/bmc/credentials.json")
 
     def test_all_flat_controls_preserve_names_values_and_placement(self):
@@ -240,7 +240,7 @@ class NicoHelmTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         config = tomllib.loads(textwrap.dedent(result.stdout.split("  collector.toml: |\n", 1)[1]))
         self.assertEqual(config["nico_health"], source)
-        self.assertEqual(len(config["targets"]), 3)
+        self.assertEqual(len(config["endpoints"]), 3)
         self.assertEqual(config["credentials"]["file"], "/run/secrets/bmc/credentials.json")
 
     def test_log_mode_and_recovery_overrides(self):
@@ -386,7 +386,7 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
 
     def helm(self, overrides=None, template="bmc-collector-deployment.yaml"):
         command = ["helm", "template", "test", str(CHART), "--show-only", f"templates/{template}",
-                   "--set-json", 'inventory.targets=[{"address":"192.0.2.10","mac":"02:00:00:00:00:01"}]']
+                   "--set-json", 'inventory.endpoints=[{"address":"192.0.2.10","mac":"02:00:00:00:00:01"}]']
         for key, value in (overrides or {}).items():
             command.extend(["--set", f"{key}={value}"])
         result = subprocess.run(command, capture_output=True, text=True)
@@ -413,12 +413,12 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
 
     def test_all_collector_overrides_match_helm(self):
         self.compare_collector({
-            "FLEETINT_INTERVAL_SECONDS": "60", "FLEETINT_TARGET_CONCURRENCY": "7",
+            "FLEETINT_INTERVAL_SECONDS": "60", "FLEETINT_ENDPOINT_CONCURRENCY": "7",
             "FLEETINT_BMC_MAX_IN_FLIGHT": "3", "FLEETINT_BMC_REQUESTS_PER_SECOND": "4",
             "FLEETINT_TIMEOUT_SECONDS": "12", "FLEETINT_BMC_INSECURE_TLS": "false",
             "FLEETINT_DISABLE_LATENCY_PROBE": "true",
         }, {
-            "bmcCollector.intervalSeconds": "60", "bmcCollector.targetConcurrency": "7",
+            "bmcCollector.intervalSeconds": "60", "bmcCollector.endpointConcurrency": "7",
             "bmcCollector.redfish.maxInFlight": "3", "bmcCollector.redfish.requestsPerSecond": "4",
             "bmcCollector.redfish.timeoutSeconds": "12", "bmcCollector.redfish.insecureTls": "false",
             "bmcCollector.latencyProbe.enabled": "false",
@@ -451,7 +451,7 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
 
     def test_empty_collector_settings_use_defaults(self):
         self.compare_collector({name: "" for name in (
-            "FLEETINT_INTERVAL_SECONDS", "FLEETINT_TARGET_CONCURRENCY",
+            "FLEETINT_INTERVAL_SECONDS", "FLEETINT_ENDPOINT_CONCURRENCY",
             "FLEETINT_BMC_MAX_IN_FLIGHT", "FLEETINT_BMC_REQUESTS_PER_SECOND",
             "FLEETINT_TIMEOUT_SECONDS", "FLEETINT_BMC_INSECURE_TLS",
             "FLEETINT_DISABLE_LATENCY_PROBE")})
@@ -463,7 +463,7 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
 
     def test_invalid_settings_stop_before_starting_daemon(self):
         cases = {"FLEETINT_INTERVAL_SECONDS": ("-1", "abc"),
-                 "FLEETINT_TARGET_CONCURRENCY": ("0", "-1", "abc"),
+                 "FLEETINT_ENDPOINT_CONCURRENCY": ("0", "-1", "abc"),
                  "FLEETINT_BMC_MAX_IN_FLIGHT": ("0", "-1", "1.2"),
                  "FLEETINT_BMC_REQUESTS_PER_SECOND": ("0", "abc"),
                  "FLEETINT_TIMEOUT_SECONDS": ("0", "-1"),

@@ -17,7 +17,7 @@
 //! Attestation collection pipeline.
 //!
 //! Ties the `source -> mapper` shape together with the backend nonce exchange:
-//! for each target it fetches a per-BMC nonce, collects signed measurements over
+//! for each endpoint it fetches a per-BMC nonce, collects signed measurements over
 //! Redfish, and maps the result into a `NodeAttestation`. Backend session and
 //! upload concerns are left to the caller.
 
@@ -31,7 +31,7 @@ use bmc_error::{SanitizedErrorMessage, bmc_log_address};
 use futures::stream::{self, StreamExt};
 use tracing::Instrument;
 
-use crate::config::{AttestationConfig, Target};
+use crate::config::{AttestationConfig, Endpoint};
 use crate::mapper::{AttestationMapper, RedfishMapper};
 use crate::models::{BatchAttestation, NodeAttestation};
 #[cfg(test)]
@@ -41,12 +41,12 @@ use crate::source::{
     CredentialReloader, MeasurementRequest, NonceData, RedfishAttestationSource, now_rfc3339,
 };
 
-/// Result of running the attestation pipeline over a batch of targets.
+/// Result of running the attestation pipeline over a batch of endpoints.
 pub struct CollectionOutcome {
-    /// The batch ready to upload, excluding targets whose nonce request failed.
+    /// The batch ready to upload, excluding endpoints whose nonce request failed.
     pub batch: BatchAttestation,
-    /// Targets skipped because their nonce request failed.
-    pub skipped_targets: usize,
+    /// Endpoints skipped because their nonce request failed.
+    pub skipped_endpoints: usize,
     /// A rotated session JWT, if the backend issued one on a nonce response, so the
     /// caller can refresh its session and authenticate the upload with it.
     pub refreshed_jwt: Option<String>,
@@ -55,15 +55,15 @@ pub struct CollectionOutcome {
     pub retry_bmc_macs: BTreeSet<String>,
 }
 
-/// Collect attestation evidence for every target concurrently.
+/// Collect attestation evidence for every endpoint concurrently.
 ///
-/// Per target: clone the backend client, request a nonce, collect signed
-/// measurements over Redfish, and map them. Nonce errors skip that target's
+/// Per endpoint: clone the backend client, request a nonce, collect signed
+/// measurements over Redfish, and map them. Nonce errors skip that endpoint's
 /// evidence collection and upload. A backend auth failure (HTTP 401) is propagated as a batch-level
 /// error instead, so the caller can re-enroll and retry the whole batch with a
 /// fresh token rather than uploading failures collected under a rejected JWT.
 pub async fn collect(
-    targets: &[Target],
+    endpoints: &[Endpoint],
     settings: &AttestationConfig,
     backend: &HttpBackendClient,
     dispatcher: &Dispatcher,
@@ -82,20 +82,20 @@ pub async fn collect(
         measurement_indices: settings.measurement_indices.clone(),
     };
     let concurrency = settings.concurrency.max(1);
-    // Each per-target nonce client starts from the current token; any rotation the
+    // Each per-endpoint nonce client starts from the current token; any rotation the
     // backend returns is captured below for the caller to apply.
 
-    type TargetOutcome = Result<(Option<NodeAttestation>, Option<String>, bool), Box<dyn Error>>;
+    type EndpointOutcome = Result<(Option<NodeAttestation>, Option<String>, bool), Box<dyn Error>>;
 
-    let collected: Vec<TargetOutcome> = stream::iter(targets)
-        .map(|target| {
+    let collected: Vec<EndpointOutcome> = stream::iter(endpoints)
+        .map(|endpoint| {
             let source = source.clone();
             let measurement = measurement.clone();
             let mut client = backend.clone();
-            let target = target.clone();
-            let bmc_mac = target.bmc_mac.clone();
-            let gate = dispatcher.attestation_gate(&target.name);
-            let bmc_address = bmc_log_address(&target.address, settings.port);
+            let endpoint = endpoint.clone();
+            let bmc_mac = endpoint.bmc_mac.clone();
+            let gate = dispatcher.attestation_gate(&endpoint.name);
+            let bmc_address = bmc_log_address(&endpoint.address, settings.port);
             let context = tracing::warn_span!(
                 "bmc", phase = "attestation", operation = "collection", %bmc_mac, %bmc_address
             );
@@ -109,8 +109,8 @@ pub async fn collect(
                     return Ok((
                         Some(NodeAttestation::failed(
                             bmc_mac,
-                            target.name,
-                            target.address,
+                            endpoint.name,
+                            endpoint.address,
                             "no dispatcher endpoint configured for attestation",
                         )),
                         None,
@@ -119,14 +119,14 @@ pub async fn collect(
                 };
                 let nonce = match client.get_nonce(&bmc_mac).await {
                     Ok(response) => response,
-                    // A rejected JWT cannot be recovered per target: abort the batch so
+                    // A rejected JWT cannot be recovered per endpoint: abort the batch so
                     // the caller can re-enroll and retry with a fresh token.
                     Err(err) if is_auth_failure(err.as_ref()) => return Err(err),
                     Err(err) => {
                         tracing::warn!(
                             outcome = "skipped", step = "nonce",
                             error = %SanitizedErrorMessage::new(err.to_string()),
-                            "nonce request failed; skipping attestation for target"
+                            "nonce request failed; skipping attestation for endpoint"
                         );
                         return Ok((None, None, false));
                     }
@@ -138,7 +138,7 @@ pub async fn collect(
                     .filter(|token| !token.is_empty());
                 let record = source
                     .collect(
-                        target,
+                        endpoint,
                         NonceData {
                             nonce: nonce.nonce,
                             nonce_refresh_timestamp: nonce.nonce_refresh_timestamp,
@@ -161,7 +161,7 @@ pub async fn collect(
 
     let mut attestations = Vec::with_capacity(collected.len());
     let mut refreshed_jwt = None;
-    let mut skipped_targets = 0;
+    let mut skipped_endpoints = 0;
     let mut retry_bmc_macs = BTreeSet::new();
     for outcome in collected {
         let (record, refreshed, retryable) = outcome?;
@@ -174,13 +174,13 @@ pub async fn collect(
         if let Some(record) = record {
             attestations.push(record);
         } else {
-            skipped_targets += 1;
+            skipped_endpoints += 1;
         }
     }
 
     Ok(CollectionOutcome {
         batch: BatchAttestation::new(now_rfc3339(), attestations),
-        skipped_targets,
+        skipped_endpoints,
         refreshed_jwt,
         retry_bmc_macs,
     })
@@ -192,20 +192,20 @@ fn log_collection_result(record: &NodeAttestation, elapsed_seconds: f64) {
         tracing::warn!(
             outcome = "failed",
             error = record.error_message.as_ref().map(|error| error.as_ref()),
-            "attestation target collection failed"
+            "attestation endpoint collection failed"
         );
     } else if !record.component_errors.is_empty() {
         tracing::warn!(
             outcome = "partial",
             component_error_count = record.component_errors.len(),
-            "attestation target collection incomplete"
+            "attestation endpoint collection incomplete"
         );
     } else {
         tracing::debug!(
             outcome = "succeeded",
             evidence_count = record.evidences.len(),
             elapsed_seconds,
-            "attestation target collection succeeded"
+            "attestation endpoint collection succeeded"
         );
     }
     for error in &record.component_errors {
@@ -255,7 +255,7 @@ mod tests {
             ["different-bmc".to_string()],
         )
         .expect("dispatcher");
-        let target = Target {
+        let endpoint = Endpoint {
             name: "bmc-1".to_string(),
             bmc_mac: "00:11:22:33:44:55".to_string(),
             address: "192.0.2.1".to_string(),
@@ -265,7 +265,7 @@ mod tests {
         };
 
         let outcome = collect(
-            &[target],
+            &[endpoint],
             &AttestationConfig::default(),
             &HttpBackendClient::new(
                 "https://backend.invalid",
@@ -279,12 +279,12 @@ mod tests {
             &|_| panic!("missing gate"),
         )
         .await
-        .expect("missing gate becomes a target failure");
+        .expect("missing gate becomes a endpoint failure");
         let record = outcome
             .batch
             .results_by_bmc_mac
             .get("00:11:22:33:44:55")
-            .expect("target result");
+            .expect("endpoint result");
 
         assert!(!record.success);
         assert_eq!(

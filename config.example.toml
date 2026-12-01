@@ -1,7 +1,7 @@
 # Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Fleet Intelligence placement; inherited by targets and mirrored to telemetry.
+# Fleet Intelligence placement; inherited by endpoints and mirrored to telemetry.
 compute_zone = "us-west-dc1"
 node_group = "gb200-training"
 
@@ -9,9 +9,9 @@ node_group = "gb200-training"
 [credentials]
 file = "/run/secrets/bmc/credentials.json"
 
-# Static targets below are the default endpoint source.
+# Static endpoints below are the default endpoint source.
 # Deploy NICo integration through Helm. For local NICo development tests,
-# use config.nico.example.toml; this example is for direct static targets.
+# use config.nico.example.toml; this example is for direct static endpoints.
 
 # Optional NICo collection controls; omit fields to use the bundle defaults below.
 # [nico_health]
@@ -27,7 +27,7 @@ file = "/run/secrets/bmc/credentials.json"
 # logs_sse_initial_backoff_seconds = 2
 # logs_sse_max_backoff_seconds = 60
 
-[[targets]]
+[[endpoints]]
 kind = "compute"
 credentials_profile = "compute"
 # Optional: inventory `name` and telemetry `machine_name`.
@@ -37,7 +37,7 @@ ip = "192.0.2.10"
 mac = "aa:bb:cc:dd:ee:ff"
 labels = { rack = "rack-12" }
 
-[[targets]]
+[[endpoints]]
 kind = "nvswitch"
 credentials_profile = "nvswitch"
 name = "switch-tray-01"
@@ -45,7 +45,7 @@ ip = "192.0.2.11"
 mac = "02:00:0a:00:00:0b"
 labels = { rack = "rack-12" }
 
-[[targets]]
+[[endpoints]]
 kind = "power_shelf"
 credentials_profile = "power_shelf"
 name = "power-shelf-01"

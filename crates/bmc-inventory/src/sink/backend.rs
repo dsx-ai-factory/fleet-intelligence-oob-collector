@@ -75,7 +75,8 @@ pub struct OtelGatewayConfig {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeConfig {
     pub inventory_interval_seconds: u64,
-    pub target_concurrency: usize,
+    #[serde(rename = "targetConcurrency")]
+    pub endpoint_concurrency: usize,
     pub bmc_max_in_flight: u32,
     pub bmc_requests_per_second: u64,
     pub bmc_burst: u64,
@@ -320,7 +321,7 @@ impl Serialize for BackendInventory<'_> {
             firmware,
             fabrics,
             domain_errors,
-            target_error,
+            endpoint_error,
             latency,
         } = self.0;
         let mut map = serializer.serialize_map(None)?;
@@ -344,7 +345,7 @@ impl Serialize for BackendInventory<'_> {
         map.serialize_entry("firmware", firmware)?;
         map.serialize_entry("fabrics", fabrics)?;
         map.serialize_entry("domainErrors", domain_errors)?;
-        map.serialize_entry("targetError", target_error)?;
+        map.serialize_entry("targetError", endpoint_error)?;
         map.serialize_entry("latency", latency)?;
         map.end()
     }
@@ -408,7 +409,7 @@ mod tests {
     #[test]
     fn batch_request_exports_inventory_placement_fields() {
         let mut inventory = inventory("10.0.0.1");
-        inventory.kind = crate::models::TargetKind::NvSwitch;
+        inventory.kind = crate::models::EndpointKind::NvSwitch;
         inventory.name = Some("node-01".to_string());
         inventory.compute_zone = Some("us-west-dc1".to_string());
         inventory.node_group = Some("gb200-training".to_string());
@@ -729,7 +730,7 @@ mod tests {
         CollectorConfig {
             runtime: RuntimeConfig {
                 inventory_interval_seconds: 3600,
-                target_concurrency: 8,
+                endpoint_concurrency: 8,
                 bmc_max_in_flight: 2,
                 bmc_requests_per_second: 5,
                 bmc_burst: 6,
@@ -749,7 +750,7 @@ mod tests {
             schema_version: crate::models::INVENTORY_SCHEMA_VERSION.to_string(),
             collected_at: "2026-01-01T00:00:00Z".to_string(),
             enrolled_at: None,
-            kind: crate::models::TargetKind::Unknown,
+            kind: crate::models::EndpointKind::Unknown,
             name: None,
             compute_zone: None,
             node_group: None,
@@ -767,7 +768,7 @@ mod tests {
             firmware: Vec::new(),
             fabrics: Vec::new(),
             domain_errors: Vec::new(),
-            target_error: None,
+            endpoint_error: None,
             latency: Vec::new(),
         }
     }

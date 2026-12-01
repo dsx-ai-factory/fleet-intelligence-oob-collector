@@ -35,7 +35,7 @@ pub struct AttestationConfig {
 }
 
 #[derive(Clone, Debug)]
-pub struct Target {
+pub struct Endpoint {
     pub name: String,
     pub bmc_mac: String,
     pub address: String,

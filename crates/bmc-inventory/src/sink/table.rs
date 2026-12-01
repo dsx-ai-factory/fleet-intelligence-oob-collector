@@ -229,7 +229,7 @@ fn render_inventory_tables(inventories: &[NodeInventory], detail: bool) -> Strin
             "Fabrics",
             "Switches",
             "Domain Errors",
-            "Target Error",
+            "ResolvedEndpoint Error",
         ],
         rows.iter().map(SummaryRow::values),
     );
@@ -269,7 +269,7 @@ impl From<&NodeInventory> for SummaryRow {
                 .to_string(),
             domain_errors: inventory.domain_errors.len().to_string(),
             error: inventory
-                .target_error
+                .endpoint_error
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_default(),
@@ -966,7 +966,7 @@ fn write_node_details(out: &mut String, inventory: &NodeInventory) {
 
     out.push_str("Links\n");
     out.push_str(&render_table(
-        &["Resource Type", "Source", "Relation", "Target"],
+        &["Resource Type", "Source", "Relation", "ResolvedEndpoint"],
         link_detail_rows(inventory),
     ));
 }
@@ -1046,13 +1046,13 @@ fn push_link_detail_rows(
     source: &str,
     links: &std::collections::BTreeMap<String, InventoryLink>,
 ) {
-    for (relation, targets) in links {
-        rows.extend(targets.iter().map(|target| {
+    for (relation, endpoints) in links {
+        rows.extend(endpoints.iter().map(|endpoint| {
             [
                 resource_type.to_string(),
                 source.to_string(),
                 relation.clone(),
-                target.odata_id.to_string(),
+                endpoint.odata_id.to_string(),
             ]
         }));
     }
@@ -1174,7 +1174,7 @@ mod tests {
     #[test]
     fn summary_row_formats_error_and_counts() {
         let mut inventory = full_inventory();
-        inventory.target_error = Some("timeout".into());
+        inventory.endpoint_error = Some("timeout".into());
 
         let row = SummaryRow::from(&inventory);
 
@@ -1383,7 +1383,7 @@ mod tests {
             schema_version: INVENTORY_SCHEMA_VERSION.to_string(),
             collected_at: "2026-01-01T00:00:00Z".to_string(),
             enrolled_at: None,
-            kind: crate::models::TargetKind::Compute,
+            kind: crate::models::EndpointKind::Compute,
             name: Some("node-01".to_string()),
             compute_zone: Some("us-west-dc1".to_string()),
             node_group: Some("gb200-training".to_string()),
@@ -1524,7 +1524,7 @@ mod tests {
             }],
             fabrics: Vec::new(),
             domain_errors: Vec::new(),
-            target_error: None,
+            endpoint_error: None,
             latency: Vec::new(),
         }
     }

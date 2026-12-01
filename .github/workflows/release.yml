@@ -420,7 +420,7 @@ jobs:
           printf '%s' "$DSX_KEY" | skopeo login --authfile "$auth_dir/destination.json" --username '$oauthtoken' --password-stdin nvcr.io
 
           gateway_image=$(helm template dsx-publish "$chart" \
-            --set-json 'inventory.targets=[{"address":"192.0.2.10","mac":"02:00:00:00:00:01"}]' \
+            --set-json 'inventory.endpoints=[{"address":"192.0.2.10","mac":"02:00:00:00:00:01"}]' \
             --show-only templates/otel-gateway-deployment.yaml | sed -n 's/^[[:space:]]*image: "\([^"]*\)"$/\1/p')
           [[ "$gateway_image" == nvcr.io/nvidia/fleet-intelligence/otel-gateway:* && "$gateway_image" != *$'\n'* ]] || { echo 'Expected one FI gateway image in the packaged chart' >&2; exit 1; }
 

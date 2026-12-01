@@ -30,7 +30,7 @@ data:
     reachability_interval_seconds = 60
     sensor_fetch_interval_seconds = 120
 
-    [[targets]]
+    [[endpoints]]
     kind = "compute"
     ip = "192.0.2.10"
     mac = "00:11:22:33:44:55"
@@ -38,7 +38,7 @@ data:
     credentials_profile = "bmc"
     labels = {  }
 
-    [[targets]]
+    [[endpoints]]
     kind = "nvswitch"
     ip = "192.0.2.11"
     mac = "00:11:22:33:44:56"
@@ -46,7 +46,7 @@ data:
     credentials_profile = "switch"
     labels = {  }
 
-    [[targets]]
+    [[endpoints]]
     kind = "power_shelf"
     ip = "192.0.2.12"
     mac = "00:11:22:33:44:57"

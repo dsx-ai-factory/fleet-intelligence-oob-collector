@@ -39,7 +39,7 @@ Ask before adding or upgrading dependencies; changing public JSON or backend API
 
 ## Required Invariants
 
-- Configure targets through `[[targets]]` and credentials through a separate shared JSON file. Resolve all credential values from its profiles and per-MAC overrides.
+- Configure endpoints through `[[endpoints]]` and credentials through a separate shared JSON file. Resolve all credential values from its profiles and per-MAC overrides.
 - Route inventory and attestation Redfish work through `bmc-dispatch`; do not create a separate path that bypasses shared per-BMC limits.
 - Preserve successfully collected inventory when one Redfish domain fails. `domainErrors[].domain` is a backend control-flow key, and consumers must not parse its human-readable `message`.
 - Identify inventory observations by the required configured BMC MAC; use the configured BMC MAC for attestation nonce requests and uploaded records.
@@ -76,13 +76,13 @@ Only pages in `fern/docs.yml` are published to the docs site. Link other reposit
 Preferred exported error field:
 
 ```rust
-pub target_error: Option<SanitizedErrorMessage>
+pub endpoint_error: Option<SanitizedErrorMessage>
 ```
 
 Do not introduce a raw externally visible error field:
 
 ```rust
-pub target_error: Option<String>
+pub endpoint_error: Option<String>
 ```
 
 ## Verification

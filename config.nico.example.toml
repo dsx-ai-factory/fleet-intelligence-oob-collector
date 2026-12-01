@@ -4,7 +4,7 @@
 # Local NICo integration test config. Production deployments use Kubernetes/Helm,
 # not the Linux installer. Run only the OOB collector.
 
-# Optional labels added to every discovered target.
+# Optional labels added to every discovered endpoint.
 # compute_zone and node_group come from the NICo site; don't set them here.
 [labels]
 environment = "production"

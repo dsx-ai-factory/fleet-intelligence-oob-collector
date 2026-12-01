@@ -17,7 +17,7 @@ Three separate logins are involved, and it helps to keep them apart:
 
 For Linux installations, use [host configuration](host-configuration.md#bmc-credentials) for local credential files. The [rotation and ownership](#rotation-and-ownership) reference below applies to both deployment methods.
 
-NICo discovery uses OAuth2 client credentials for the NICo REST API and an mTLS client identity for the BMC proxy. The local BMC password workflow below applies to static targets. See [endpoint source configuration](configuration.md#endpoint-source) for NICo setup.
+NICo discovery uses OAuth2 client credentials for the NICo REST API and an mTLS client identity for the BMC proxy. The local BMC password workflow below applies to static endpoints. See [endpoint source configuration](configuration.md#endpoint-source) for NICo setup.
 
 ## Before you start
 
@@ -191,7 +191,7 @@ You should see `credentials.json` in `fleet-intelligence-bmc-credentials` and `s
 
 ## 6. Install the collector
 
-Follow [Save your values file](installation.md#save-your-values-file) to create `values.yaml` with your BMC targets and a `backend.serviceKey` reference. Use the names and keys from your synced Secrets. The values below match the [credentials-values.yaml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/deployments/helm/examples/vault/credentials-values.yaml) and [service-key-values.yaml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/deployments/helm/examples/vault/service-key-values.yaml) examples and work with either operator.
+Follow [Save your values file](installation.md#save-your-values-file) to create `values.yaml` with your BMC endpoints and a `backend.serviceKey` reference. Use the names and keys from your synced Secrets. The values below match the [credentials-values.yaml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/deployments/helm/examples/vault/credentials-values.yaml) and [service-key-values.yaml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/deployments/helm/examples/vault/service-key-values.yaml) examples and work with either operator.
 
 ```yaml
 credentials:
@@ -216,8 +216,8 @@ What happens next depends on what changed:
 | BMC passwords in the credentials file | Nothing. On Kubernetes, an updated Secret usually reaches the pods within a minute or two. The collector reads the file at the start of each collection cycle, and NICo picks up changes on its own. Once a BMC rejects a password, NICo stops sending it requests and tries the current file again after a cooldown of up to five minutes. If a BMC rejects a password during attestation, the collector reloads the file and retries once if the password changed. It also reloads the file before retrying BMCs that failed earlier in the cycle. |
 | NICo proxy CA bundle, client certificate, or key | Replace the mounted files. The collector rereads them when each inventory or attestation phase starts, including retry phases. If inventory retry cannot reload the TLS files, the collector reports the held inventory results without retrying with an old client. In-flight requests retain their existing client. Keep the private key readable only by the service identity. |
 | Service key | Restart the collector and gateway, because they read the service key at startup. On Kubernetes, the VSO service key example does this for you. With ESO, a manually managed Secret, or a Linux service key file, restart them yourself (below). |
-| Kubernetes targets or other Helm values | Run `helm upgrade`. The chart restarts the workloads whose configuration changed: target changes restart the collector and NICo, and gateway settings restart the gateway. |
-| Linux targets, NICo controls, or service environment settings | Restart the affected services so they apply the shared settings together. `sudo systemctl restart fleetint-oob.target` restarts the bundled stack. NICo regenerates its configuration when its service starts. |
+| Kubernetes endpoints or other Helm values | Run `helm upgrade`. The chart restarts the workloads whose configuration changed: endpoint changes restart the collector and NICo, and gateway settings restart the gateway. |
+| Linux endpoints, NICo controls, or service environment settings | Restart the affected services so they apply the shared settings together. `sudo systemctl restart fleetint-oob.target` restarts the bundled stack. NICo regenerates its configuration when its service starts. |
 
 Restart after a service key change on Linux:
 

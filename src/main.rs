@@ -24,8 +24,8 @@ use bmc_inventory::config::{self, NicoConfigOptions};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fleet_intelligence_oob::{
     DEFAULT_BMC_BURST, DEFAULT_BMC_MAX_IN_FLIGHT, DEFAULT_BMC_REQUESTS_PER_SECOND,
-    DEFAULT_INVENTORY_INTERVAL_SECONDS, DEFAULT_REDFISH_TIMEOUT_SECONDS,
-    DEFAULT_TARGET_CONCURRENCY, DEFAULT_TARGET_RETRY_DELAY_SECONDS, InventoryFormat,
+    DEFAULT_ENDPOINT_CONCURRENCY, DEFAULT_ENDPOINT_RETRY_DELAY_SECONDS,
+    DEFAULT_INVENTORY_INTERVAL_SECONDS, DEFAULT_REDFISH_TIMEOUT_SECONDS, InventoryFormat,
     InventoryOptions, RuntimeOptions, run_inventory, run_runtime,
 };
 
@@ -75,8 +75,8 @@ struct CollectorArgs {
     #[arg(long)]
     insecure_tls: bool,
 
-    #[arg(long, default_value_t = DEFAULT_TARGET_CONCURRENCY)]
-    target_concurrency: usize,
+    #[arg(long, default_value_t = DEFAULT_ENDPOINT_CONCURRENCY)]
+    endpoint_concurrency: usize,
 
     #[arg(long, default_value_t = DEFAULT_BMC_MAX_IN_FLIGHT)]
     bmc_max_in_flight: u32,
@@ -110,10 +110,10 @@ struct RuntimeArgs {
     #[arg(long, default_value_t = DEFAULT_INVENTORY_INTERVAL_SECONDS)]
     interval_seconds: u64,
 
-    /// Seconds to wait before collecting targets that failed as a whole once
+    /// Seconds to wait before collecting endpoints that failed as a whole once
     /// more in the same cycle; 0 skips the retry. Hidden: for tests.
-    #[arg(long, hide = true, default_value_t = DEFAULT_TARGET_RETRY_DELAY_SECONDS)]
-    target_retry_delay_seconds: u64,
+    #[arg(long, hide = true, default_value_t = DEFAULT_ENDPOINT_RETRY_DELAY_SECONDS)]
+    endpoint_retry_delay_seconds: u64,
 }
 
 #[derive(Debug, Parser)]
@@ -161,7 +161,7 @@ impl CollectorArgs {
             insecure_tls: self.insecure_tls,
             detail,
             format,
-            target_concurrency: self.target_concurrency,
+            endpoint_concurrency: self.endpoint_concurrency,
             bmc_max_in_flight: self.bmc_max_in_flight,
             bmc_requests_per_second: self.bmc_requests_per_second,
             bmc_burst: self.bmc_burst,
@@ -213,8 +213,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 backend_url: args.backend_url,
                 service_key: args.service_key,
                 interval_seconds: args.interval_seconds,
-                target_retry_delay: (args.target_retry_delay_seconds > 0)
-                    .then(|| std::time::Duration::from_secs(args.target_retry_delay_seconds)),
+                endpoint_retry_delay: (args.endpoint_retry_delay_seconds > 0)
+                    .then(|| std::time::Duration::from_secs(args.endpoint_retry_delay_seconds)),
                 log_level,
             })
             .await?

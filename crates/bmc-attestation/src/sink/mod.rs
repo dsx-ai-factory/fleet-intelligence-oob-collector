@@ -17,6 +17,6 @@
 mod backend;
 
 pub use backend::{
-    BackendClient, BackendHttpError, BackendSink, BatchUploadOutcome, HttpBackendClient,
-    NonceResponse, TargetUploadOutcome,
+    BackendClient, BackendHttpError, BackendSink, BatchUploadOutcome, EndpointUploadOutcome,
+    HttpBackendClient, NonceResponse,
 };

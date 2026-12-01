@@ -30,9 +30,9 @@ sudo rpm --import ./fleet-intelligence.pub.asc
 sudo dnf install "./fleetint-oob_<version>_<arch>.rpm"
 ```
 
-Installation creates the `fleetint-oob` service account and configuration directory. Services stay stopped until you configure your targets and start the stack.
+Installation creates the `fleetint-oob` service account and configuration directory. Services stay stopped until you configure your endpoints and start the stack.
 
-## Configure your first target
+## Configure your first endpoint
 
 ### Set BMC credentials
 
@@ -46,17 +46,17 @@ sudo install -m 0640 -o root -g fleetint-oob \
 sudoedit /etc/fleetint-oob/credentials/credentials.json
 ```
 
-Fill in the `compute` credential profile used by the target below. Keep passwords in this JSON file.
+Fill in the `compute` credential profile used by the endpoint below. Keep passwords in this JSON file.
 
-### Set the target list
+### Set the endpoint list
 
-Edit the shared target configuration:
+Edit the shared endpoint configuration:
 
 ```bash
 sudoedit /etc/fleetint-oob/config.toml
 ```
 
-Replace the commented example with your target, using its real BMC IP and MAC address. Use the compute zone and node group from your Fleet Intelligence account:
+Replace the commented example with your endpoint, using its real BMC IP and MAC address. Use the compute zone and node group from your Fleet Intelligence account:
 
 ```toml
 compute_zone = "us-west-dc1"
@@ -65,7 +65,7 @@ node_group = "gb200-training"
 [credentials]
 file = "/etc/fleetint-oob/credentials/credentials.json"
 
-[[targets]]
+[[endpoints]]
 kind = "compute"
 name = "node-01"
 ip = "192.0.2.10"
@@ -73,7 +73,7 @@ mac = "02:00:00:00:00:01"
 credentials_profile = "compute"
 ```
 
-Add one `[[targets]]` entry per BMC. The collector and NICo use this shared target list and credential file.
+Add one `[[endpoints]]` entry per BMC. The collector and NICo use this shared endpoint list and credential file.
 
 ### Set the service key
 
@@ -113,26 +113,26 @@ sudo journalctl -u fleetint-oob-collector.service \
 
 At the default `info` level, look for `backend enrollment succeeded` and `first inventory upload accepted in this cycle`. Per-BMC problems are logged at `warn` with `bmc_mac`, `bmc_address`, and the failure reason, before any retry delay. Set the collector log level to `debug` to see healthy per-BMC results.
 
-Check for successful inventory collection and uploads, and address any NICo or gateway errors. Confirm fresh inventory and telemetry for your target in Fleet Intelligence.
+Check for successful inventory collection and uploads, and address any NICo or gateway errors. Confirm fresh inventory and telemetry for your endpoint in Fleet Intelligence.
 
 For troubleshooting and collection settings, use [Configure Linux packages](host-configuration.md#troubleshooting).
 
-## Disconnect a BMC or target
+## Disconnect a BMC or endpoint
 
-To stop collecting from a BMC, remove its `[[targets]]` entry from `/etc/fleetint-oob/config.toml`:
+To stop collecting from a BMC, remove its `[[endpoints]]` entry from `/etc/fleetint-oob/config.toml`:
 
 ```bash
 sudoedit /etc/fleetint-oob/config.toml
 ```
 
-If other targets remain, restart the stack and check that collection continues for them:
+If other endpoints remain, restart the stack and check that collection continues for them:
 
 ```bash
 sudo systemctl restart fleetint-oob.target
 sudo journalctl -u fleetint-oob-collector.service -n 100 --no-pager
 ```
 
-If you removed the last target, stop and disable the services using the first command in [Uninstall](#uninstall) instead of restarting with an empty target list. You can leave the package installed. Disconnecting a target keeps its existing data in Fleet Intelligence; uploads already in progress can still arrive.
+If you removed the last endpoint, stop and disable the services using the first command in [Uninstall](#uninstall) instead of restarting with an empty endpoint list. You can leave the package installed. Disconnecting an endpoint keeps its existing data in Fleet Intelligence; uploads already in progress can still arrive.
 
 ## Uninstall
 

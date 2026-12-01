@@ -43,7 +43,7 @@ impl Default for NicoConfigOptions {
     }
 }
 
-/// Render shared targets and NICo defaults with explicit overrides, without embedding credentials.
+/// Render shared endpoints and NICo defaults with explicit overrides, without embedding credentials.
 pub fn render_nico_config(
     config: &CollectorConfig,
     options: &NicoConfigOptions,
@@ -65,14 +65,14 @@ pub fn render_nico_config(
     }
 
     let static_bmc_endpoints = config
-        .targets
+        .endpoints
         .iter()
-        .map(|target| NicoStaticBmcEndpoint {
-            ip: target.ip,
-            port: target.port,
-            mac: target.mac.to_string(),
-            credentials_profile: target.credentials_profile.as_deref(),
-            labels: target.labels.clone(),
+        .map(|endpoint| NicoStaticBmcEndpoint {
+            ip: endpoint.ip,
+            port: endpoint.port,
+            mac: endpoint.mac.to_string(),
+            credentials_profile: endpoint.credentials_profile.as_deref(),
+            labels: endpoint.labels.clone(),
         })
         .collect();
 
@@ -111,7 +111,7 @@ pub fn render_nico_config(
             static_credentials_file: config
                 .credentials_file
                 .as_deref()
-                .ok_or("static targets require credentials")?,
+                .ok_or("static endpoints require credentials")?,
             static_bmc_endpoints,
         },
         collectors,
@@ -130,7 +130,7 @@ pub fn render_nico_config(
             prometheus: NicoEnabled { enabled: true },
             otlp: NicoOtlpSink {
                 enabled: true,
-                targets: vec![NicoOtlpTarget {
+                endpoints: vec![NicoOtlpEndpoint {
                     endpoint: otlp_endpoint,
                     include_diagnostics: true,
                     include_alert_details: true,
@@ -230,11 +230,12 @@ struct NicoEnabled {
 #[derive(Serialize)]
 struct NicoOtlpSink<'a> {
     enabled: bool,
-    targets: Vec<NicoOtlpTarget<'a>>,
+    #[serde(rename = "targets")]
+    endpoints: Vec<NicoOtlpEndpoint<'a>>,
 }
 
 #[derive(Serialize)]
-struct NicoOtlpTarget<'a> {
+struct NicoOtlpEndpoint<'a> {
     endpoint: &'a str,
     /// Carries the Redfish `DiagnosticData` payload, which is how CPER records
     /// reach the sink: NICo keeps the body opaque (base64 for CPER) and adds the
@@ -258,7 +259,7 @@ struct NicoMetrics<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::targets::parse_config;
+    use super::super::endpoints::parse_config;
     use super::*;
 
     fn parse_test_config(contents: &str, path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
@@ -288,7 +289,7 @@ mod tests {
             compute_zone = "us-west-dc1"
             node_group = "gb200-training"
 
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "compute"
             name = "node-01"
@@ -373,7 +374,7 @@ mod tests {
             logs_mode = "sse"
             logs_auto_retry_sse_after_downgrade = false
 
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             ip = "192.0.2.10"
             mac = "02:00:00:00:00:01"
@@ -407,7 +408,7 @@ mod tests {
         let settings = include_str!("../../tests/fixtures/nico-health-settings.toml");
         let settings = settings.replace("\n[", "\n[nico_health.");
         let collector = parse_test_config(
-            &format!("[nico_health]\n{settings}\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\ncredentials_profile = 'bmc'"),
+            &format!("[nico_health]\n{settings}\n[[endpoints]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\ncredentials_profile = 'bmc'"),
             "test.toml",
         ).unwrap();
         let native = render_nico_config(&collector, &NicoConfigOptions::default()).unwrap();
@@ -451,7 +452,7 @@ mod tests {
             }
             let collector = parse_test_config(
                 &format!(
-                    "{settings}\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\ncredentials_profile = 'bmc'"
+                    "{settings}\n[[endpoints]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\ncredentials_profile = 'bmc'"
                 ),
                 "test.toml",
             ).expect("collector config");
@@ -504,28 +505,28 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_target_kinds_as_generic_static_endpoints() {
+    fn renders_all_endpoint_kinds_as_generic_static_endpoints() {
         let collector = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "unknown"
             ip = "10.0.0.1"
             mac = "02:00:0a:00:00:01"
 
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "compute"
             ip = "10.0.0.2"
             mac = "02:00:0a:00:00:02"
 
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "nvswitch"
             ip = "10.0.0.3"
             mac = "02:00:0a:00:00:03"
 
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "power_shelf"
             ip = "10.0.0.4"
@@ -556,7 +557,7 @@ mod tests {
     fn rendered_nico_config_enables_logs_collector() {
         let collector = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "compute"
             ip = "10.0.0.1"
@@ -603,7 +604,7 @@ mod tests {
             firmware_enabled = true
             firmware_refresh_interval_seconds = 7200
 
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "compute"
             ip = "10.0.0.1"
@@ -641,7 +642,7 @@ mod tests {
     fn rendered_nico_config_rejects_zero_resource_status_interval() {
         let collector = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "compute"
             ip = "10.0.0.1"
@@ -670,7 +671,7 @@ mod tests {
     fn rendered_nico_config_always_enables_gpu_identity() {
         let collector = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "compute"
             ip = "10.0.0.1"
@@ -690,7 +691,7 @@ mod tests {
     fn rendered_nico_config_enables_tracing_sink() {
         let collector = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "compute"
             ip = "10.0.0.1"
@@ -713,7 +714,7 @@ mod tests {
     fn rendered_nico_config_trims_sink_options() {
         let collector = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "compute"
             ip = "10.0.0.1"
@@ -748,7 +749,7 @@ mod tests {
     fn rendered_nico_config_references_credentials_without_inlining() {
         let collector = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             credentials_profile = "bmc"
             kind = "compute"
             ip = "2001:db8::1"

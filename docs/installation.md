@@ -4,7 +4,7 @@ Install the collector on Kubernetes with its Helm chart. By default, the chart r
 
 For DEB/RPM installations, use the [Linux package guide](host-installation.md).
 
-For a NICo-managed site, use [endpoint source configuration](configuration.md#endpoint-source) to configure the target source and mount its OAuth2 client credential files.
+For a NICo-managed site, use [endpoint source configuration](configuration.md#endpoint-source) to configure the endpoint source and mount its OAuth2 client credential files.
 
 ## Prerequisites
 
@@ -71,9 +71,9 @@ Save this JSON in `credentials.json` and replace the example username and passwo
 }
 ```
 
-This is a complete file for compute BMCs that share one login. Each target in your values file selects a profile by name, here `compute`. Add more only if you need them:
+This is a complete file for compute BMCs that share one login. Each endpoint in your values file selects a profile by name, here `compute`. Add more only if you need them:
 
-- **Another profile:** if other BMCs, such as NVSwitch trays, use a different login, add a profile such as `nvswitch` next to `compute` and select it on those targets. Profiles no target uses are allowed, but leave out ones you don't need.
+- **Another profile:** if other BMCs, such as NVSwitch trays, use a different login, add a profile such as `nvswitch` next to `compute` and select it on those endpoints. Profiles no endpoint uses are allowed, but leave out ones you don't need.
 - **A per-MAC override:** if a single BMC has its own username or password, add an [override for its MAC](configuration.md#how-credentials-are-resolved).
 
 Create the credentials Secret, then paste the service key when prompted. The key isn't echoed or saved to disk.
@@ -92,17 +92,17 @@ If a Secret already exists, `kubectl` reports `AlreadyExists`. To replace its co
 
 ## Save your values file
 
-Save this as `values.yaml`, replace the example values, and add one entry under `targets` for each BMC:
+Save this as `values.yaml`, replace the example values, and add one entry under `endpoints` for each BMC:
 
 ```yaml
 inventory:
   computeZone: your-compute-zone  # Optional. Exact compute zone name in Fleet Intelligence.
   nodeGroup: your-node-group      # Optional. Exact node group name in Fleet Intelligence.
-  targets:
+  endpoints:
     - kind: compute               # Optional. compute, nvswitch, power_shelf, or unknown (default).
       name: your-node-name        # Optional. Display name; can't be blank.
       address: 192.0.2.10         # Required. BMC IP address, without a scheme or port.
-      mac: "00:11:22:33:44:55"    # Required. BMC MAC address, in quotes; unique per target.
+      mac: "00:11:22:33:44:55"    # Required. BMC MAC address, in quotes; unique per endpoint.
       credentialsProfile: compute # Profile name in credentials.json.
 backend:
   serviceKey:
@@ -112,7 +112,7 @@ backend:
 
 Replace every `your-...` value and the example address and MAC. Delete an optional line to leave it unset.
 
-The `backend.serviceKey` reference points to the service key Secret created in this guide. The chart uses the default BMC credentials Secret and production Fleet Intelligence endpoint. Add `port` to a target only if its Redfish port isn't `443`. [Configuration](configuration.md#targets) lists every field, including per-target placement and labels.
+The `backend.serviceKey` reference points to the service key Secret created in this guide. The chart uses the default BMC credentials Secret and production Fleet Intelligence endpoint. Add `port` to an endpoint only if its Redfish port isn't `443`. [Configuration](configuration.md#endpoints) lists every field, including per-endpoint placement and labels.
 
 ## Install
 
@@ -205,7 +205,7 @@ If the pods run but collection fails, check the collector log. Per-BMC problems 
 | Log message or symptom | What it means and what to check |
 | --- | --- |
 | Enrollment fails with HTTP `401` or `403` | Fleet Intelligence refused the enrollment request. The affected workload exits and Kubernetes retries startup. Check that the service key is valid, has the **Enroll Machines** scope, and belongs to the intended organization. Check `backend.url` as well. |
-| `retrying failed inventory targets after a delay` | The collector will retry the affected BMCs once after about five minutes. Check earlier warnings for the affected MAC and the cause. If Redfish rejected the login, check the target's `credentialsProfile`, its MAC override, and the BMC account. |
+| `retrying failed inventory endpoints after a delay` | The collector will retry the affected BMCs once after about five minutes. Check earlier warnings for the affected MAC and the cause. If Redfish rejected the login, check the endpoint's `credentialsProfile`, its MAC override, and the BMC account. |
 | `backend JWT rejected; enrolling again before retry` | An inventory upload received HTTP `401`. The collector re-enrolls and retries the upload once. If that fails, check the service key and backend URL. |
 | `backend rejected inventory node` or `inventory mini-batch export failed` | The backend rejected a node or the batch could not be uploaded. The collector continues with later batches when possible. Check the logged reason and MAC for a node rejection, or the error and backend connectivity for a batch failure. |
 | The gateway reports repeated telemetry export errors | Inspect the HTTP status or connection error in the gateway log. Check backend connectivity and certificate trust from the cluster. For HTTP `401`, the gateway attempts to re-enroll and replay the request once when it can. If enrollment fails, check the service key and backend URL. |
@@ -261,7 +261,7 @@ Follow [Rotation and ownership](credentials.md#rotation-and-ownership) for reloa
 
 ### Add BMCs or change settings
 
-Add the new entries under `inventory.targets` in `values.yaml`, keeping the BMCs you still collect. If a new BMC needs a new login, [update the credentials](#update-credentials) first. Run the [install command](#install) again with the [installed chart version](#upgrade-the-chart), then [verify the rollout](#verify-an-update). Target changes restart the collector and NICo.
+Add the new entries under `inventory.endpoints` in `values.yaml`, keeping the BMCs you still collect. If a new BMC needs a new login, [update the credentials](#update-credentials) first. Run the [install command](#install) again with the [installed chart version](#upgrade-the-chart), then [verify the rollout](#verify-an-update). Endpoint changes restart the collector and NICo.
 
 ### Upgrade the chart
 
@@ -284,7 +284,7 @@ kubectl -n "$NAMESPACE" rollout status deployment \
   -l app.kubernetes.io/instance=fleet-intelligence-oob-collector --timeout=10m
 ```
 
-When the rollouts complete, repeat [Verify](#verify) for the affected workloads and targets. If a rollout stalls, see [Troubleshoot](#troubleshoot).
+When the rollouts complete, repeat [Verify](#verify) for the affected workloads and endpoints. If a rollout stalls, see [Troubleshoot](#troubleshoot).
 
 ## Disconnect an individual machine
 
@@ -292,8 +292,8 @@ Before you delete a machine in Fleet Intelligence (the Delete Machine flow), rem
 
 If your values file is generated by configuration management, make the change there too, so the machine doesn't come back on the next deploy. Substitute your own resource names in the commands below.
 
-1. In your values file, find the target with the machine's BMC `mac` under `inventory.targets` and delete it. If it's the last target, [uninstall the collector](#uninstall-the-oob-collector) instead, because the target list can't be empty.
-2. Run the same `helm upgrade --install` command with the updated file. The collector and NICo restart with the new target list.
+1. In your values file, find the endpoint with the machine's BMC `mac` under `inventory.endpoints` and delete it. If it's the last endpoint, [uninstall the collector](#uninstall-the-oob-collector) instead, because the endpoint list can't be empty.
+2. Run the same `helm upgrade --install` command with the updated file. The collector and NICo restart with the new endpoint list.
 3. Wait for both to finish restarting:
 
    ```bash
@@ -301,13 +301,13 @@ If your values file is generated by configuration management, make the change th
    kubectl -n "$NAMESPACE" rollout status deployment/nico-hardware-health --timeout=10m
    ```
 
-Skip the NICo command if NICo is disabled. Then confirm that the release's ConfigMap no longer contains the machine's MAC, and check the [collector logs](#verify) to make sure the remaining targets still work. A few uploads that were already in progress may still arrive after the restart.
+Skip the NICo command if NICo is disabled. Then confirm that the release's ConfigMap no longer contains the machine's MAC, and check the [collector logs](#verify) to make sure the remaining endpoints still work. A few uploads that were already in progress may still arrive after the restart.
 
 Keep the shared credentials Secret. If the machine had its own MAC override in the credentials file, you can remove it once nothing else uses it.
 
 ## Uninstall the OOB collector
 
-Uninstalling stops collection for every target in the release. Data that was already uploaded stays in Fleet Intelligence. Substitute your own release name if it differs, and turn off any automation that would reinstall the release.
+Uninstalling stops collection for every endpoint in the release. Data that was already uploaded stays in Fleet Intelligence. Substitute your own release name if it differs, and turn off any automation that would reinstall the release.
 
 1. Remove the Helm release, including its OOB collector, NICo hardware health, and OpenTelemetry gateway:
 

@@ -6,7 +6,7 @@ inventory:
   nodeGroup: test-group
   labels:
     site: test
-  targets:
+  endpoints:
   - kind: compute
     name: node-01
     mac: 00:11:22:33:44:55
@@ -38,7 +38,7 @@ proxy:
   allProxy: ''
   noProxy: localhost,127.0.0.1,.svc,.cluster.local
 bmcCollector:
-  targetConcurrency: 7
+  endpointConcurrency: 7
   redfish:
     maxInFlight: 2
     requestsPerSecond: 3

@@ -20,7 +20,7 @@ use bmc_error::{SanitizedErrorMessage, SanitizedUriReference};
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
-use super::TargetKind;
+use endpoint_provider::models::EndpointKind;
 
 use super::{
     ChassisInventory, FabricInventory, FirmwareInventory, InventorySourceInfo, LatencyMeasurement,
@@ -33,7 +33,7 @@ pub struct NodeInventory {
     pub schema_version: String,
     pub collected_at: String,
     pub enrolled_at: Option<String>,
-    pub kind: TargetKind,
+    pub kind: EndpointKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,7 +47,8 @@ pub struct NodeInventory {
     pub firmware: Vec<FirmwareInventory>,
     pub fabrics: Vec<FabricInventory>,
     pub domain_errors: Vec<DomainError>,
-    pub target_error: Option<SanitizedErrorMessage>,
+    #[serde(rename = "targetError")]
+    pub endpoint_error: Option<SanitizedErrorMessage>,
     pub latency: Vec<LatencyMeasurement>,
 }
 

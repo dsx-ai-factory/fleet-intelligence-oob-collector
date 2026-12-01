@@ -17,13 +17,13 @@
 use bmc_error::SanitizedErrorMessage;
 
 use super::RedfishReport;
-use crate::config::Target;
+use crate::config::ResolvedEndpoint;
 use crate::models::{
     INVENTORY_SCHEMA_VERSION, InventorySourceInfo, LatencyMeasurement, NodeInventory,
 };
 
 pub(super) fn assemble(
-    target: Target,
+    endpoint: ResolvedEndpoint,
     collected_at: String,
     result: Result<RedfishReport, String>,
     latency: Vec<LatencyMeasurement>,
@@ -32,14 +32,14 @@ pub(super) fn assemble(
         schema_version: INVENTORY_SCHEMA_VERSION.to_string(),
         collected_at,
         enrolled_at: None,
-        kind: target.kind,
-        name: target.name,
-        compute_zone: target.compute_zone,
-        node_group: target.node_group,
+        kind: endpoint.kind,
+        name: endpoint.name,
+        compute_zone: endpoint.compute_zone,
+        node_group: endpoint.node_group,
         source: InventorySourceInfo {
             source_type: "redfish".to_string(),
-            mac: target.mac.to_string(),
-            address: target.address,
+            mac: endpoint.mac.to_string(),
+            address: endpoint.address,
             redfish_version: None,
             service_uuid: None,
             vendor: None,
@@ -50,7 +50,7 @@ pub(super) fn assemble(
         firmware: Vec::new(),
         fabrics: Vec::new(),
         domain_errors: Vec::new(),
-        target_error: None,
+        endpoint_error: None,
         latency,
     };
 
@@ -67,7 +67,7 @@ pub(super) fn assemble(
             inventory.fabrics = report.fabrics;
             inventory.domain_errors = report.errors;
         }
-        Err(error) => inventory.target_error = Some(SanitizedErrorMessage::new(error)),
+        Err(error) => inventory.endpoint_error = Some(SanitizedErrorMessage::new(error)),
     }
     inventory
 }
@@ -77,12 +77,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::models::{DomainError, InventoryUuid, SystemInventory, TargetKind};
+    use crate::models::{DomainError, EndpointKind, InventoryUuid, SystemInventory};
     use crate::source::ServiceRootData;
 
-    fn target() -> Target {
-        Target {
-            kind: TargetKind::Compute,
+    fn endpoint() -> ResolvedEndpoint {
+        ResolvedEndpoint {
+            kind: EndpointKind::Compute,
             name: Some("node-a".into()),
             compute_zone: None,
             node_group: None,
@@ -145,7 +145,7 @@ mod tests {
         let auxiliary_uuid = "11111111-2222-3333-4444-555555555555";
         let host_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         let inventory = assemble(
-            target(),
+            endpoint(),
             "2026-01-01T00:00:00Z".into(),
             Ok(report(vec![
                 system("Aux", None, Some(auxiliary_uuid)),
@@ -179,7 +179,7 @@ mod tests {
             if reversed {
                 systems.reverse();
             }
-            let inventory = assemble(target(), "time".into(), Ok(report(systems)), Vec::new());
+            let inventory = assemble(endpoint(), "time".into(), Ok(report(systems)), Vec::new());
             let host = inventory
                 .systems
                 .iter()
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn missing_system_uuid_stays_missing() {
         let inventory = assemble(
-            target(),
+            endpoint(),
             "2026-01-01T00:00:00Z".into(),
             Ok(report(vec![system("Host", Some("3A21"), None)])),
             Vec::new(),
@@ -210,29 +210,29 @@ mod tests {
     }
 
     #[test]
-    fn partial_and_target_failures_keep_distinct_output() {
+    fn partial_and_endpoint_failures_keep_distinct_output() {
         let mut partial = report(Vec::new());
         partial.errors.push(DomainError {
             domain: "firmware".into(),
             resource: None,
             message: SanitizedErrorMessage::new("firmware unavailable"),
         });
-        let inventory = assemble(target(), "time".into(), Ok(partial), Vec::new());
+        let inventory = assemble(endpoint(), "time".into(), Ok(partial), Vec::new());
         assert_eq!(inventory.domain_errors.len(), 1);
-        assert!(inventory.target_error.is_none());
-        assert_eq!(inventory.source.mac, target().mac.to_string());
+        assert!(inventory.endpoint_error.is_none());
+        assert_eq!(inventory.source.mac, endpoint().mac.to_string());
 
         let failed = assemble(
-            target(),
+            endpoint(),
             "time".into(),
             Err("request failed at https://user:secret@bmc.example.com/redfish/v1".into()),
             Vec::new(),
         );
-        assert_eq!(failed.source.mac, target().mac.to_string());
+        assert_eq!(failed.source.mac, endpoint().mac.to_string());
         assert!(failed.systems.is_empty());
         assert!(failed.domain_errors.is_empty());
         assert_eq!(
-            failed.target_error.unwrap().as_ref(),
+            failed.endpoint_error.unwrap().as_ref(),
             "request failed at [URL_REDACTED]"
         );
     }

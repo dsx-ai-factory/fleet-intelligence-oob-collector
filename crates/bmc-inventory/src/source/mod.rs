@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::config::Target;
+use crate::config::ResolvedEndpoint;
 use crate::models::{
     ChassisInventory, DomainError, FabricInventory, FirmwareInventory, ManagerInventory,
     NodeInventory, SystemInventory,
@@ -48,7 +48,7 @@ pub mod inventory_domain {
 
 #[async_trait]
 pub trait InventorySource {
-    async fn collect(&self, target: Target) -> NodeInventory;
+    async fn collect(&self, endpoint: ResolvedEndpoint) -> NodeInventory;
 }
 
 /// Groups collected resources with service metadata and recoverable failures.

@@ -29,8 +29,8 @@ use bmc_attestation::collector;
 use bmc_attestation::config as attestation_config;
 use bmc_attestation::models::BatchAttestation;
 use bmc_attestation::sink::{
-    BackendSink as AttestationBackendSink, BatchUploadOutcome,
-    HttpBackendClient as AttestationBackendClient, TargetUploadOutcome,
+    BackendSink as AttestationBackendSink, BatchUploadOutcome, EndpointUploadOutcome,
+    HttpBackendClient as AttestationBackendClient,
 };
 use bmc_dispatch::{Dispatcher, DispatcherConfig};
 use bmc_error::{SanitizedErrorMessage, bmc_log_address as format_bmc_log_address};
@@ -47,7 +47,7 @@ use tokio::sync::watch;
 use backend::{BackendEndpoints, BackendSession, is_auth_failure, required_backend_option};
 
 pub const DEFAULT_REDFISH_TIMEOUT_SECONDS: u64 = 30;
-pub const DEFAULT_TARGET_CONCURRENCY: usize = 64;
+pub const DEFAULT_ENDPOINT_CONCURRENCY: usize = 64;
 pub const DEFAULT_BMC_MAX_IN_FLIGHT: u32 = 2;
 pub const DEFAULT_BMC_REQUESTS_PER_SECOND: u64 = 10;
 pub const DEFAULT_BMC_BURST: u64 = 10;
@@ -55,11 +55,11 @@ pub const DEFAULT_INVENTORY_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 const WORKFLOW_QUEUE_CAPACITY: usize = 256;
 const MAX_LOGGED_BMC_MACS: usize = 8;
 const INVENTORY_EXPORT_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
-/// How long to wait before collecting targets that failed as a whole once more
+/// How long to wait before collecting endpoints that failed as a whole once more
 /// in the same cycle. Long enough for a rebooting BMC to come back and for a
-/// short account lockout to expire, so a transient outage does not cost a
-/// target the whole cycle.
-pub const DEFAULT_TARGET_RETRY_DELAY_SECONDS: u64 = 5 * 60;
+/// short account lockout to expire, so a transient outage does not cost an
+/// endpoint the whole cycle.
+pub const DEFAULT_ENDPOINT_RETRY_DELAY_SECONDS: u64 = 5 * 60;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InventoryFormat {
@@ -73,7 +73,7 @@ pub struct InventoryOptions {
     pub insecure_tls: bool,
     pub detail: bool,
     pub format: InventoryFormat,
-    pub target_concurrency: usize,
+    pub endpoint_concurrency: usize,
     pub bmc_max_in_flight: u32,
     pub bmc_requests_per_second: u64,
     pub bmc_burst: u64,
@@ -87,9 +87,9 @@ pub struct RuntimeOptions {
     pub backend_url: Option<String>,
     pub service_key: Option<String>,
     pub interval_seconds: u64,
-    /// Delay before the retry pass at targets that failed as a whole; `None`
+    /// Delay before the retry pass at endpoints that failed as a whole; `None`
     /// skips the retry pass.
-    pub target_retry_delay: Option<Duration>,
+    pub endpoint_retry_delay: Option<Duration>,
     pub log_level: String,
 }
 
@@ -97,7 +97,7 @@ impl RuntimeOptions {
     fn runtime_config(&self) -> RuntimeConfig {
         RuntimeConfig {
             inventory_interval_seconds: self.interval_seconds.max(1),
-            target_concurrency: self.inventory.target_concurrency.max(1),
+            endpoint_concurrency: self.inventory.endpoint_concurrency.max(1),
             bmc_max_in_flight: self.inventory.bmc_max_in_flight,
             bmc_requests_per_second: self.inventory.bmc_requests_per_second,
             bmc_burst: self.inventory.bmc_burst,
@@ -245,16 +245,16 @@ async fn run_runtime_until_shutdown(
         "starting OOB collector"
     );
     let collector_config = options.collector_config_from_env(|name| std::env::var(name))?;
-    let target_config = config::load_config_async(&options.inventory.config).await?;
+    let endpoint_config = config::load_config_async(&options.inventory.config).await?;
     let dispatcher = Arc::new(start_dispatcher(
         &options.inventory,
-        &target_config.targets,
+        &endpoint_config.endpoints,
     )?);
     let backend_url = required_backend_option(options.backend_url.take(), "backend URL")?;
-    let endpoints = BackendEndpoints::resolve(&backend_url)?;
+    let backend_endpoints = BackendEndpoints::resolve(&backend_url)?;
     let service_key = required_backend_option(options.service_key.take(), "service key")?;
     tracing::info!(
-        target_count = target_config.targets.len(),
+        endpoint_count = endpoint_config.endpoints.len(),
         "collector configuration validated"
     );
     // The session owns the JWT lifecycle: enrolled_at is captured at enrollment and
@@ -263,30 +263,30 @@ async fn run_runtime_until_shutdown(
     let mut session = tokio::select! {
         biased;
         () = shutdown.wait() => return Ok(()),
-        session = BackendSession::enroll(endpoints.enroll_endpoint.clone(), service_key) => session?,
+        session = BackendSession::enroll(backend_endpoints.enroll_endpoint.clone(), service_key) => session?,
     };
     tracing::info!("backend enrollment succeeded");
     let interval = std::time::Duration::from_secs(options.interval_seconds.max(1));
 
     // Reuse startup validation as the first cycle's snapshot. Later cycles reload
     // once, before dispatcher synchronization or either collection phase.
-    let mut initial_config = Some(target_config);
+    let mut initial_config = Some(endpoint_config);
     loop {
         if shutdown.is_requested() {
             return Ok(());
         }
         let cycle = async {
-            let target_config = match initial_config.take() {
+            let endpoint_config = match initial_config.take() {
                 Some(config) => config,
                 None => config::load_config_async(&options.inventory.config).await?,
             };
             run_collection_cycle(
                 &options,
                 &collector_config,
-                &endpoints,
+                &backend_endpoints,
                 &mut session,
                 Arc::clone(&dispatcher),
-                target_config,
+                endpoint_config,
                 shutdown.clone(),
             )
             .await
@@ -315,54 +315,54 @@ async fn run_runtime_until_shutdown(
     }
 }
 
-/// A cycle shares one target snapshot; a BMC 401 can refresh credentials in place.
+/// A cycle shares one endpoint snapshot; a BMC 401 can refresh credentials in place.
 /// Inventory runs first to enroll new sources, but its failure must not prevent
 /// attesting sources already enrolled by MAC in an earlier cycle.
 async fn run_collection_cycle(
     options: &RuntimeOptions,
     collector_config: &CollectorConfig,
-    endpoints: &BackendEndpoints,
+    backend_endpoints: &BackendEndpoints,
     session: &mut BackendSession,
     dispatcher: Arc<Dispatcher>,
-    target_config: config::CollectorConfig,
+    endpoint_config: config::CollectorConfig,
     shutdown: Shutdown,
 ) -> Result<(), Box<dyn Error>> {
     let started_at = std::time::Instant::now();
     let config::CollectorConfig {
-        targets,
+        endpoints,
         credentials_file,
         bmc_proxy,
         nico_health,
-    } = target_config;
+    } = endpoint_config;
     let collector_config = collector_config
         .clone()
         .with_nico_health_settings(nico_health);
-    dispatcher.sync_endpoints(targets.iter().map(|target| target.mac.to_string()))?;
+    dispatcher.sync_endpoints(endpoints.iter().map(|endpoint| endpoint.mac.to_string()))?;
     // Each cycle reloads credentials, so give every BMC one fresh attempt.
     dispatcher.clear_credential_rejections();
-    let attestation_targets = build_attestation_targets(&targets);
+    let attestation_endpoints = build_attestation_endpoints(&endpoints);
     match collect_and_upload_inventory(
         options.inventory.clone(),
         collector_config,
-        endpoints.oob_nodes_endpoint.clone(),
+        backend_endpoints.oob_nodes_endpoint.clone(),
         session,
-        targets,
+        endpoints,
         InventoryRetry {
             bmc_proxy: bmc_proxy.clone(),
             dispatcher: Arc::clone(&dispatcher),
             reload_credentials: Box::new({
                 let credentials_file = credentials_file.clone();
-                move |target| {
-                    config::load_target_credentials(
+                move |endpoint| {
+                    config::load_endpoint_credentials(
                         credentials_file
                             .as_deref()
                             .ok_or("NICo proxy mode has no BMC credentials")?,
-                        &target.mac.to_string(),
-                        target.credentials_profile.as_deref(),
+                        &endpoint.mac.to_string(),
+                        endpoint.credentials_profile.as_deref(),
                     )
                 }
             }),
-            delay: options.target_retry_delay,
+            delay: options.endpoint_retry_delay,
         },
         shutdown.clone(),
     )
@@ -394,22 +394,22 @@ async fn run_collection_cycle(
     let mut settings = attestation_config::defaults::attestation_config();
     settings.bmc_proxy = bmc_proxy;
     settings.insecure_tls = options.inventory.insecure_tls;
-    settings.concurrency = options.inventory.target_concurrency;
+    settings.concurrency = options.inventory.endpoint_concurrency;
     settings.redfish_timeout = Duration::from_secs(options.inventory.timeout_seconds);
     tracing::info!(
-        target_count = attestation_targets.len(),
+        endpoint_count = attestation_endpoints.len(),
         "attestation collection started"
     );
     let uploads = collect_and_upload_attestation(
-        AttestationTargets {
-            targets: &attestation_targets,
+        AttestationEndpoints {
+            endpoints: &attestation_endpoints,
             credentials_file: credentials_file.as_deref(),
         },
         &settings,
-        endpoints,
+        backend_endpoints,
         session,
         dispatcher.as_ref(),
-        options.target_retry_delay,
+        options.endpoint_retry_delay,
         shutdown.clone(),
     )
     .await?;
@@ -431,7 +431,7 @@ async fn run_collection_cycle(
             elapsed_seconds = started_at.elapsed().as_secs_f64(),
             accepted_count = uploads.accepted,
             skipped_count = uploads.skipped,
-            "attestation backend sync completed with skipped targets"
+            "attestation backend sync completed with skipped endpoints"
         );
     } else {
         tracing::info!(
@@ -443,48 +443,50 @@ async fn run_collection_cycle(
     Ok(())
 }
 
-fn build_attestation_targets(targets: &[config::Target]) -> Vec<attestation_config::Target> {
-    targets
+fn build_attestation_endpoints(
+    endpoints: &[config::ResolvedEndpoint],
+) -> Vec<attestation_config::Endpoint> {
+    endpoints
         .iter()
-        .map(|target| attestation_config::Target {
-            name: target.mac.to_string(),
-            bmc_mac: target.mac.to_string(),
-            address: target.address.clone(),
-            credentials_profile: target.credentials_profile.clone(),
-            username: target.username.clone(),
-            password: target.password.clone(),
+        .map(|endpoint| attestation_config::Endpoint {
+            name: endpoint.mac.to_string(),
+            bmc_mac: endpoint.mac.to_string(),
+            address: endpoint.address.clone(),
+            credentials_profile: endpoint.credentials_profile.clone(),
+            username: endpoint.username.clone(),
+            password: endpoint.password.clone(),
         })
         .collect()
 }
 
-/// This cycle's attestation targets and the credentials file to reload them
+/// This cycle's attestation endpoints and the credentials file to reload them
 /// from.
 #[derive(Clone, Copy)]
-struct AttestationTargets<'a> {
-    targets: &'a [attestation_config::Target],
+struct AttestationEndpoints<'a> {
+    endpoints: &'a [attestation_config::Endpoint],
     credentials_file: Option<&'a Path>,
 }
 
-/// Collect attestation for `targets`, enrolling again and collecting once more
+/// Collect attestation for `endpoints`, enrolling again and collecting once more
 /// if the backend rejects the JWT on a nonce request. Returns `None` on
 /// shutdown.
 async fn collect_attestation_with_reenroll(
-    AttestationTargets {
-        targets,
+    AttestationEndpoints {
+        endpoints,
         credentials_file,
-    }: AttestationTargets<'_>,
+    }: AttestationEndpoints<'_>,
     attestation_settings: &attestation_config::AttestationConfig,
-    endpoints: &BackendEndpoints,
+    backend_endpoints: &BackendEndpoints,
     session: &mut BackendSession,
     dispatcher: &Dispatcher,
     shutdown: &mut Shutdown,
 ) -> Result<Option<collector::CollectionOutcome>, Box<dyn Error>> {
     let collect = |jwt: String| async move {
         collect_attestation(
-            targets,
+            endpoints,
             credentials_file,
             attestation_settings,
-            endpoints,
+            backend_endpoints,
             &jwt,
             dispatcher,
         )
@@ -517,22 +519,22 @@ async fn collect_attestation_with_reenroll(
 }
 
 async fn collect_and_upload_attestation(
-    attestation_targets: AttestationTargets<'_>,
+    attestation_endpoints: AttestationEndpoints<'_>,
     attestation_settings: &attestation_config::AttestationConfig,
-    endpoints: &BackendEndpoints,
+    backend_endpoints: &BackendEndpoints,
     session: &mut BackendSession,
     dispatcher: &Dispatcher,
     retry_delay: Option<Duration>,
     mut shutdown: Shutdown,
 ) -> Result<AttestationUploadSummary, Box<dyn Error>> {
-    let AttestationTargets {
-        targets,
-        credentials_file,
-    } = attestation_targets;
-    let Some(mut outcome) = collect_attestation_with_reenroll(
-        attestation_targets,
-        attestation_settings,
+    let AttestationEndpoints {
         endpoints,
+        credentials_file,
+    } = attestation_endpoints;
+    let Some(mut outcome) = collect_attestation_with_reenroll(
+        attestation_endpoints,
+        attestation_settings,
+        backend_endpoints,
         session,
         dispatcher,
         &mut shutdown,
@@ -554,51 +556,51 @@ async fn collect_and_upload_attestation(
             phase = "attestation",
             operation = "retry",
             outcome = "scheduled",
-            target_count = outcome.retry_bmc_macs.len(),
+            endpoint_count = outcome.retry_bmc_macs.len(),
             retry_delay_seconds = retry_delay.as_secs(),
-            "retrying failed attestation targets after a delay"
+            "retrying failed attestation endpoints after a delay"
         );
         tokio::select! {
             biased;
             () = shutdown.wait() => return Ok(AttestationUploadSummary::default()),
             () = tokio::time::sleep(retry_delay) => {}
         }
-        let retry_targets = targets
+        let retry_endpoints = endpoints
             .iter()
-            .filter(|target| outcome.retry_bmc_macs.contains(&target.bmc_mac))
+            .filter(|endpoint| outcome.retry_bmc_macs.contains(&endpoint.bmc_mac))
             .cloned()
-            .map(|mut target| {
+            .map(|mut endpoint| {
                 let Some(credentials_file) = credentials_file else {
-                    return target;
+                    return endpoint;
                 };
-                match config::load_target_credentials(
+                match config::load_endpoint_credentials(
                     credentials_file,
-                    &target.bmc_mac,
-                    target.credentials_profile.as_deref(),
+                    &endpoint.bmc_mac,
+                    endpoint.credentials_profile.as_deref(),
                 ) {
                     Ok((username, password)) => {
-                        target.username = username;
-                        target.password = password;
+                        endpoint.username = username;
+                        endpoint.password = password;
                     }
                     Err(_) => tracing::warn!(
-                        bmc_mac = %target.bmc_mac,
-                        bmc_address = %bmc_log_address(&target.address),
+                        bmc_mac = %endpoint.bmc_mac,
+                        bmc_address = %bmc_log_address(&endpoint.address),
                         phase = "attestation", operation = "credentials", outcome = "failed",
                         "failed to reload BMC credentials; retrying with this cycle's credentials"
                     ),
                 }
-                target
+                endpoint
             })
             .collect::<Vec<_>>();
         // The latch stays set: a rejected password is not sent again this
         // cycle, but reloaded credentials are.
         let retried = collect_attestation_with_reenroll(
-            AttestationTargets {
-                targets: &retry_targets,
+            AttestationEndpoints {
+                endpoints: &retry_endpoints,
                 credentials_file,
             },
             attestation_settings,
-            endpoints,
+            backend_endpoints,
             session,
             dispatcher,
             &mut shutdown,
@@ -623,15 +625,15 @@ async fn collect_and_upload_attestation(
     }
 
     let summary = summarize_attestation_collection(&outcome.batch);
-    if summary.failed > 0 || summary.component_errors > 0 || outcome.skipped_targets > 0 {
+    if summary.failed > 0 || summary.component_errors > 0 || outcome.skipped_endpoints > 0 {
         tracing::warn!(
-            node_count = summary.total + outcome.skipped_targets,
+            node_count = summary.total + outcome.skipped_endpoints,
             successful_count = summary.successful,
             failed_count = summary.failed,
-            skipped_count = outcome.skipped_targets,
+            skipped_count = outcome.skipped_endpoints,
             evidence_count = summary.evidences,
             component_error_count = summary.component_errors,
-            "attestation collection completed with failed or skipped targets"
+            "attestation collection completed with failed or skipped endpoints"
         );
     } else {
         tracing::info!(
@@ -644,7 +646,7 @@ async fn collect_and_upload_attestation(
         );
     }
     let mut uploads = upload_attestation_batches(
-        endpoints,
+        backend_endpoints,
         session,
         &outcome.batch,
         attestation_settings.redfish_timeout,
@@ -652,12 +654,12 @@ async fn collect_and_upload_attestation(
         &shutdown,
     )
     .await?;
-    uploads.skipped = outcome.skipped_targets;
+    uploads.skipped = outcome.skipped_endpoints;
     Ok(uploads)
 }
 
 async fn upload_attestation_batches(
-    endpoints: &BackendEndpoints,
+    backend_endpoints: &BackendEndpoints,
     session: &mut BackendSession,
     batch: &BatchAttestation,
     timeout: Duration,
@@ -673,7 +675,8 @@ async fn upload_attestation_batches(
             break;
         }
         let node_count = batch.results_by_bmc_mac.len();
-        let mut result = upload_attestation(endpoints, session.jwt(), &batch, timeout).await;
+        let mut result =
+            upload_attestation(backend_endpoints, session.jwt(), &batch, timeout).await;
         if let Err(err) = &result
             && is_auth_failure(err.as_ref())
         {
@@ -687,7 +690,7 @@ async fn upload_attestation_batches(
                 "backend JWT rejected on attestation upload; enrolling again before retry"
             );
             session.reenroll().await?;
-            result = upload_attestation(endpoints, session.jwt(), &batch, timeout).await;
+            result = upload_attestation(backend_endpoints, session.jwt(), &batch, timeout).await;
         }
 
         match result {
@@ -700,7 +703,7 @@ async fn upload_attestation_batches(
                         "attestation response contains unrecognized results"
                     );
                 }
-                for (bmc_mac, outcome) in outcome.targets {
+                for (bmc_mac, outcome) in outcome.endpoints {
                     let record = batch.results_by_bmc_mac.get(&bmc_mac);
                     let bmc_address = record
                         .map(|record| bmc_log_address(&record.bmc_address))
@@ -710,22 +713,22 @@ async fn upload_attestation_batches(
                     );
                     let _entered = context.enter();
                     match outcome {
-                        TargetUploadOutcome::Accepted => {
+                        EndpointUploadOutcome::Accepted => {
                             summary.accepted += 1;
                             tracing::debug!(
                                 outcome = "accepted",
-                                "attestation target export accepted"
+                                "attestation endpoint export accepted"
                             );
                         }
-                        TargetUploadOutcome::Rejected { status, reason } => {
+                        EndpointUploadOutcome::Rejected { status, reason } => {
                             summary.rejected += 1;
                             tracing::warn!(outcome = "rejected", %status,
                                 reason = reason.as_ref().map(|reason| reason.as_ref()),
-                                "attestation target export rejected");
+                                "attestation endpoint export rejected");
                         }
-                        TargetUploadOutcome::Missing | TargetUploadOutcome::Duplicate => {
+                        EndpointUploadOutcome::Missing | EndpointUploadOutcome::Duplicate => {
                             summary.unconfirmed += 1;
-                            tracing::warn!(outcome = "unconfirmed", reason = ?outcome, "attestation target export unconfirmed");
+                            tracing::warn!(outcome = "unconfirmed", reason = ?outcome, "attestation endpoint export unconfirmed");
                         }
                     }
                 }
@@ -782,30 +785,30 @@ fn split_attestation_batch(batch: &BatchAttestation, batch_size: usize) -> Vec<B
 }
 
 async fn collect_attestation(
-    targets: &[attestation_config::Target],
+    endpoints: &[attestation_config::Endpoint],
     credentials_file: Option<&Path>,
     attestation_settings: &attestation_config::AttestationConfig,
-    endpoints: &BackendEndpoints,
+    backend_endpoints: &BackendEndpoints,
     jwt: &str,
     dispatcher: &Dispatcher,
 ) -> Result<collector::CollectionOutcome, Box<dyn Error>> {
     let backend = AttestationBackendClient::new(
-        &endpoints.base_url,
-        &endpoints.nonce_path,
-        &endpoints.attestation_path,
+        &backend_endpoints.base_url,
+        &backend_endpoints.nonce_path,
+        &backend_endpoints.attestation_path,
         jwt,
         attestation_settings.redfish_timeout,
     )?;
     collector::collect(
-        targets,
+        endpoints,
         attestation_settings,
         &backend,
         dispatcher,
-        &|target| {
-            config::load_target_credentials(
+        &|endpoint| {
+            config::load_endpoint_credentials(
                 credentials_file.ok_or("NICo proxy mode has no BMC credentials")?,
-                &target.bmc_mac,
-                target.credentials_profile.as_deref(),
+                &endpoint.bmc_mac,
+                endpoint.credentials_profile.as_deref(),
             )
         },
     )
@@ -813,15 +816,15 @@ async fn collect_attestation(
 }
 
 async fn upload_attestation(
-    endpoints: &BackendEndpoints,
+    backend_endpoints: &BackendEndpoints,
     jwt: &str,
     batch: &BatchAttestation,
     timeout: std::time::Duration,
 ) -> Result<BatchUploadOutcome, Box<dyn Error>> {
     let sink = AttestationBackendSink::new(
-        &endpoints.base_url,
-        &endpoints.nonce_path,
-        &endpoints.attestation_path,
+        &backend_endpoints.base_url,
+        &backend_endpoints.nonce_path,
+        &backend_endpoints.attestation_path,
         jwt,
         timeout,
     )?;
@@ -830,10 +833,10 @@ async fn upload_attestation(
 
 pub async fn run_inventory(options: InventoryOptions) -> Result<(), Box<dyn Error>> {
     let collector_config = config::load_config_async(&options.config).await?;
-    let dispatcher = Arc::new(start_dispatcher(&options, &collector_config.targets)?);
-    let inventories = collect_inventory_targets(
+    let dispatcher = Arc::new(start_dispatcher(&options, &collector_config.endpoints)?);
+    let inventories = collect_inventory_endpoints(
         &options,
-        collector_config.targets,
+        collector_config.endpoints,
         dispatcher,
         collector_config.bmc_proxy.as_ref(),
     )
@@ -851,36 +854,49 @@ async fn collect_and_upload_inventory(
     collector_config: CollectorConfig,
     endpoint: String,
     session: &mut BackendSession,
-    targets: Vec<config::Target>,
+    endpoints: Vec<config::ResolvedEndpoint>,
     retry: InventoryRetry,
     shutdown: Shutdown,
 ) -> Result<InventorySyncOutcome, Box<dyn Error>> {
-    tracing::info!(target_count = targets.len(), "inventory collection started");
+    tracing::info!(
+        endpoint_count = endpoints.len(),
+        "inventory collection started"
+    );
     let mut backend_sink = InventoryBackendSink::new(endpoint, session.jwt(), collector_config)?;
     let timeout = Duration::from_secs(options.timeout_seconds);
-    let target_concurrency = options.target_concurrency.max(1);
+    let endpoint_concurrency = options.endpoint_concurrency.max(1);
     let dispatcher = Arc::clone(&retry.dispatcher);
     let source = RedfishSource::new(options.insecure_tls, timeout, dispatcher)?
         .with_proxy(retry.bmc_proxy.as_ref(), timeout)?
         .with_latency_probe(
             LatencyProbe::for_run(options.latency_probe, TcpProbeConfig::default()).await,
         );
-    let channel_capacity = target_concurrency.saturating_mul(2).max(1);
+    let channel_capacity = endpoint_concurrency.saturating_mul(2).max(1);
     let (tx, mut rx) = tokio::sync::mpsc::channel(channel_capacity);
     // JoinSet aborts the producer if an upload error exits this scope early.
     let mut producer = tokio::task::JoinSet::new();
     producer.spawn(async move {
-        collect_inventory_with_retry(&source, targets, target_concurrency, &retry, tx, shutdown)
-            .await
+        collect_inventory_with_retry(
+            &source,
+            endpoints,
+            endpoint_concurrency,
+            &retry,
+            tx,
+            shutdown,
+        )
+        .await
     });
 
     let mut accepted_uploads = 0;
     let mut summary = InventoryCollectionSummary::default();
     let mut failed_uploads = 0;
     loop {
-        let batch =
-            receive_inventory_batch(&mut rx, target_concurrency, INVENTORY_EXPORT_FLUSH_INTERVAL)
-                .await;
+        let batch = receive_inventory_batch(
+            &mut rx,
+            endpoint_concurrency,
+            INVENTORY_EXPORT_FLUSH_INTERVAL,
+        )
+        .await;
         if batch.is_empty() {
             break;
         }
@@ -938,15 +954,15 @@ async fn collect_and_upload_inventory(
 
     if summary.partial > 0 || summary.failed > 0 {
         tracing::warn!(
-            target_count = summary.total,
+            endpoint_count = summary.total,
             successful_count = summary.successful,
             partial_count = summary.partial,
             failed_count = summary.failed,
-            "inventory collection completed with partial or failed targets"
+            "inventory collection completed with partial or failed endpoints"
         );
     } else {
         tracing::info!(
-            target_count = summary.total,
+            endpoint_count = summary.total,
             successful_count = summary.successful,
             partial_count = summary.partial,
             failed_count = summary.failed,
@@ -959,50 +975,50 @@ async fn collect_and_upload_inventory(
     })
 }
 
-/// Resolves current credentials for an inventory target.
-type TargetCredentialReloader =
-    dyn Fn(&config::Target) -> Result<(String, String), Box<dyn Error>> + Send + Sync;
+/// Resolves current credentials for an inventory endpoint.
+type EndpointCredentialReloader =
+    dyn Fn(&config::ResolvedEndpoint) -> Result<(String, String), Box<dyn Error>> + Send + Sync;
 
-/// A second attempt, later in the cycle, at inventory targets that failed as a
+/// A second attempt, later in the cycle, at inventory endpoints that failed as a
 /// whole.
 struct InventoryRetry {
     bmc_proxy: Option<bmc_dispatch::proxy::BmcProxyConfig>,
     dispatcher: Arc<Dispatcher>,
-    /// Called for each target before the retry, so rotated credentials are
+    /// Called for each endpoint before the retry, so rotated credentials are
     /// picked up.
-    reload_credentials: Box<TargetCredentialReloader>,
+    reload_credentials: Box<EndpointCredentialReloader>,
     /// `None` skips the retry pass.
     delay: Option<Duration>,
 }
 
 impl InventoryRetry {
-    /// Whether a target failed as a whole: the BMC rejected its credentials or
+    /// Whether an endpoint failed as a whole: the BMC rejected its credentials or
     /// no inventory could be read from it.
     fn wants(&self, inventory: &NodeInventory) -> bool {
         self.delay.is_some()
-            && (inventory.target_error.is_some()
+            && (inventory.endpoint_error.is_some()
                 || self.dispatcher.credentials_rejected(&inventory.source.mac))
     }
 }
 
-/// Collect every target and forward its inventory, holding back targets that
+/// Collect every endpoint and forward its inventory, holding back endpoints that
 /// failed as a whole. After `retry.delay`, collect those once more with
 /// reloaded credentials and forward that result instead, unless the retry read
 /// nothing and the first attempt read part of the inventory.
 async fn collect_inventory_with_retry(
     source: &RedfishSource,
-    targets: Vec<config::Target>,
+    endpoints: Vec<config::ResolvedEndpoint>,
     concurrency: usize,
     retry: &InventoryRetry,
     sender: tokio::sync::mpsc::Sender<NodeInventory>,
     mut shutdown: Shutdown,
 ) -> Result<(), &'static str> {
-    let mut by_mac = targets
+    let mut by_mac = endpoints
         .iter()
-        .map(|target| (target.mac.to_string(), target.clone()))
+        .map(|endpoint| (endpoint.mac.to_string(), endpoint.clone()))
         .collect::<std::collections::HashMap<_, _>>();
     let collections =
-        inventory_collections(source, targets, concurrency, CollectionOrder::Completion);
+        inventory_collections(source, endpoints, concurrency, CollectionOrder::Completion);
     let held = forward_inventory(collections, &sender, &mut shutdown, |inventory| {
         retry.wants(inventory)
     })
@@ -1018,9 +1034,9 @@ async fn collect_inventory_with_retry(
         phase = "inventory",
         operation = "retry",
         outcome = "scheduled",
-        target_count = held.len(),
+        endpoint_count = held.len(),
         retry_delay_seconds = delay.as_secs(),
-        "retrying failed inventory targets after a delay"
+        "retrying failed inventory endpoints after a delay"
     );
     tokio::select! {
         biased;
@@ -1048,26 +1064,26 @@ async fn collect_inventory_with_retry(
     let source = refreshed_source.as_ref().unwrap_or(source);
     // The latch stays set: a rejected password is not sent again this cycle,
     // but reloaded credentials are.
-    let targets: Vec<_> = held
+    let endpoints: Vec<_> = held
         .iter()
         .filter_map(|inventory| by_mac.remove(&inventory.source.mac))
-        .map(|mut target| {
+        .map(|mut endpoint| {
             if retry.bmc_proxy.is_some() {
-                return target;
+                return endpoint;
             }
-            match (retry.reload_credentials)(&target) {
+            match (retry.reload_credentials)(&endpoint) {
                 Ok((username, password)) => {
-                    target.username = username;
-                    target.password = password;
+                    endpoint.username = username;
+                    endpoint.password = password;
                 }
                 Err(_) => tracing::warn!(
-                    bmc_mac = %target.mac,
-                    bmc_address = %SocketAddr::new(target.ip, target.port.unwrap_or(attestation_config::defaults::DEFAULT_PORT)),
+                    bmc_mac = %endpoint.mac,
+                    bmc_address = %SocketAddr::new(endpoint.ip, endpoint.port.unwrap_or(attestation_config::defaults::DEFAULT_PORT)),
                     phase = "inventory", operation = "credentials", outcome = "failed",
                     "failed to reload BMC credentials; retrying with this cycle's credentials"
                 ),
             }
-            target
+            endpoint
         })
         .collect();
     let mut unretried = held
@@ -1075,15 +1091,15 @@ async fn collect_inventory_with_retry(
         .map(|inventory| (inventory.source.mac.clone(), inventory))
         .collect::<std::collections::HashMap<_, _>>();
     let collections =
-        inventory_collections(source, targets, concurrency, CollectionOrder::Completion);
+        inventory_collections(source, endpoints, concurrency, CollectionOrder::Completion);
     // A retry that reads nothing from the BMC, such as one blocked because the
     // credentials file still holds the rejected password, keeps a first
     // attempt that read part of the inventory.
     let unsent = forward_inventory(collections, &sender, &mut shutdown, |inventory| {
-        let keeps_first = inventory.target_error.is_some()
+        let keeps_first = inventory.endpoint_error.is_some()
             && unretried
                 .get(&inventory.source.mac)
-                .is_some_and(|first| first.target_error.is_none());
+                .is_some_and(|first| first.endpoint_error.is_none());
         if !keeps_first {
             unretried.remove(&inventory.source.mac);
         }
@@ -1091,7 +1107,7 @@ async fn collect_inventory_with_retry(
     })
     .await?;
     // Shutdown can stop the retry pass early; report the first attempt for
-    // targets it did not finish.
+    // endpoints it did not finish.
     let mut remaining = unsent
         .into_iter()
         .filter(|inventory| !unretried.contains_key(&inventory.source.mac))
@@ -1154,7 +1170,7 @@ async fn forward_inventory(
     Ok(held)
 }
 
-/// Runtime inventory targets use the default Redfish port unless explicitly configured.
+/// Runtime inventory endpoints use the default Redfish port unless explicitly configured.
 fn bmc_log_address(address: &str) -> String {
     format_bmc_log_address(address, attestation_config::defaults::DEFAULT_PORT)
 }
@@ -1170,15 +1186,15 @@ fn log_inventory_collection(inventory: &NodeInventory) {
         %bmc_address,
     );
     let _entered = context.enter();
-    if let Some(error) = &inventory.target_error {
-        tracing::warn!(outcome = "failed", %error, "inventory target collection failed");
+    if let Some(error) = &inventory.endpoint_error {
+        tracing::warn!(outcome = "failed", %error, "inventory endpoint collection failed");
     } else if inventory.domain_errors.is_empty() {
         tracing::debug!(
             outcome = "succeeded",
             system_count = inventory.systems.len(),
             chassis_count = inventory.chassis.len(),
             firmware_count = inventory.firmware.len(),
-            "inventory target collection succeeded"
+            "inventory endpoint collection succeeded"
         );
     }
     for error in &inventory.domain_errors {
@@ -1205,7 +1221,7 @@ fn log_inventory_upload(inventory: &NodeInventory, outcome: BackendNodeOutcome<'
     let _entered = context.enter();
     match outcome {
         BackendNodeOutcome::Succeeded => {
-            tracing::debug!(outcome = "accepted", "inventory target export accepted")
+            tracing::debug!(outcome = "accepted", "inventory endpoint export accepted")
         }
         BackendNodeOutcome::Rejected { status, message } => {
             let status = SanitizedErrorMessage::new(status);
@@ -1246,11 +1262,13 @@ impl InventoryCollectionSummary {
 fn summarize_inventory_collection(inventories: &[NodeInventory]) -> InventoryCollectionSummary {
     let failed = inventories
         .iter()
-        .filter(|inventory| inventory.target_error.is_some())
+        .filter(|inventory| inventory.endpoint_error.is_some())
         .count();
     let partial = inventories
         .iter()
-        .filter(|inventory| inventory.target_error.is_none() && !inventory.domain_errors.is_empty())
+        .filter(|inventory| {
+            inventory.endpoint_error.is_none() && !inventory.domain_errors.is_empty()
+        })
         .count();
     InventoryCollectionSummary {
         total: inventories.len(),
@@ -1375,14 +1393,14 @@ impl fmt::Display for UploadError {
 
 impl Error for UploadError {}
 
-async fn collect_inventory_targets(
+async fn collect_inventory_endpoints(
     options: &InventoryOptions,
-    targets: Vec<config::Target>,
+    endpoints: Vec<config::ResolvedEndpoint>,
     dispatcher: Arc<Dispatcher>,
     proxy: Option<&bmc_dispatch::proxy::BmcProxyConfig>,
 ) -> Result<Vec<NodeInventory>, Box<dyn Error>> {
     let timeout = std::time::Duration::from_secs(options.timeout_seconds);
-    let target_concurrency = options.target_concurrency.max(1);
+    let endpoint_concurrency = options.endpoint_concurrency.max(1);
     let source = RedfishSource::new(options.insecure_tls, timeout, dispatcher)?
         .with_proxy(proxy, timeout)?
         .with_latency_probe(
@@ -1391,8 +1409,8 @@ async fn collect_inventory_targets(
 
     Ok(inventory_collections(
         &source,
-        targets,
-        target_concurrency,
+        endpoints,
+        endpoint_concurrency,
         CollectionOrder::Configured,
     )
     .collect()
@@ -1407,11 +1425,11 @@ enum CollectionOrder {
 
 fn inventory_collections<'a>(
     source: &'a RedfishSource,
-    targets: Vec<config::Target>,
+    endpoints: Vec<config::ResolvedEndpoint>,
     concurrency: usize,
     order: CollectionOrder,
 ) -> Pin<Box<dyn Stream<Item = NodeInventory> + Send + 'a>> {
-    let collections = stream::iter(targets).map(|target| source.collect(target));
+    let collections = stream::iter(endpoints).map(|endpoint| source.collect(endpoint));
     match order {
         CollectionOrder::Configured => Box::pin(collections.buffered(concurrency)),
         CollectionOrder::Completion => Box::pin(collections.buffer_unordered(concurrency)),
@@ -1420,11 +1438,11 @@ fn inventory_collections<'a>(
 
 fn start_dispatcher(
     options: &InventoryOptions,
-    targets: &[config::Target],
+    endpoints: &[config::ResolvedEndpoint],
 ) -> Result<Dispatcher, Box<dyn Error>> {
-    let target_concurrency = options.target_concurrency.max(1);
+    let endpoint_concurrency = options.endpoint_concurrency.max(1);
     let global_max_in_flight =
-        target_concurrency.saturating_mul(options.bmc_max_in_flight as usize);
+        endpoint_concurrency.saturating_mul(options.bmc_max_in_flight as usize);
     Ok(Dispatcher::start(
         DispatcherConfig {
             global_max_in_flight,
@@ -1433,7 +1451,7 @@ fn start_dispatcher(
             bmc_burst: options.bmc_burst,
             workflow_queue_capacity: WORKFLOW_QUEUE_CAPACITY,
         },
-        targets.iter().map(|target| target.mac.to_string()),
+        endpoints.iter().map(|endpoint| endpoint.mac.to_string()),
     )?)
 }
 
@@ -1474,9 +1492,9 @@ mod tests {
     }
 
     #[test]
-    fn collection_warnings_identify_target_and_domain() {
+    fn collection_warnings_identify_endpoint_and_domain() {
         let mut failed = inventory("[2001:db8::10]:8443");
-        failed.target_error = Some("connection refused".into());
+        failed.endpoint_error = Some("connection refused".into());
         let mut partial = inventory("192.0.2.10");
         partial.domain_errors.push(DomainError {
             domain: "firmware".into(),
@@ -1563,7 +1581,7 @@ mod tests {
             message: "not supported".into(),
         });
         let mut failed = inventory("10.0.0.3");
-        failed.target_error = Some("connection refused".into());
+        failed.endpoint_error = Some("connection refused".into());
 
         assert_eq!(
             summarize_inventory_collection(&[successful, partial, failed]),
@@ -1580,7 +1598,7 @@ mod tests {
     fn attestation_summary_counts_results_evidence_and_component_errors() {
         let successful = NodeAttestation {
             bmc_mac: "00:11:22:33:44:55".to_string(),
-            target_name: "target-1".to_string(),
+            endpoint_name: "endpoint-1".to_string(),
             bmc_address: "10.0.0.1".to_string(),
             success: true,
             error_message: None,
@@ -1598,7 +1616,7 @@ mod tests {
         };
         let mut failed = NodeAttestation::failed(
             "00:11:22:33:44:66".to_string(),
-            "target-2".to_string(),
+            "endpoint-2".to_string(),
             "10.0.0.2".to_string(),
             "unsupported",
         );
@@ -1622,12 +1640,12 @@ mod tests {
     }
 
     #[test]
-    fn attestation_batches_follow_target_concurrency() {
+    fn attestation_batches_follow_endpoint_concurrency() {
         let results = (0..5)
             .map(|index| {
                 NodeAttestation::failed(
                     format!("00:11:22:33:44:{index:02x}"),
-                    format!("target-{index}"),
+                    format!("endpoint-{index}"),
                     format!("10.0.0.{index}"),
                     "unsupported",
                 )
@@ -1651,10 +1669,10 @@ mod tests {
     }
 
     #[test]
-    fn build_attestation_targets_uses_configured_bmc_mac() {
+    fn build_attestation_endpoints_uses_configured_bmc_mac() {
         let mut config_path = std::env::temp_dir();
         config_path.push(format!(
-            "fleet-intelligence-oob-attestation-targets-{}.toml",
+            "fleet-intelligence-oob-attestation-endpoints-{}.toml",
             std::process::id()
         ));
         let mut credentials_path = std::env::temp_dir();
@@ -1674,7 +1692,7 @@ mod tests {
                 [credentials]
                 file = {credentials_path:?}
 
-                [[targets]]
+                [[endpoints]]
                 ip = "10.0.0.1"
                 mac = "00-11-22-33-44-55"
                 credentials_profile = "bmc"
@@ -1683,30 +1701,30 @@ mod tests {
         )
         .expect("write config");
         let snapshot = config::load_config(config_path.to_str().expect("UTF-8 config path"))
-            .expect("target snapshot")
-            .targets;
+            .expect("endpoint snapshot")
+            .endpoints;
         // The phase conversion must not read files that may have rotated.
         std::fs::remove_file(&config_path).expect("remove config before conversion");
-        let targets = build_attestation_targets(&snapshot);
+        let endpoints = build_attestation_endpoints(&snapshot);
         std::fs::remove_file(credentials_path).expect("remove credentials");
 
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].name, "00:11:22:33:44:55");
-        assert_eq!(targets[0].bmc_mac, "00:11:22:33:44:55");
-        assert_eq!(targets[0].address, "10.0.0.1");
-        assert_eq!(targets[0].credentials_profile.as_deref(), Some("bmc"));
-        assert_eq!(targets[0].username, "admin");
-        assert_eq!(targets[0].password, "secret");
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].name, "00:11:22:33:44:55");
+        assert_eq!(endpoints[0].bmc_mac, "00:11:22:33:44:55");
+        assert_eq!(endpoints[0].address, "10.0.0.1");
+        assert_eq!(endpoints[0].credentials_profile.as_deref(), Some("bmc"));
+        assert_eq!(endpoints[0].username, "admin");
+        assert_eq!(endpoints[0].password, "secret");
     }
 
     fn reporting_options() -> RuntimeOptions {
         RuntimeOptions {
             inventory: InventoryOptions {
-                config: "unused-targets.toml".to_string(),
+                config: "unused-endpoints.toml".to_string(),
                 insecure_tls: false,
                 detail: false,
                 format: InventoryFormat::Json,
-                target_concurrency: 0,
+                endpoint_concurrency: 0,
                 bmc_max_in_flight: 1,
                 bmc_requests_per_second: 1,
                 bmc_burst: 1,
@@ -1716,7 +1734,7 @@ mod tests {
             backend_url: Some("https://private.example.com".to_string()),
             service_key: Some("must-not-be-reported".into()),
             interval_seconds: 0,
-            target_retry_delay: None,
+            endpoint_retry_delay: None,
             log_level: "info".to_string(),
         }
     }
@@ -1726,7 +1744,7 @@ mod tests {
         let runtime = reporting_options();
         let config = runtime.runtime_config();
         assert_eq!(config.inventory_interval_seconds, 1);
-        assert_eq!(config.target_concurrency, 1);
+        assert_eq!(config.endpoint_concurrency, 1);
         assert_eq!(config.bmc_max_in_flight, 1);
         assert!(!config.latency_probe);
         assert_eq!(config.log_level, "info");
@@ -1915,7 +1933,7 @@ mod tests {
             schema_version: bmc_inventory::models::INVENTORY_SCHEMA_VERSION.to_string(),
             collected_at: "2026-01-01T00:00:00Z".to_string(),
             enrolled_at: None,
-            kind: bmc_inventory::models::TargetKind::Unknown,
+            kind: bmc_inventory::models::EndpointKind::Unknown,
             name: None,
             compute_zone: None,
             node_group: None,
@@ -1933,7 +1951,7 @@ mod tests {
             firmware: vec![],
             fabrics: Vec::new(),
             domain_errors: vec![],
-            target_error: None,
+            endpoint_error: None,
             latency: Vec::new(),
         }
     }
@@ -2027,8 +2045,8 @@ mod tests {
             reload_credentials: Box::new(|_| Ok(("user".into(), "good".into()))),
             delay: Some(Duration::ZERO),
         };
-        let target = config::Target {
-            kind: bmc_inventory::models::TargetKind::Compute,
+        let endpoint = config::ResolvedEndpoint {
+            kind: bmc_inventory::models::EndpointKind::Compute,
             name: None,
             compute_zone: None,
             node_group: None,
@@ -2052,7 +2070,7 @@ mod tests {
             Duration::from_secs(5),
             collect_inventory_with_retry(
                 &source,
-                vec![target],
+                vec![endpoint],
                 1,
                 &retry,
                 sender,
@@ -2130,8 +2148,8 @@ mod tests {
             reload_credentials: Box::new(|_| panic!("proxy retries do not reload BMC passwords")),
             delay: Some(Duration::ZERO),
         };
-        let target = config::Target {
-            kind: bmc_inventory::models::TargetKind::Compute,
+        let endpoint = config::ResolvedEndpoint {
+            kind: bmc_inventory::models::EndpointKind::Compute,
             name: None,
             compute_zone: None,
             node_group: None,
@@ -2146,12 +2164,19 @@ mod tests {
         };
         let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
         let (_signal, shutdown) = watch::channel(false);
-        collect_inventory_with_retry(&source, vec![target], 1, &retry, sender, Shutdown(shutdown))
-            .await
-            .unwrap();
+        collect_inventory_with_retry(
+            &source,
+            vec![endpoint],
+            1,
+            &retry,
+            sender,
+            Shutdown(shutdown),
+        )
+        .await
+        .unwrap();
         let held = receiver.try_recv().unwrap();
         assert_eq!(held.source.mac, MAC);
-        assert!(held.target_error.as_ref().unwrap().contains("500"));
+        assert!(held.endpoint_error.as_ref().unwrap().contains("500"));
         assert!(receiver.try_recv().is_err());
         assert_eq!(
             requests.load(Ordering::SeqCst),
@@ -2162,15 +2187,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_inventory_target_is_retried_once_with_reloaded_credentials() {
+    async fn failed_inventory_endpoint_is_retried_once_with_reloaded_credentials() {
         use std::sync::atomic::Ordering;
 
         const MAC: &str = "00:11:22:33:44:55";
         // `reloaded` is the password in the credentials file at the retry.
         for (reloaded, recovers) in [("good", true), ("bad", false)] {
             let (port, rejected) = spawn_bmc_accepting_good_password(false).await;
-            let target = move |password: &str| config::Target {
-                kind: bmc_inventory::models::TargetKind::Compute,
+            let endpoint = move |password: &str| config::ResolvedEndpoint {
+                kind: bmc_inventory::models::EndpointKind::Compute,
                 name: None,
                 compute_zone: None,
                 node_group: None,
@@ -2209,7 +2234,7 @@ mod tests {
 
             collect_inventory_with_retry(
                 &source,
-                vec![target("bad")],
+                vec![endpoint("bad")],
                 1,
                 &retry,
                 sender,
@@ -2233,7 +2258,7 @@ mod tests {
                 "the rejected password is not sent again this cycle ({reloaded})"
             );
             assert!(dispatcher.credentials_rejected(MAC), "{reloaded}");
-            assert!(forwarded[0].target_error.is_none(), "{reloaded}");
+            assert!(forwarded[0].endpoint_error.is_none(), "{reloaded}");
             // The good password reaches the BMC, which answers 404 to
             // collections. The blocked retry reads nothing, so the first
             // attempt and its rejections are kept.

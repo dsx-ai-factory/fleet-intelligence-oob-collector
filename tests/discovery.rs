@@ -33,7 +33,7 @@ impl Drop for ConfigDirectory {
 async fn discover_needs_neither_passwords_nor_hardware_access() {
     let directory = ConfigDirectory::new();
     let config = directory.0.join("config.toml");
-    std::fs::write(&config, "node_group='configured-group'\n[credentials]\nfile='missing-credentials.json'\n[[targets]]\nip='192.0.2.10'\nmac='02:00:00:00:00:01'\nname='fixture-host'\ncredentials_profile='bmc'\n").unwrap();
+    std::fs::write(&config, "node_group='configured-group'\n[credentials]\nfile='missing-credentials.json'\n[[endpoints]]\nip='192.0.2.10'\nmac='02:00:00:00:00:01'\nname='fixture-host'\ncredentials_profile='bmc'\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
         .arg("discover")
         .arg("--config")
@@ -68,6 +68,6 @@ async fn renderer_rejects_discovery_config_before_writing_or_contacting_the_api(
         .await
         .unwrap();
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("static targets only"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("static endpoints only"));
     assert!(!output_path.exists());
 }

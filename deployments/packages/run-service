@@ -24,13 +24,13 @@ fi
 case "${1:-}" in
     collector)
         : "${FLEETINT_INTERVAL_SECONDS:=86400}"
-        : "${FLEETINT_TARGET_CONCURRENCY:=64}"
+        : "${FLEETINT_ENDPOINT_CONCURRENCY:=64}"
         : "${FLEETINT_BMC_MAX_IN_FLIGHT:=2}"
         : "${FLEETINT_BMC_REQUESTS_PER_SECOND:=10}"
         : "${FLEETINT_TIMEOUT_SECONDS:=30}"
         : "${FLEETINT_DISABLE_LATENCY_PROBE:=false}"
         number FLEETINT_INTERVAL_SECONDS "$FLEETINT_INTERVAL_SECONDS" nonnegative
-        number FLEETINT_TARGET_CONCURRENCY "$FLEETINT_TARGET_CONCURRENCY" positive
+        number FLEETINT_ENDPOINT_CONCURRENCY "$FLEETINT_ENDPOINT_CONCURRENCY" positive
         number FLEETINT_BMC_MAX_IN_FLIGHT "$FLEETINT_BMC_MAX_IN_FLIGHT" positive
         number FLEETINT_BMC_REQUESTS_PER_SECOND "$FLEETINT_BMC_REQUESTS_PER_SECOND" positive
         number FLEETINT_TIMEOUT_SECONDS "$FLEETINT_TIMEOUT_SECONDS" positive
@@ -47,7 +47,7 @@ case "${1:-}" in
         esac
         exec /usr/bin/bmc-collector run --config /etc/fleetint-oob/config.toml \
             --interval-seconds "$FLEETINT_INTERVAL_SECONDS" \
-            --target-concurrency "$FLEETINT_TARGET_CONCURRENCY" \
+            --endpoint-concurrency "$FLEETINT_ENDPOINT_CONCURRENCY" \
             --bmc-max-in-flight "$FLEETINT_BMC_MAX_IN_FLIGHT" \
             --bmc-requests-per-second "$FLEETINT_BMC_REQUESTS_PER_SECOND" \
             --bmc-burst "$FLEETINT_BMC_REQUESTS_PER_SECOND" \

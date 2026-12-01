@@ -45,6 +45,7 @@ mod tests {
 
         assert!(rendered.contains(r#""sourceType": "redfish""#));
         assert!(!rendered.contains(r#""target""#));
+        assert!(!rendered.contains(r#""endpointError""#));
         assert!(rendered.contains(r#""systems": []"#));
         assert!(rendered.contains(r#""targetError": null"#));
     }
@@ -54,7 +55,7 @@ mod tests {
             schema_version: INVENTORY_SCHEMA_VERSION.to_string(),
             collected_at: "2026-01-01T00:00:00Z".to_string(),
             enrolled_at: None,
-            kind: crate::models::TargetKind::Unknown,
+            kind: crate::models::EndpointKind::Unknown,
             name: None,
             compute_zone: None,
             node_group: None,
@@ -72,7 +73,7 @@ mod tests {
             firmware: Vec::new(),
             fabrics: Vec::new(),
             domain_errors: Vec::new(),
-            target_error: None,
+            endpoint_error: None,
             latency: Vec::new(),
         }
     }

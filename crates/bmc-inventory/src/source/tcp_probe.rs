@@ -61,7 +61,7 @@ impl Default for TcpProbeConfig {
     }
 }
 
-/// Whether and how the source measures latency for each target.
+/// Whether and how the source measures latency for each endpoint.
 #[derive(Clone, Copy, Debug)]
 pub enum LatencyProbe {
     Disabled,

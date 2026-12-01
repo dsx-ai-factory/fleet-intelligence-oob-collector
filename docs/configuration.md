@@ -8,7 +8,7 @@ For DEB/RPM installations, use the [Linux package guide](host-configuration.md).
 
 ## Endpoint source
 
-Static targets are the default and connect directly to BMCs. The BMC proxy is specific to the NICo endpoint source. To discover compute-host BMCs through NICo, omit `inventory.targets` and configure:
+Static endpoints are the default and connect directly to BMCs. The BMC proxy is specific to the NICo endpoint source. To discover compute-host BMCs through NICo, omit `inventory.endpoints` and configure:
 
 ```yaml
 endpointSource:
@@ -31,11 +31,11 @@ otelGateway:
 
 Your platform supplies the OAuth2 client and a Secret with `client_id` and `client_secret` keys. The identity needs permission to read the configured site, or list visible sites when `siteId` is unset, and read machine BMC metadata. The collector rereads the mounted files and obtains a fresh token for each discovery; `scopes` defaults to `[]`. `timeoutSeconds` bounds the whole discovery, defaults to 30, and accepts 1–3600 seconds. Discovery reads up to 100,000 machines per organization; raise `timeoutSeconds` for large organizations so every page fits in the budget. A shutdown waits for a discovery in progress. If that takes longer than the pod's 30-second termination grace period, Kubernetes stops the collector before it exits on its own; no collected data is lost, because discovery finishes before collection starts. Keep your Fleet Intelligence backend settings and service key. NICo mode requires the authenticated BMC proxy for inventory and attestation and uses no local BMC credential file or profile.
 
-Provide the proxy client identity and CA bundle in `endpointSource.bmcProxy.tlsSecretName`, using the keys `tls.crt`, `tls.key`, and `ca.crt`. NICo must trust and authorize that client identity for the inventory GET requests and attestation measurement POST, data GET, and task-poll GET requests. The collector identifies each BMC with its MAC in a `Forwarded` header; the proxy resolves the target and supplies BMC credentials. The collector verifies the proxy certificate against this CA bundle even when `bmcCollector.redfish.insecureTls` is enabled. Proxy traffic bypasses environment HTTP/SOCKS proxies, and neither redirects nor proxy failures cause a direct Redfish connection to a BMC. The proxy must support MAC target selection and follow any required same-origin BMC redirects itself.
+Provide the proxy client identity and CA bundle in `endpointSource.bmcProxy.tlsSecretName`, using the keys `tls.crt`, `tls.key`, and `ca.crt`. NICo must trust and authorize that client identity for the inventory GET requests and attestation measurement POST, data GET, and task-poll GET requests. The collector identifies each BMC with its MAC in a `Forwarded` header; the proxy resolves the endpoint and supplies BMC credentials. The collector verifies the proxy certificate against this CA bundle even when `bmcCollector.redfish.insecureTls` is enabled. Proxy traffic bypasses environment HTTP/SOCKS proxies, and neither redirects nor proxy failures cause a direct Redfish connection to a BMC. The proxy must support MAC endpoint selection and follow any required same-origin BMC redirects itself.
 
 TCP latency probes still connect directly to each discovered BMC IP on port 443 for geolocation tracking. Keep network access to these BMC ports as well as to the NICo API, identity provider, BMC proxy, and Fleet Intelligence backend. The existing probe settings and per-BMC limits apply. If direct BMC access is blocked, the measurement reports `status: unavailable`, with `minUs` and `medianUs` set to `null`; inventory and attestation through the proxy continue independently. These measurements cannot provide geolocation without direct connectivity. To omit measurements in a proxy-only network, explicitly set `bmcCollector.latencyProbe.enabled: false`; the collector does not disable them automatically.
 
-The BMC proxy serves one site. Leave `endpointSource.siteId` unset for the default organization-wide discovery flow used by DSX: the collector lists visible sites for placement, then lists machines across the organization. All returned machines must share one `siteId`. If they span multiple sites, discovery fails, lists the sites' IDs, and asks you to set `endpoint_source.site_id` (`endpointSource.siteId` in Helm). Sites with no returned machines do not affect this check, and zero usable targets still fails discovery rather than becoming an empty snapshot.
+The BMC proxy serves one site. Leave `endpointSource.siteId` unset for the default organization-wide discovery flow used by DSX: the collector lists visible sites for placement, then lists machines across the organization. All returned machines must share one `siteId`. If they span multiple sites, discovery fails, lists the sites' IDs, and asks you to set `endpoint_source.site_id` (`endpointSource.siteId` in Helm). Sites with no returned machines do not affect this check, and zero usable endpoints still fails discovery rather than becoming an empty snapshot.
 
 To select the proxy's site explicitly, set `endpointSource.siteId` (or `endpoint_source.site_id` in the local test configuration). The collector retrieves that site's details directly for placement and filters every machine-list page with `siteId`. A missing or forbidden site, a failed site request, or any returned machine belonging to another site fails the entire discovery; no partial or empty listing is adopted.
 
@@ -46,24 +46,24 @@ With organization-wide discovery, the collector matches each returned machine to
 | `reason` in the log | What to check in NICo |
 | --- | --- |
 | `decommissioned or decommissioning` | Nothing; retired machines aren't collected. |
-| `missing BMC metadata` | That the service identity can read machine BMC metadata. If every machine reports this, discovery fails with `no usable BMC targets`. |
+| `missing BMC metadata` | That the service identity can read machine BMC metadata. If every machine reports this, discovery fails with `no usable BMC endpoints`. |
 | `missing, invalid, or unspecified BMC IP` | The machine's BMC IP; a placeholder such as `0.0.0.0` counts as unspecified. |
 | `missing or invalid BMC MAC` | The machine's BMC MAC. |
 | `unusable hostname` | The hostname, which must be at most 1024 bytes. |
 | `BMC MAC shared with another machine` | The record that reports the same MAC, given as `shared_bmc`. Neither machine is collected until one record is corrected, because either could be wrong. |
 | `BMC IP shared with another machine` | The record that reports the same IP, given as `shared_bmc`. Neither machine is collected until one record is corrected. |
 
-If a site's name or location can't be used as a node group or compute zone, the collector logs a warning and leaves that value unset for the site's machines. Each successful discovery logs one `NICo discovery completed` line with site, machine, target, and skipped-machine counts.
+If a site's name or location can't be used as a node group or compute zone, the collector logs a warning and leaves that value unset for the site's machines. Each successful discovery logs one `NICo discovery completed` line with site, machine, endpoint, and skipped-machine counts.
 
 All site and machine pages must succeed before BMC collection begins. A failed discovery skips that cycle instead of using a partial list, and the next cycle discovers again. If discovery fails when the collector starts, for example because NICo or the identity provider isn't reachable yet, the collector exits and Kubernetes restarts it with its usual backoff.
 
-Deploy NICo integration on Kubernetes through Helm. Configure discovery and proxy access with the values above, and disable the bundled NICo health and telemetry gateway workloads. NICo integration is not supported by the Linux packages. For local development tests, [config.nico.example.toml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/config.nico.example.toml) exercises the same NICo API and BMC proxy path. See [rotation and ownership](credentials.md#rotation-and-ownership) for certificate renewal. Use `bmc-collector discover --config config.nico.example.toml` with your local test endpoints and OAuth2 credential paths to inspect discovered targets without contacting BMCs.
+Deploy NICo integration on Kubernetes through Helm. Configure discovery and proxy access with the values above, and disable the bundled NICo health and telemetry gateway workloads. NICo integration is not supported by the Linux packages. For local development tests, [config.nico.example.toml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/config.nico.example.toml) exercises the same NICo API and BMC proxy path. See [rotation and ownership](credentials.md#rotation-and-ownership) for certificate renewal. Use `bmc-collector discover --config config.nico.example.toml` with your local test endpoints and OAuth2 credential paths to inspect discovered endpoints without contacting BMCs.
 
-The local NICo configuration keeps REST authentication in `[endpoint_source.oauth2]` and proxy transport in `[endpoint_source.bmc_proxy]`. Set the proxy TLS paths with `ca_cert_file`, `client_cert_file`, and `client_key_file`. Optional top-level `[labels]` apply to every discovered target. NICo mode rejects top-level `compute_zone` and `node_group`, `[credentials]`, `[[targets]]`, `credentials_profile`, and `[nico_health]`; placement comes from the site and health collection stays with the existing NICo service.
+The local NICo configuration keeps REST authentication in `[endpoint_source.oauth2]` and proxy transport in `[endpoint_source.bmc_proxy]`. Set the proxy TLS paths with `ca_cert_file`, `client_cert_file`, and `client_key_file`. Optional top-level `[labels]` apply to every discovered endpoint. NICo mode rejects top-level `compute_zone` and `node_group`, `[credentials]`, `[[endpoints]]`, `credentials_profile`, and `[nico_health]`; placement comes from the site and health collection stays with the existing NICo service.
 
-## Targets
+## ResolvedEndpoints
 
-List one entry under `inventory.targets` for each BMC. The collector and NICo hardware health both read this list.
+List one entry under `inventory.endpoints` for each BMC. The collector and NICo hardware health both read this list.
 
 ```yaml
 inventory:
@@ -71,7 +71,7 @@ inventory:
   nodeGroup: gb200-training
   labels:
     site: dc1
-  targets:
+  endpoints:
     - kind: compute
       name: node-01
       address: 192.0.2.10
@@ -92,45 +92,45 @@ inventory:
       credentialsProfile: power_shelf
 ```
 
-You need at least one target. The chart rejects fields it doesn't recognize, so a typo fails the install instead of being ignored.
+You need at least one endpoint. The chart rejects fields it doesn't recognize, so a typo fails the install instead of being ignored.
 
 | Field | Required | Description |
 | --- | --- | --- |
 | `address` | Yes | IPv4 or IPv6 address of the BMC, with no scheme or port. |
-| `mac` | Yes | MAC address of the BMC. See [target identity](#target-identity). |
+| `mac` | Yes | MAC address of the BMC. See [endpoint identity](#endpoint-identity). |
 | `port` | No | Redfish port. Defaults to the HTTPS port. |
 | `kind` | No | `compute`, `nvswitch`, `power_shelf`, or `unknown` (the default). |
 | `name` | No | Display name, shown as the inventory `name` and the NICo `machine_name` label. |
 | `credentialsProfile` | No | Profile to use from the credentials file. Optional only when a MAC override supplies the credentials. |
-| `computeZone` | No | Overrides `inventory.computeZone` for this target. See [placement](#placement). |
-| `nodeGroup` | No | Overrides `inventory.nodeGroup` for this target. |
-| `labels` | No | Extra telemetry labels for this target. See [labels](#labels). |
+| `computeZone` | No | Overrides `inventory.computeZone` for this endpoint. See [placement](#placement). |
+| `nodeGroup` | No | Overrides `inventory.nodeGroup` for this endpoint. |
+| `labels` | No | Extra telemetry labels for this endpoint. See [labels](#labels). |
 
-These settings apply to every target unless the target overrides them:
+These settings apply to every endpoint unless the endpoint overrides them:
 
 | Field | Description |
 | --- | --- |
-| `inventory.computeZone` | Default compute zone for static targets. Leave empty with NICo discovery. |
-| `inventory.nodeGroup` | Default node group for static targets. Leave empty with NICo discovery. |
-| `inventory.labels` | Labels for every target. A target label with the same key wins. |
+| `inventory.computeZone` | Default compute zone for static endpoints. Leave empty with NICo discovery. |
+| `inventory.nodeGroup` | Default node group for static endpoints. Leave empty with NICo discovery. |
+| `inventory.labels` | Labels for every endpoint. A endpoint label with the same key wins. |
 
-### Target identity
+### ResolvedEndpoint identity
 
-Fleet Intelligence recognizes a machine by its BMC MAC address, not its IP address. That keeps inventory, attestation, and telemetry for the same machine together even if its IP changes, so every target needs its real BMC MAC.
+Fleet Intelligence recognizes a machine by its BMC MAC address, not its IP address. That keeps inventory, attestation, and telemetry for the same machine together even if its IP changes, so every endpoint needs its real BMC MAC.
 
-Write the MAC with colons (`00:11:22:33:44:55`), hyphens, or no separators, in any letter case. Quote it in YAML. Fleet Intelligence shows it as uppercase with colons. Two targets with the same MAC, however it is spelled, are rejected as duplicates.
+Write the MAC with colons (`00:11:22:33:44:55`), hyphens, or no separators, in any letter case. Quote it in YAML. Fleet Intelligence shows it as uppercase with colons. Two endpoints with the same MAC, however it is spelled, are rejected as duplicates.
 
 ### Placement
 
 `computeZone` and `nodeGroup` place each machine in a Fleet Intelligence compute zone and node group. Use the exact names configured in your Fleet Intelligence account; the values on this page are only examples. A compute zone is typically a location or failure domain, such as `us-west-dc1`. A node group is typically a pool of similar hardware or workloads, such as `gb200-training`.
 
-Set them under `inventory` when every target shares the same placement, and override them on any target that differs:
+Set them under `inventory` when every endpoint shares the same placement, and override them on any endpoint that differs:
 
 ```yaml
 inventory:
   computeZone: us-west-dc1
   nodeGroup: gb200-training
-  targets:
+  endpoints:
     - name: node-01
       address: 192.0.2.10
       mac: "02:00:0a:00:00:0a"
@@ -149,12 +149,12 @@ The collector sends placement with the inventory and adds it to telemetry as the
 
 ### Labels
 
-Labels are added to NICo telemetry for each target.
+Labels are added to NICo telemetry for each endpoint.
 
 - Keys must match `[a-zA-Z_][a-zA-Z0-9_]*`.
-- Each target can have up to 32 labels. That count includes the labels added automatically: `oob="true"`, plus `machine_name`, `compute_zone`, and `node_group` when `name`, `computeZone`, and `nodeGroup` are set.
+- Each endpoint can have up to 32 labels. That count includes the labels added automatically: `oob="true"`, plus `machine_name`, `compute_zone`, and `node_group` when `name`, `computeZone`, and `nodeGroup` are set.
 - Label values, and the `name`, `computeZone`, and `nodeGroup` fields, can be up to 1,024 bytes. Those three fields are trimmed and can't be blank when set.
-- You can't use reserved names: the four labels above, and the labels NICo sets itself, such as `bmc_ip`, `endpoint_mac`, `gpu_uuid`, `machine_id`, and `system_uuid`. The full list is `RESERVED_NICO_LABELS` in the [configuration source](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/bmc-inventory/src/config/targets.rs).
+- You can't use reserved names: the four labels above, and the labels NICo sets itself, such as `bmc_ip`, `endpoint_mac`, `gpu_uuid`, `machine_id`, and `system_uuid`. The full list is `RESERVED_NICO_LABELS` in the [configuration source](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/bmc-inventory/src/config/endpoints.rs).
 
 Helm checks key syntax when you install. The remaining rules are checked when the collector and NICo's init container load the configuration, so a violation shows up as a failed pod.
 
@@ -170,7 +170,7 @@ The credentials file holds named `profiles` and per-BMC `overrides`, keyed by MA
     "power_shelf": { "username": "admin", "password": "replace-with-power-shelf-password" }
   },
   "overrides": {
-    "02:00:0a:00:00:0b": { "password": "replace-with-target-password" }
+    "02:00:0a:00:00:0b": { "password": "replace-with-endpoint-password" }
   }
 }
 ```
@@ -190,15 +190,15 @@ The chart mounts the file into the collector and NICo at `/run/secrets/bmc/crede
 For each BMC, the collector and NICo look up each field (`username`, `password`) in this order:
 
 1. The override for that BMC's MAC, if there is one.
-2. The profile named in the target's `credentialsProfile`.
+2. The profile named in the endpoint's `credentialsProfile`.
 
 A field that is missing or `null` in the override comes from the profile. An empty string `""` is a real value: it is used as-is and doesn't fall back to the profile. There is no default profile.
 
-Every target must end up with a username. If neither source sets a password, the password is empty.
+Every endpoint must end up with a username. If neither source sets a password, the password is empty.
 
-Override keys follow the same MAC rules as targets: any separator or case works, and two keys for the same MAC are rejected.
+Override keys follow the same MAC rules as endpoints: any separator or case works, and two keys for the same MAC are rejected.
 
-The collector rejects a credentials file with unknown fields, invalid MACs, malformed JSON, unknown profile names, or a target without a username. Error messages never include credential values.
+The collector rejects a credentials file with unknown fields, invalid MACs, malformed JSON, unknown profile names, or a endpoint without a username. Error messages never include credential values.
 
 ### When credential changes take effect
 
@@ -291,7 +291,7 @@ nicoHardwareHealth:
 
 Integer controls accept `1` through `4294967295`; `rateLimitMaxJitterMilliseconds` also accepts `0`. SSE maximum backoff must be at least its initial backoff. Explicit `false`, zero jitter, and empty exclusion arrays are preserved.
 
-Controls apply to all NICo targets, independently of inventory and attestation. Polling intervals are waits between iterations. Each collector runs independently, so disabling sensors leaves discovery for GPU identity and other enabled collectors active. Established SSE streams release their concurrency slot after the handshake. The global limiter counts collector iterations, not HTTP requests.
+Controls apply to all NICo endpoints, independently of inventory and attestation. Polling intervals are waits between iterations. Each collector runs independently, so disabling sensors leaves discovery for GPU identity and other enabled collectors active. Established SSE streams release their concurrency slot after the handshake. The global limiter counts collector iterations, not HTTP requests.
 
 Auto fallback uses the configured log-polling fields. Mode changes can replay or miss records when SSE and LogService histories differ; temporary checkpoints can be lost on pod replacement or native directory cleanup. Manager polling normally requires power-shelf metadata, but enabling resource-status logs broadens it to the renderer's generic Redfish endpoints.
 
@@ -302,7 +302,7 @@ Apply with `helm upgrade`, or use flat snake_case fields under `[nico_health]` a
 | Setting | Default | Description |
 | --- | --- | --- |
 | `bmcCollector.intervalSeconds` | `86400` | Wait time after one collection cycle ends before the next starts (24 hours). |
-| `bmcCollector.targetConcurrency` | `64` | Number of BMCs collected at the same time. |
+| `bmcCollector.endpointConcurrency` | `64` | Number of BMCs collected at the same time. |
 | `bmcCollector.redfish.maxInFlight` | `2` | Maximum simultaneous requests to one BMC. |
 | `bmcCollector.redfish.requestsPerSecond` | `10` | Maximum request rate to one BMC. Short bursts up to the same number are allowed. |
 | `bmcCollector.redfish.timeoutSeconds` | `30` | Redfish request timeout. |

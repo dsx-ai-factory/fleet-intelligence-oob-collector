@@ -54,8 +54,8 @@ spec:
             - /etc/fleet-intelligence/config.toml
             - --interval-seconds
             - {{ .Values.bmcCollector.intervalSeconds | int | quote }}
-            - --target-concurrency
-            - {{ .Values.bmcCollector.targetConcurrency | int | quote }}
+            - --endpoint-concurrency
+            - {{ .Values.bmcCollector.endpointConcurrency | int | quote }}
             - --bmc-max-in-flight
             - {{ .Values.bmcCollector.redfish.maxInFlight | int | quote }}
             - --bmc-requests-per-second

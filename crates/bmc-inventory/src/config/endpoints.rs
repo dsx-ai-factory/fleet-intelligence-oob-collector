@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use mac_address::MacAddress;
 use serde::Deserialize;
 
-use super::{NicoHealthSettings, TargetKind};
+use super::{EndpointKind, NicoHealthSettings};
 use endpoint_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
 use endpoint_provider::credentials::{CredentialStore, CredentialsConfig};
 use endpoint_provider::nico_source::{NicoRestConfig, NicoRestEndpointSource};
@@ -76,7 +76,7 @@ const RESERVED_NICO_LABELS: &[&str] = &[
 
 #[derive(Clone, Debug)]
 pub struct CollectorConfig {
-    pub targets: Vec<Target>,
+    pub endpoints: Vec<ResolvedEndpoint>,
     pub credentials_file: Option<PathBuf>,
     pub bmc_proxy: Option<bmc_dispatch::proxy::BmcProxyConfig>,
     pub nico_health: NicoHealthSettings,
@@ -104,7 +104,7 @@ impl SourceConfig {
                 let (name, compute_zone, node_group) = self
                     .settings
                     .defaults
-                    .effective(endpoint, &format!("targets[{index}]"))?;
+                    .effective(endpoint, &format!("endpoints[{index}]"))?;
                 Ok(Endpoint {
                     name,
                     compute_zone,
@@ -122,7 +122,7 @@ struct StaticConfig {
     settings: EndpointConfig,
 }
 
-/// Shared collection settings, independent of static targets or provider type.
+/// Shared collection settings, independent of static endpoints or provider type.
 #[derive(Clone, Debug)]
 pub struct EndpointConfig {
     // Absolute and rooted at the config directory. Private so a relative path
@@ -133,7 +133,7 @@ pub struct EndpointConfig {
     defaults: EndpointDefaults,
 }
 
-/// Normalized `(name, compute_zone, node_group)` for one target.
+/// Normalized `(name, compute_zone, node_group)` for one endpoint.
 type EffectivePlacement = (Option<String>, Option<String>, Option<String>);
 
 #[derive(Clone, Debug)]
@@ -178,7 +178,7 @@ impl EndpointDefaults {
 
 impl EndpointConfig {
     /// Discover from any provider and apply shared Fleet normalization and
-    /// credentials. No static target definitions are needed.
+    /// credentials. No static endpoint definitions are needed.
     pub async fn resolve_from(
         &self,
         source: &dyn EndpointSource,
@@ -201,7 +201,7 @@ impl EndpointConfig {
         credentials: Option<&CredentialStore>,
     ) -> Result<CollectorConfig, Box<dyn Error>> {
         Ok(CollectorConfig {
-            targets: resolve_endpoints(endpoints, credentials, &self.defaults)?,
+            endpoints: resolve_endpoints(endpoints, credentials, &self.defaults)?,
             credentials_file: self.credentials_file.clone(),
             bmc_proxy: self.bmc_proxy.clone(),
             nico_health: self.nico_health.clone(),
@@ -210,8 +210,8 @@ impl EndpointConfig {
 }
 
 #[derive(Clone)]
-pub struct Target {
-    pub kind: TargetKind,
+pub struct ResolvedEndpoint {
+    pub kind: EndpointKind,
     pub name: Option<String>,
     pub compute_zone: Option<String>,
     pub node_group: Option<String>,
@@ -225,10 +225,10 @@ pub struct Target {
     pub labels: BTreeMap<String, String>,
 }
 
-impl fmt::Debug for Target {
+impl fmt::Debug for ResolvedEndpoint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Target")
+            .debug_struct("ResolvedEndpoint")
             .field("kind", &self.kind)
             .field("name", &self.name)
             .field("compute_zone", &self.compute_zone)
@@ -256,7 +256,7 @@ struct Config {
     #[serde(default)]
     credentials: Option<CredentialsConfig>,
     #[serde(default)]
-    targets: Vec<StaticEndpointConfig>,
+    endpoints: Vec<StaticEndpointConfig>,
     #[serde(default)]
     endpoint_source: SourceSelection,
 }
@@ -290,8 +290,8 @@ pub fn load_config(path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
     parse_config(&contents, path)
 }
 
-/// Reload credentials for an existing target without changing its configuration.
-pub fn load_target_credentials(
+/// Reload credentials for an existing endpoint without changing its configuration.
+pub fn load_endpoint_credentials(
     file: &Path,
     mac: &str,
     profile: Option<&str>,
@@ -302,7 +302,7 @@ pub fn load_target_credentials(
 }
 
 /// Runtime loader: use async file I/O and preserve static configuration's
-/// credentials-file-before-target-validation error precedence.
+/// credentials-file-before-endpoint-validation error precedence.
 pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
     let contents = tokio::fs::read_to_string(path).await?;
     let raw = parse_raw_config(&contents, path)?;
@@ -313,14 +313,14 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
             .resolve_from(selected.source.as_ref())
             .await;
     }
-    require_static_targets(&raw, path)?;
+    require_static_endpoints(&raw, path)?;
     let parsed = prepare_config(raw, path)?;
     let credentials = CredentialStore::load_async(
         parsed
             .settings
             .credentials_file
             .as_deref()
-            .ok_or("static targets require [credentials].file")?,
+            .ok_or("static endpoints require [credentials].file")?,
     )
     .await?;
     let config = parsed.into_static()?;
@@ -341,7 +341,7 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
             .settings
             .credentials_file
             .as_deref()
-            .ok_or("static targets require [credentials].file")?,
+            .ok_or("static endpoints require [credentials].file")?,
     )?;
     let config = parsed.into_static()?;
     config
@@ -350,23 +350,23 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
 }
 
 struct ParsedConfig {
-    targets: Vec<StaticEndpointConfig>,
+    endpoints: Vec<StaticEndpointConfig>,
     settings: EndpointConfig,
     source: SourceSelection,
 }
 
 fn parse_static_parts(contents: &str, path: &str) -> Result<ParsedConfig, Box<dyn Error>> {
     let config = parse_raw_config(contents, path)?;
-    require_static_targets(&config, path)?;
+    require_static_endpoints(&config, path)?;
     prepare_config(config, path)
 }
 
-fn require_static_targets(config: &Config, path: &str) -> Result<(), Box<dyn Error>> {
+fn require_static_endpoints(config: &Config, path: &str) -> Result<(), Box<dyn Error>> {
     if !matches!(config.endpoint_source, SourceSelection::Static) {
-        return Err("this configuration tool supports static targets only; use the collector or discover command for NICo REST".into());
+        return Err("this configuration tool supports static endpoints only; use the collector or discover command for NICo REST".into());
     }
-    if config.targets.is_empty() {
-        return Err(format!("no BMC targets found in {path}; configure [[targets]]").into());
+    if config.endpoints.is_empty() {
+        return Err(format!("no BMC endpoints found in {path}; configure [[endpoints]]").into());
     }
     Ok(())
 }
@@ -382,8 +382,8 @@ impl ParsedConfig {
                 settings: self.settings,
             }),
             SourceSelection::Static => {
-                if self.targets.is_empty() {
-                    return Err("no BMC targets found; configure [[targets]] for the static endpoint source".into());
+                if self.endpoints.is_empty() {
+                    return Err("no BMC endpoints found; configure [[endpoints]] for the static endpoint source".into());
                 }
                 let config = self.into_static()?;
                 Ok(SourceConfig {
@@ -396,7 +396,7 @@ impl ParsedConfig {
 
     fn into_static(self) -> Result<StaticConfig, Box<dyn Error>> {
         Ok(StaticConfig {
-            source: StaticEndpointSource::from_config(self.targets, "targets")?,
+            source: StaticEndpointSource::from_config(self.endpoints, "endpoints")?,
             settings: self.settings,
         })
     }
@@ -420,14 +420,14 @@ fn parse_raw_config(contents: &str, path: &str) -> Result<Config, Box<dyn Error>
             .strip_prefix("missing field ")
             .map(|field| format!(": missing field {field}"))
             .unwrap_or_default();
-        format!("invalid TOML config {path}{location}{detail}; expected static targets with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
+        format!("invalid TOML config {path}{location}{detail}; expected static endpoints with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
     })
 }
 
 fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dyn Error>> {
     if matches!(config.endpoint_source, SourceSelection::Nico(_)) {
-        if !config.targets.is_empty() {
-            return Err("NICo REST endpoint_source cannot be combined with [[targets]]".into());
+        if !config.endpoints.is_empty() {
+            return Err("NICo REST endpoint_source cannot be combined with [[endpoints]]".into());
         }
         // Each discovered machine takes placement from its NICo site. A single
         // configured value would put every site in one group.
@@ -449,7 +449,7 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
         }
         SourceSelection::Static => {
             if config.credentials.is_none() {
-                return Err("static targets require [credentials].file".into());
+                return Err("static endpoints require [credentials].file".into());
             }
         }
     }
@@ -483,7 +483,7 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
         .map(|credentials| credentials.resolve_path(config_dir))
         .transpose()?;
     Ok(ParsedConfig {
-        targets: config.targets,
+        endpoints: config.endpoints,
         source: config.endpoint_source,
         settings: EndpointConfig {
             credentials_file,
@@ -496,23 +496,23 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
 
 fn require_endpoints(endpoints: &[Endpoint]) -> Result<(), Box<dyn Error>> {
     if endpoints.is_empty() {
-        return Err("no BMC targets found in endpoint source".into());
+        return Err("no BMC endpoints found in endpoint source".into());
     }
     Ok(())
 }
 
-// The single discovery-to-target boundary for every provider. Endpoints contain
-// only raw/user labels; normalized fields and derived labels exist on Target.
+// The single discovery-to-endpoint boundary for every provider. Endpoints contain
+// only raw/user labels; normalized fields and derived labels exist on ResolvedEndpoint.
 fn resolve_endpoints(
     endpoints: &[Endpoint],
     credentials: Option<&CredentialStore>,
     defaults: &EndpointDefaults,
-) -> Result<Vec<Target>, Box<dyn Error>> {
+) -> Result<Vec<ResolvedEndpoint>, Box<dyn Error>> {
     require_endpoints(endpoints)?;
     let mut macs = HashSet::new();
-    let mut targets = Vec::with_capacity(endpoints.len());
+    let mut resolved_endpoints = Vec::with_capacity(endpoints.len());
     for (index, endpoint) in endpoints.iter().enumerate() {
-        let context = format!("targets[{index}]");
+        let context = format!("endpoints[{index}]");
         let identity = format!("{context} (BMC {})", endpoint.mac);
         let (username, password) = if let Some(credentials) = credentials {
             let resolved = credentials
@@ -522,7 +522,7 @@ fn resolve_endpoints(
         } else {
             if endpoint.credentials_profile.is_some() {
                 return Err(format!(
-                    "{identity}: NICo proxy targets cannot specify credentials_profile"
+                    "{identity}: NICo proxy endpoints cannot specify credentials_profile"
                 )
                 .into());
             }
@@ -555,7 +555,7 @@ fn resolve_endpoints(
         if !macs.insert(endpoint.mac) {
             return Err(format!("{identity}: duplicates BMC MAC {}", endpoint.mac).into());
         }
-        targets.push(Target {
+        resolved_endpoints.push(ResolvedEndpoint {
             kind: endpoint.kind,
             name,
             compute_zone,
@@ -570,7 +570,7 @@ fn resolve_endpoints(
             labels,
         });
     }
-    Ok(targets)
+    Ok(resolved_endpoints)
 }
 
 fn validate_nico_labels(
@@ -609,27 +609,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_target_kinds() {
+    fn parses_endpoint_kinds() {
         let config = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             ip = "10.0.0.1"
             mac = "02:00:0a:00:00:01"
             credentials_profile = "bmc"
 
-            [[targets]]
+            [[endpoints]]
             kind = "compute"
             ip = "10.0.0.2"
             mac = "02:00:0a:00:00:02"
             credentials_profile = "bmc"
 
-            [[targets]]
+            [[endpoints]]
             kind = "nvswitch"
             ip = "10.0.0.3"
             mac = "02:00:0a:00:00:03"
             credentials_profile = "bmc"
 
-            [[targets]]
+            [[endpoints]]
             kind = "power_shelf"
             ip = "10.0.0.4"
             mac = "02:00:0a:00:00:04"
@@ -641,36 +641,36 @@ mod tests {
 
         assert_eq!(
             config
-                .targets
+                .endpoints
                 .iter()
-                .map(|target| target.kind)
+                .map(|endpoint| endpoint.kind)
                 .collect::<Vec<_>>(),
             vec![
-                TargetKind::Unknown,
-                TargetKind::Compute,
-                TargetKind::NvSwitch,
-                TargetKind::PowerShelf,
+                EndpointKind::Unknown,
+                EndpointKind::Compute,
+                EndpointKind::NvSwitch,
+                EndpointKind::PowerShelf,
             ]
         );
     }
 
     #[test]
-    fn omitted_target_kind_defaults_to_unknown() {
+    fn omitted_endpoint_kind_defaults_to_unknown() {
         let config = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             ip = "10.0.0.1"
             mac = "02:00:0a:00:00:01"
             credentials_profile = "bmc"
             "#,
             "test.toml",
         )
-        .expect("target kind should be optional");
-        assert_eq!(config.targets[0].kind, TargetKind::Unknown);
+        .expect("endpoint kind should be optional");
+        assert_eq!(config.endpoints[0].kind, EndpointKind::Unknown);
     }
 
     #[test]
-    fn applies_shared_placement_and_target_label_overrides() {
+    fn applies_shared_placement_and_endpoint_label_overrides() {
         let path = write_test_config(
             "valid",
             r#"
@@ -680,7 +680,7 @@ mod tests {
             [labels]
             site = "shared"
 
-            [[targets]]
+            [[endpoints]]
             name = "node-01"
             compute_zone = "us-west-dc2"
             ip = "10.0.0.1"
@@ -689,7 +689,7 @@ mod tests {
             credentials_profile = "bmc"
             labels = { site = "dev", environment = "development" }
 
-            [[targets]]
+            [[endpoints]]
             ip = "2001:db8::1"
             mac = "00:11:22:33:44:66"
             credentials_profile = "bmc"
@@ -698,64 +698,64 @@ mod tests {
 
         let config = load_config(path.to_str().expect("path")).expect("config");
 
-        assert_eq!(config.targets.len(), 2);
-        assert_eq!(config.targets[0].name.as_deref(), Some("node-01"));
+        assert_eq!(config.endpoints.len(), 2);
+        assert_eq!(config.endpoints[0].name.as_deref(), Some("node-01"));
         assert_eq!(
-            config.targets[0].compute_zone.as_deref(),
+            config.endpoints[0].compute_zone.as_deref(),
             Some("us-west-dc2")
         );
         assert_eq!(
-            config.targets[0].node_group.as_deref(),
+            config.endpoints[0].node_group.as_deref(),
             Some("gb200-training")
         );
-        assert_eq!(config.targets[0].mac.to_string(), "00:11:22:33:44:55");
-        assert_eq!(config.targets[0].address, "10.0.0.1:8443");
+        assert_eq!(config.endpoints[0].mac.to_string(), "00:11:22:33:44:55");
+        assert_eq!(config.endpoints[0].address, "10.0.0.1:8443");
         assert_eq!(
-            config.targets[0].labels.get("oob"),
+            config.endpoints[0].labels.get("oob"),
             Some(&"true".to_string())
         );
         assert_eq!(
-            config.targets[0].labels.get("site"),
+            config.endpoints[0].labels.get("site"),
             Some(&"dev".to_string())
         );
         assert_eq!(
-            config.targets[0].labels.get("environment"),
+            config.endpoints[0].labels.get("environment"),
             Some(&"development".to_string())
         );
         assert_eq!(
-            config.targets[0].labels.get("machine_name"),
+            config.endpoints[0].labels.get("machine_name"),
             Some(&"node-01".to_string())
         );
         assert_eq!(
-            config.targets[0].labels.get("compute_zone"),
+            config.endpoints[0].labels.get("compute_zone"),
             Some(&"us-west-dc2".to_string())
         );
-        assert_eq!(config.targets[1].mac.to_string(), "00:11:22:33:44:66");
-        assert_eq!(config.targets[1].address, "[2001:db8::1]");
+        assert_eq!(config.endpoints[1].mac.to_string(), "00:11:22:33:44:66");
+        assert_eq!(config.endpoints[1].address, "[2001:db8::1]");
         assert_eq!(
-            config.targets[1].compute_zone.as_deref(),
+            config.endpoints[1].compute_zone.as_deref(),
             Some("us-west-dc1")
         );
         assert_eq!(
-            config.targets[1].node_group.as_deref(),
+            config.endpoints[1].node_group.as_deref(),
             Some("gb200-training")
         );
         assert_eq!(
-            config.targets[1].labels.get("oob"),
+            config.endpoints[1].labels.get("oob"),
             Some(&"true".to_string())
         );
         assert_eq!(
-            config.targets[1].labels.get("site"),
+            config.endpoints[1].labels.get("site"),
             Some(&"shared".to_string())
         );
         assert_eq!(
-            config.targets[1].labels.get("node_group"),
+            config.endpoints[1].labels.get("node_group"),
             Some(&"gb200-training".to_string())
         );
     }
 
     #[test]
-    fn reports_missing_target_fields_by_name_and_line() {
+    fn reports_missing_endpoint_fields_by_name_and_line() {
         for (field, entry) in [
             ("mac", r#"ip = "10.0.0.10""#),
             ("mac", r#"ip = "2001:db8::102:304""#),
@@ -763,10 +763,10 @@ mod tests {
         ] {
             for prefix in [
                 "",
-                "[[targets]]\nip = \"192.0.2.1\"\nmac = \"00:11:22:33:44:66\"\n\n",
+                "[[endpoints]]\nip = \"192.0.2.1\"\nmac = \"00:11:22:33:44:66\"\n\n",
             ] {
                 let input =
-                    format!("{prefix}[[targets]]\n{entry}\ncredentials_profile = \"bmc\"\n");
+                    format!("{prefix}[[endpoints]]\n{entry}\ncredentials_profile = \"bmc\"\n");
                 let error = parse_test_config(&input, "test.toml")
                     .expect_err("required field")
                     .to_string();
@@ -790,7 +790,7 @@ mod tests {
         ] {
             let input = format!(
                 r#"
-                [[targets]]
+                [[endpoints]]
                 ip = "10.0.0.10"
                 mac = "{mac}"
                 credentials_profile = "bmc"
@@ -798,10 +798,10 @@ mod tests {
             );
             let config = parse_test_config(&input, "test.toml").expect("valid MAC");
             assert_eq!(
-                config.targets[0].mac.bytes(),
+                config.endpoints[0].mac.bytes(),
                 [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
             );
-            assert_eq!(config.targets[0].mac.to_string(), "AA:BB:CC:DD:EE:FF");
+            assert_eq!(config.endpoints[0].mac.to_string(), "AA:BB:CC:DD:EE:FF");
         }
     }
 
@@ -816,14 +816,14 @@ mod tests {
         ] {
             let input = format!(
                 r#"
-                [[targets]]
+                [[endpoints]]
                 ip = "10.0.0.10"
                 mac = "{mac}"
                 credentials_profile = "bmc"
                 "#
             );
             let error = parse_test_config(&input, "test.toml").expect_err("invalid MAC");
-            assert!(error.to_string().contains("targets[0].mac"), "{error}");
+            assert!(error.to_string().contains("endpoints[0].mac"), "{error}");
         }
     }
 
@@ -836,7 +836,7 @@ mod tests {
         ] {
             let input = format!(
                 r#"
-                [[targets]]
+                [[endpoints]]
                 ip = "10.0.0.10"
                 mac = "{mac}"
                 credentials_profile = "bmc"
@@ -850,7 +850,7 @@ mod tests {
     fn explicit_mac_is_formatted_and_blank_mac_is_rejected() {
         let explicit = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             ip = "10.0.0.10"
             mac = " AA-BB-CC-DD-EE-FF "
             credentials_profile = "bmc"
@@ -858,11 +858,11 @@ mod tests {
             "test.toml",
         )
         .expect("config");
-        assert_eq!(explicit.targets[0].mac.to_string(), "AA:BB:CC:DD:EE:FF");
+        assert_eq!(explicit.endpoints[0].mac.to_string(), "AA:BB:CC:DD:EE:FF");
 
         let error = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             ip = "10.0.0.10"
             mac = " "
             credentials_profile = "bmc"
@@ -881,7 +881,7 @@ mod tests {
             compute_zone = "  us-west-dc1  "
             node_group = "  shared-group  "
 
-            [[targets]]
+            [[endpoints]]
             name = "  node-01  "
             node_group = "  gb200-training  "
             ip = "10.0.0.10"
@@ -891,17 +891,17 @@ mod tests {
             "test.toml",
         )
         .expect("config");
-        assert_eq!(config.targets[0].name.as_deref(), Some("node-01"));
+        assert_eq!(config.endpoints[0].name.as_deref(), Some("node-01"));
         assert_eq!(
-            config.targets[0].compute_zone.as_deref(),
+            config.endpoints[0].compute_zone.as_deref(),
             Some("us-west-dc1")
         );
         assert_eq!(
-            config.targets[0].node_group.as_deref(),
+            config.endpoints[0].node_group.as_deref(),
             Some("gb200-training")
         );
         assert_eq!(
-            config.targets[0]
+            config.endpoints[0]
                 .labels
                 .get("machine_name")
                 .map(String::as_str),
@@ -910,7 +910,7 @@ mod tests {
 
         let error = parse_test_config(
             r#"
-            [[targets]]
+            [[endpoints]]
             name = "   "
             ip = "10.0.0.10"
             mac = "02:00:0a:00:00:0a"
@@ -928,7 +928,7 @@ mod tests {
                     r#"
                     {field} = "   "
 
-                    [[targets]]
+                    [[endpoints]]
                     ip = "10.0.0.10"
                     mac = "02:00:0a:00:00:0a"
                     credentials_profile = "bmc"
@@ -962,46 +962,46 @@ mod tests {
         );
         let config = parse_config(&contents, "config.example.toml").expect("OOB config example");
 
-        assert_eq!(config.targets.len(), 3);
-        assert_eq!(config.targets[0].kind, TargetKind::Compute);
-        assert_eq!(config.targets[0].name.as_deref(), Some("node-01"));
+        assert_eq!(config.endpoints.len(), 3);
+        assert_eq!(config.endpoints[0].kind, EndpointKind::Compute);
+        assert_eq!(config.endpoints[0].name.as_deref(), Some("node-01"));
         assert_eq!(
-            config.targets[0].compute_zone.as_deref(),
+            config.endpoints[0].compute_zone.as_deref(),
             Some("us-west-dc1")
         );
         assert_eq!(
-            config.targets[0].node_group.as_deref(),
+            config.endpoints[0].node_group.as_deref(),
             Some("gb200-training")
         );
-        assert_eq!(config.targets[0].mac.to_string(), "AA:BB:CC:DD:EE:FF");
+        assert_eq!(config.endpoints[0].mac.to_string(), "AA:BB:CC:DD:EE:FF");
         assert_eq!(
-            config.targets[0].labels.get("compute_zone"),
+            config.endpoints[0].labels.get("compute_zone"),
             Some(&"us-west-dc1".to_string())
         );
         assert_eq!(
-            config.targets[0].labels.get("node_group"),
+            config.endpoints[0].labels.get("node_group"),
             Some(&"gb200-training".to_string())
         );
-        assert_eq!(config.targets[1].kind, TargetKind::NvSwitch);
-        assert_eq!(config.targets[1].name.as_deref(), Some("switch-tray-01"));
-        assert_eq!(config.targets[1].mac.to_string(), "02:00:0A:00:00:0B");
-        assert_eq!(config.targets[1].username, "switch-admin");
-        assert_eq!(config.targets[2].kind, TargetKind::PowerShelf);
-        assert_eq!(config.targets[2].name.as_deref(), Some("power-shelf-01"));
-        assert_eq!(config.targets[2].mac.to_string(), "02:00:0A:00:00:0C");
-        assert_eq!(config.targets[1].password, "replace-with-target-password");
+        assert_eq!(config.endpoints[1].kind, EndpointKind::NvSwitch);
+        assert_eq!(config.endpoints[1].name.as_deref(), Some("switch-tray-01"));
+        assert_eq!(config.endpoints[1].mac.to_string(), "02:00:0A:00:00:0B");
+        assert_eq!(config.endpoints[1].username, "switch-admin");
+        assert_eq!(config.endpoints[2].kind, EndpointKind::PowerShelf);
+        assert_eq!(config.endpoints[2].name.as_deref(), Some("power-shelf-01"));
+        assert_eq!(config.endpoints[2].mac.to_string(), "02:00:0A:00:00:0C");
+        assert_eq!(config.endpoints[1].password, "replace-with-target-password");
         std::fs::remove_file(credentials).unwrap();
     }
 
     #[test]
-    fn rejects_empty_target_list() {
-        let path = write_test_config("empty", "targets = []");
+    fn rejects_empty_endpoint_list() {
+        let path = write_test_config("empty", "endpoints = []");
 
         let error = load_config(path.to_str().expect("path"))
             .expect_err("empty config should fail")
             .to_string();
 
-        assert!(error.contains("[[targets]]"));
+        assert!(error.contains("[[endpoints]]"));
     }
 
     #[test]
@@ -1009,12 +1009,12 @@ mod tests {
         for second_mac in ["aa:bb:cc:dd:ee:ff", "AA-BB-CC-DD-EE-FF", "aabbccddeeff"] {
             let input = format!(
                 r#"
-                [[targets]]
+                [[endpoints]]
                 ip = "10.0.0.1"
                 mac = "AA:BB:CC:DD:EE:FF"
                 credentials_profile = "bmc"
 
-                [[targets]]
+                [[endpoints]]
                 ip = "10.0.0.2"
                 mac = "{second_mac}"
                 credentials_profile = "bmc"
@@ -1022,7 +1022,7 @@ mod tests {
             );
             let error = parse_test_config(&input, "test.toml").expect_err("duplicate MAC");
             assert!(error.to_string().contains("duplicates BMC MAC"), "{error}");
-            assert!(error.to_string().contains("targets[1]"), "{error}");
+            assert!(error.to_string().contains("endpoints[1]"), "{error}");
         }
     }
 
@@ -1031,7 +1031,7 @@ mod tests {
         let path = write_test_config(
             "mac-original-text",
             r#"
-            [[targets]]
+            [[endpoints]]
             ip = "10.0.0.1"
             mac = "aabbccddeeff"
             credentials_profile = "bmc"
@@ -1039,7 +1039,7 @@ mod tests {
         );
         let original = std::fs::read_to_string(&path).expect("original config");
         let config = load_config(path.to_str().unwrap()).expect("config");
-        assert_eq!(config.targets[0].mac.to_string(), "AA:BB:CC:DD:EE:FF");
+        assert_eq!(config.endpoints[0].mac.to_string(), "AA:BB:CC:DD:EE:FF");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         std::fs::remove_file(path).expect("remove config");
     }
@@ -1051,7 +1051,7 @@ mod tests {
             r#"
             unexpected = true
 
-            [[targets]]
+            [[endpoints]]
             ip = "10.0.0.1"
             mac = "00:11:22:33:44:55"
             credentials_profile = "bmc"
@@ -1083,7 +1083,7 @@ mod tests {
                     r#"
                     labels = {{ {label} = "override" }}
 
-                    [[targets]]
+                    [[endpoints]]
                     ip = "10.0.0.1"
                     mac = "00:11:22:33:44:55"
                     credentials_profile = "bmc"
@@ -1140,7 +1140,7 @@ mod tests {
                     r#"
                 [credentials]
                 file = {:?}
-                [[targets]]
+                [[endpoints]]
                 ip = "192.0.2.1"
                 mac = {mac:?}
                 {profile}
@@ -1150,9 +1150,9 @@ mod tests {
                 "test.toml",
             )
             .expect("shared JSON config");
-            assert_eq!(config.targets[0].username, username);
-            assert_eq!(config.targets[0].password, password);
-            assert!(!format!("{:?}", config.targets[0]).contains("individual"));
+            assert_eq!(config.endpoints[0].username, username);
+            assert_eq!(config.endpoints[0].password, password);
+            assert!(!format!("{:?}", config.endpoints[0]).contains("individual"));
         }
         for (profile, expected) in [
             ("", "no username configured"),
@@ -1166,7 +1166,7 @@ mod tests {
                     r#"
                 [credentials]
                 file = {:?}
-                [[targets]]
+                [[endpoints]]
                 ip = "192.0.2.1"
                 mac = "AA:BB:CC:DD:EE:00"
                 {profile}
@@ -1214,7 +1214,7 @@ mod tests {
                 r#"
             [credentials]
             file = {:?}
-            [[targets]]
+            [[endpoints]]
             ip = "192.0.2.1"
             mac = "00:11:22:33:44:55"
             credentials_profile = "bmc"
@@ -1223,7 +1223,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            load_config(config.to_str().unwrap()).unwrap().targets[0].password,
+            load_config(config.to_str().unwrap()).unwrap().endpoints[0].password,
             "first"
         );
         let replacement = path.with_extension("next");
@@ -1234,7 +1234,7 @@ mod tests {
         .unwrap();
         std::fs::rename(replacement, &path).unwrap();
         assert_eq!(
-            load_config(config.to_str().unwrap()).unwrap().targets[0].password,
+            load_config(config.to_str().unwrap()).unwrap().endpoints[0].password,
             "second"
         );
         std::fs::remove_file(config).unwrap();
@@ -1248,7 +1248,7 @@ mod tests {
             r#"{"profiles":{"bmc":{"username":"old","password":"old"}}}"#,
         );
         assert_eq!(
-            load_target_credentials(&file, "00:11:22:33:44:55", Some("bmc")).unwrap(),
+            load_endpoint_credentials(&file, "00:11:22:33:44:55", Some("bmc")).unwrap(),
             ("old".into(), "old".into())
         );
         let replacement = file.with_extension("next");
@@ -1262,7 +1262,7 @@ mod tests {
         .unwrap();
         std::fs::rename(replacement, &file).unwrap();
         assert_eq!(
-            load_target_credentials(&file, "00:11:22:33:44:55", Some("bmc")).unwrap(),
+            load_endpoint_credentials(&file, "00:11:22:33:44:55", Some("bmc")).unwrap(),
             ("new".into(), "individual".into())
         );
         std::fs::write(
@@ -1270,7 +1270,7 @@ mod tests {
             r#"{"profiles":{"bmc":{"password":["private-value"]}}}"#,
         )
         .unwrap();
-        let error = load_target_credentials(&file, "00:11:22:33:44:55", Some("bmc")).unwrap_err();
+        let error = load_endpoint_credentials(&file, "00:11:22:33:44:55", Some("bmc")).unwrap_err();
         assert!(!error.to_string().contains("private-value"));
         std::fs::remove_file(file).unwrap();
     }
@@ -1279,7 +1279,7 @@ mod tests {
     fn requires_secret_file_and_rejects_unsupported_config_fields() {
         for field in ["username", "password", "username_file", "password_file"] {
             let input = format!(
-                "[credentials]\nfile = 'unused.json'\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\n{field} = 'sensitive-value'"
+                "[credentials]\nfile = 'unused.json'\n[[endpoints]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\n{field} = 'sensitive-value'"
             );
             let error = parse_config(&input, "test.toml").unwrap_err().to_string();
             assert!(error.contains("invalid TOML config"), "{error}");
@@ -1293,7 +1293,7 @@ mod tests {
             assert!(error.contains("invalid TOML config"), "{error}");
             assert!(!error.contains("sensitive-value"));
         }
-        let input = "[credentials]\nfile = 'missing-secret-file.json'\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'";
+        let input = "[credentials]\nfile = 'missing-secret-file.json'\n[[endpoints]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'";
         assert!(
             parse_config(input, "test.toml")
                 .unwrap_err()
@@ -1309,14 +1309,14 @@ mod tests {
             compute_zone = "zone"
             node_group = "group"
             labels = { site = "example" }
-            [[targets]]
+            [[endpoints]]
             kind = "compute"
             name = "host"
             ip = "2001:db8::1"
             port = 8443
             mac = "aa:bb:cc:dd:ee:01"
             credentials_profile = "bmc"
-            [[targets]]
+            [[endpoints]]
             kind = "nvswitch"
             ip = "192.0.2.2"
             mac = "aa:bb:cc:dd:ee:02"
@@ -1328,8 +1328,8 @@ mod tests {
         let config = parse_static_config(&contents, "config.toml").unwrap();
         let actual = config.settings.resolve_from(&config.source).await.unwrap();
         assert_eq!(actual.credentials_file, expected.credentials_file);
-        assert_eq!(actual.targets.len(), expected.targets.len());
-        for (actual, expected) in actual.targets.iter().zip(&expected.targets) {
+        assert_eq!(actual.endpoints.len(), expected.endpoints.len());
+        for (actual, expected) in actual.endpoints.iter().zip(&expected.endpoints) {
             assert_eq!(actual.kind, expected.kind);
             assert_eq!(actual.name, expected.name);
             assert_eq!(actual.compute_zone, expected.compute_zone);
@@ -1358,7 +1358,7 @@ mod tests {
             }
         }
 
-        let contents = "[credentials]\nfile = 'unavailable-credentials.json'\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'";
+        let contents = "[credentials]\nfile = 'unavailable-credentials.json'\n[[endpoints]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'";
         let config = parse_static_config(contents, "config.toml").unwrap();
         let source: &dyn EndpointSource = &config.source;
         let mut first = source.discover().await.unwrap();
@@ -1391,7 +1391,7 @@ mod tests {
         );
         let _cleanup = TestFileCleanup(file.clone());
         let input = format!(
-            "[credentials]\nfile = {:?}\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\ncredentials_profile = 'bmc'",
+            "[credentials]\nfile = {:?}\n[[endpoints]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\ncredentials_profile = 'bmc'",
             file.to_str().unwrap()
         );
         let config = parse_static_config(&input, "config.toml").unwrap();
@@ -1400,10 +1400,10 @@ mod tests {
         endpoint.ip = "192.0.2.2".parse().unwrap();
         let provider = StaticEndpointSource::new(vec![endpoint.clone()]);
         let resolved = config.settings.resolve_from(&provider).await.unwrap();
-        assert_eq!(resolved.targets.len(), 1);
-        assert_eq!(resolved.targets[0].ip, endpoint.ip);
-        assert_eq!(resolved.targets[0].username, "shared");
-        assert_eq!(resolved.targets[0].password, "individual");
+        assert_eq!(resolved.endpoints.len(), 1);
+        assert_eq!(resolved.endpoints[0].ip, endpoint.ip);
+        assert_eq!(resolved.endpoints[0].username, "shared");
+        assert_eq!(resolved.endpoints[0].password, "individual");
         let duplicate = StaticEndpointSource::new(vec![endpoint.clone(), endpoint]);
         assert!(
             config
@@ -1432,7 +1432,7 @@ mod tests {
 
     fn provider_endpoint() -> Endpoint {
         Endpoint {
-            kind: TargetKind::Compute,
+            kind: EndpointKind::Compute,
             name: Some("original".into()),
             compute_zone: Some("original-zone".into()),
             node_group: Some("original-group".into()),
@@ -1446,8 +1446,8 @@ mod tests {
 
     #[tokio::test]
     async fn discover_output_normalizes_like_collection() {
-        let target = "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'\nname=' host-a '\n";
-        let contents = with_test_credentials(&format!("{target}compute_zone=' zone-a '\n"));
+        let endpoint = "[[endpoints]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'\nname=' host-a '\n";
+        let contents = with_test_credentials(&format!("{endpoint}compute_zone=' zone-a '\n"));
         let selected = parse_config_parts(&contents, "config.toml")
             .unwrap()
             .into_source()
@@ -1458,14 +1458,14 @@ mod tests {
             .resolve_from(selected.source.as_ref())
             .await
             .unwrap();
-        let target = &resolved.targets[0];
+        let endpoint = &resolved.endpoints[0];
         assert_eq!(discovered[0].name.as_deref(), Some("host-a"));
         assert_eq!(discovered[0].compute_zone.as_deref(), Some("zone-a"));
-        assert_eq!(discovered[0].name, target.name);
-        assert_eq!(discovered[0].compute_zone, target.compute_zone);
+        assert_eq!(discovered[0].name, endpoint.name);
+        assert_eq!(discovered[0].compute_zone, endpoint.compute_zone);
         // A blank value fails both paths the same way instead of only collection.
         let blank = with_test_credentials(
-            "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'\nnode_group='  '\n",
+            "[[endpoints]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'\nnode_group='  '\n",
         );
         let selected = parse_config_parts(&blank, "config.toml")
             .unwrap()
@@ -1478,7 +1478,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert_eq!(discover_error, "targets[0].node_group cannot be blank");
+        assert_eq!(discover_error, "endpoints[0].node_group cannot be blank");
         assert_eq!(collection_error, discover_error);
     }
 
@@ -1510,9 +1510,12 @@ mod tests {
             .unwrap();
         let discovered = selected.discover().await.unwrap();
         for (index, expected) in expected.into_iter().enumerate() {
-            let target = &resolved.targets[index];
+            let endpoint = &resolved.endpoints[index];
             assert_eq!(
-                (target.compute_zone.as_deref(), target.node_group.as_deref()),
+                (
+                    endpoint.compute_zone.as_deref(),
+                    endpoint.node_group.as_deref()
+                ),
                 expected
             );
             assert_eq!(
@@ -1550,10 +1553,10 @@ mod tests {
             .resolve_from(&ProviderSource(vec![existing, newly_discovered].into()))
             .await
             .unwrap();
-        assert_eq!(resolved.targets.len(), 2);
-        assert_eq!(resolved.targets[0].username, "override-user");
-        assert_eq!(resolved.targets[1].username, "fixture-user");
-        assert_eq!(resolved.targets[1].password, "fixture-password");
+        assert_eq!(resolved.endpoints.len(), 2);
+        assert_eq!(resolved.endpoints[0].username, "override-user");
+        assert_eq!(resolved.endpoints[1].username, "fixture-user");
+        assert_eq!(resolved.endpoints[1].password, "fixture-password");
     }
 
     #[tokio::test]
@@ -1570,14 +1573,14 @@ mod tests {
         let path = write_config("provider-only", &contents);
         let _cleanup = TestFileCleanup(path.clone());
         let path = path.to_str().unwrap();
-        // Shared settings load with no [[targets]]; the static tools still need them.
+        // Shared settings load with no [[endpoints]]; the static tools still need them.
         let config = parse_config_parts(&contents, path).unwrap().settings;
         assert!(config.credentials_file.as_ref().unwrap().is_absolute());
         assert!(
             load_config(path)
                 .unwrap_err()
                 .to_string()
-                .contains("no BMC targets")
+                .contains("no BMC endpoints")
         );
         let original = provider_endpoint();
         assert!(!original.labels.contains_key("oob"));
@@ -1597,10 +1600,10 @@ mod tests {
                 .get(),
             120
         );
-        let target = &resolved.targets[0];
-        assert_eq!(target.name.as_deref(), Some("new-name"));
-        assert_eq!(target.compute_zone.as_deref(), Some("new-zone"));
-        assert_eq!(target.node_group.as_deref(), Some("default-group"));
+        let endpoint = &resolved.endpoints[0];
+        assert_eq!(endpoint.name.as_deref(), Some("new-name"));
+        assert_eq!(endpoint.compute_zone.as_deref(), Some("new-zone"));
+        assert_eq!(endpoint.node_group.as_deref(), Some("default-group"));
         for (key, value) in [
             ("oob", "true"),
             ("machine_name", "new-name"),
@@ -1610,18 +1613,18 @@ mod tests {
             ("facility", "dc1"),
             ("rack", "rack-1"),
         ] {
-            assert_eq!(target.labels.get(key).map(String::as_str), Some(value));
+            assert_eq!(endpoint.labels.get(key).map(String::as_str), Some(value));
         }
         // Clearing the name on the next snapshot cannot retain a derived label.
         endpoint.name = None;
         let source = ProviderSource(vec![endpoint].into());
         let resolved = config.resolve_from(&source).await.unwrap();
-        assert!(!resolved.targets[0].labels.contains_key("machine_name"));
+        assert!(!resolved.endpoints[0].labels.contains_key("machine_name"));
         assert_eq!(original.name.as_deref(), Some("original"));
     }
 
     #[tokio::test]
-    async fn provider_label_validation_and_credential_errors_have_target_context() {
+    async fn provider_label_validation_and_credential_errors_have_endpoint_context() {
         let contents = with_test_credentials("");
         let config = parse_config_parts(&contents, "config.toml")
             .unwrap()
@@ -1650,13 +1653,13 @@ mod tests {
             let source = ProviderSource(vec![endpoint].into());
             let error = config.resolve_from(&source).await.unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
-            assert!(error.contains("targets[0].labels"), "{error}");
+            assert!(error.contains("endpoints[0].labels"), "{error}");
         }
         let mut endpoint = endpoint.clone();
         endpoint.credentials_profile = Some("missing".into());
         let source = ProviderSource(vec![endpoint].into());
         let error = config.resolve_from(&source).await.unwrap_err().to_string();
-        assert!(error.contains("targets[0]"));
+        assert!(error.contains("endpoints[0]"));
         assert!(error.contains("00:11:22:33:44:55"));
         assert!(error.contains("unknown credentials_profile"));
     }
@@ -1671,14 +1674,14 @@ mod tests {
         .settings;
         let empty = ProviderSource(Vec::new().into());
         let error = config.resolve_from(&empty).await.unwrap_err().to_string();
-        assert!(error.contains("no BMC targets"));
+        assert!(error.contains("no BMC endpoints"));
     }
 
     #[tokio::test]
     async fn provider_and_static_identity_errors_use_the_same_mac_context() {
         for profile in ["missing", "bmc"] {
             let mut contents = format!(
-                "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='{profile}'\n"
+                "[[endpoints]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='{profile}'\n"
             );
             if profile == "bmc" {
                 contents.push_str(&contents.clone());
@@ -1721,7 +1724,7 @@ mod tests {
         )
         .unwrap();
         let path = directory.join("config.toml");
-        std::fs::write(&path, "[credentials]\nfile='credentials.json'\n[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'").unwrap();
+        std::fs::write(&path, "[credentials]\nfile='credentials.json'\n[[endpoints]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'").unwrap();
         let path = path.to_str().unwrap();
         let parsed = parse_static_config(&std::fs::read_to_string(path).unwrap(), path).unwrap();
         assert!(
@@ -1737,8 +1740,8 @@ mod tests {
             load_config_async(path).await.unwrap(),
             parsed.settings.resolve_from(&provider).await.unwrap(),
         ] {
-            assert_eq!(config.targets[0].username, "user");
-            assert_eq!(config.targets[0].password, "secret");
+            assert_eq!(config.endpoints[0].username, "user");
+            assert_eq!(config.endpoints[0].password, "secret");
             assert_eq!(
                 config.credentials_file,
                 Some(directory.join("credentials.json"))
@@ -1757,7 +1760,7 @@ mod tests {
         .enumerate()
         {
             let input = format!(
-                "[credentials]\nfile='missing-precedence-credentials.json'\n[[targets]]\nip='192.0.2.1'\n{fields}"
+                "[credentials]\nfile='missing-precedence-credentials.json'\n[[endpoints]]\nip='192.0.2.1'\n{fields}"
             );
             let path = write_config(&format!("endpoint-precedence-{index}"), &input);
             let _cleanup = TestFileCleanup(path.clone());
@@ -1773,7 +1776,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nico_selection_roots_client_credential_paths_and_needs_no_static_targets_or_bmc_passwords_for_discovery()
+    async fn nico_selection_roots_client_credential_paths_and_needs_no_static_endpoints_or_bmc_passwords_for_discovery()
      {
         let directory =
             std::env::temp_dir().join(format!("fleetint-nico-config-{}", std::process::id()));
@@ -1810,7 +1813,7 @@ mod tests {
             load_config(path)
                 .unwrap_err()
                 .to_string()
-                .contains("supports static targets only")
+                .contains("supports static endpoints only")
         );
     }
 
@@ -1849,11 +1852,11 @@ mod tests {
             .resolve_from(&ProviderSource(vec![endpoint.clone()].into()))
             .await
             .unwrap();
-        assert!(resolved.targets[0].username.is_empty());
-        assert!(resolved.targets[0].password.is_empty());
-        assert!(resolved.targets[0].credentials_profile.is_none());
+        assert!(resolved.endpoints[0].username.is_empty());
+        assert!(resolved.endpoints[0].password.is_empty());
+        assert!(resolved.endpoints[0].credentials_profile.is_none());
         assert_eq!(
-            resolved.targets[0]
+            resolved.endpoints[0]
                 .labels
                 .get("environment")
                 .map(String::as_str),
@@ -1870,7 +1873,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error.starts_with(&format!("targets[0] (BMC {mac}):")),
+            error.starts_with(&format!("endpoints[0] (BMC {mac}):")),
             "{error}"
         );
         assert!(
@@ -1912,7 +1915,7 @@ mod tests {
             ),
             (
                 format!(
-                    "{NICO_PROXY_CONFIG}\n[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'"
+                    "{NICO_PROXY_CONFIG}\n[[endpoints]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'"
                 ),
                 "cannot be combined",
             ),
@@ -1928,7 +1931,7 @@ mod tests {
                 "invalid TOML",
             ),
             (
-                "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'".into(),
+                "[[endpoints]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'".into(),
                 "require [credentials].file",
             ),
             (
@@ -1948,7 +1951,7 @@ mod tests {
     #[tokio::test]
     async fn source_selection_keeps_static_default_and_rejects_ambiguous_or_unknown_config() {
         let contents = with_test_credentials(
-            "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'",
+            "[[endpoints]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'",
         );
         let path = write_config("selected-static", &contents);
         let _cleanup = TestFileCleanup(path.clone());
@@ -1957,19 +1960,19 @@ mod tests {
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].mac.to_string(), "00:11:22:33:44:55");
         let resolved = load_config_async(path.to_str().unwrap()).await.unwrap();
-        assert_eq!(resolved.targets[0].username, "admin");
+        assert_eq!(resolved.endpoints[0].username, "admin");
         let explicit_static = format!("{contents}\n[endpoint_source]\ntype='static'\n");
         std::fs::write(&path, explicit_static).unwrap();
         assert_eq!(
             load_config_async(path.to_str().unwrap())
                 .await
                 .unwrap()
-                .targets
+                .endpoints
                 .len(),
             1
         );
         let nico = NICO_PROXY_CONFIG;
-        let mixed = format!("{nico}\n[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'");
+        let mixed = format!("{nico}\n[[endpoints]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'");
         assert!(
             parse_config_parts(&mixed, "config.toml")
                 .err()

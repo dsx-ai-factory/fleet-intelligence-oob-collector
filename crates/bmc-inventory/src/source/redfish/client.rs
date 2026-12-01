@@ -26,7 +26,7 @@ use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
 use url::Url;
 
 use super::resources::collect_report_from_root;
-use crate::config::Target;
+use crate::config::ResolvedEndpoint;
 use crate::models::{LatencyMeasurement, NodeInventory};
 use crate::source::assembly::assemble;
 use crate::source::tcp_probe::{self, LatencyProbe};
@@ -100,7 +100,7 @@ impl RedfishSource {
         self.clone().with_proxy(Some(proxy), self.request_timeout)
     }
 
-    /// Measure collector-to-BMC latency after each target's Redfish
+    /// Measure collector-to-BMC latency after each endpoint's Redfish
     /// collection.
     #[must_use]
     pub fn with_latency_probe(mut self, latency_probe: LatencyProbe) -> Self {
@@ -108,17 +108,18 @@ impl RedfishSource {
         self
     }
 
-    async fn measure_latency(&self, target: &Target) -> Vec<LatencyMeasurement> {
-        let destination = SocketAddr::new(target.ip, target.port.unwrap_or(DEFAULT_REDFISH_PORT));
+    async fn measure_latency(&self, endpoint: &ResolvedEndpoint) -> Vec<LatencyMeasurement> {
+        let destination =
+            SocketAddr::new(endpoint.ip, endpoint.port.unwrap_or(DEFAULT_REDFISH_PORT));
         let config = match self.latency_probe {
             LatencyProbe::Disabled => return vec![tcp_probe::disabled(destination)],
             LatencyProbe::Intercepted => return vec![tcp_probe::intercepted(destination)],
             LatencyProbe::Enabled(config) => config,
         };
-        let Some(gate) = self.dispatcher.inventory_gate(&target.mac.to_string()) else {
+        let Some(gate) = self.dispatcher.inventory_gate(&endpoint.mac.to_string()) else {
             return vec![tcp_probe::unavailable(
                 destination,
-                format!("no dispatcher endpoint for target {:?}", target.mac),
+                format!("no dispatcher endpoint for endpoint {:?}", endpoint.mac),
             )];
         };
         // One admission covers the whole round so the probe respects per-BMC
@@ -132,9 +133,9 @@ impl RedfishSource {
         vec![measurement]
     }
 
-    async fn collect_report(&self, target: &Target) -> Result<RedfishReport, String> {
+    async fn collect_report(&self, endpoint: &ResolvedEndpoint) -> Result<RedfishReport, String> {
         let (root, bmc) = self
-            .service_root(target)
+            .service_root(endpoint)
             .await
             .map_err(|err| err.to_string())?;
         collect_report_from_root(&root, bmc.as_ref()).await
@@ -142,29 +143,29 @@ impl RedfishSource {
 
     async fn service_root(
         &self,
-        target: &Target,
+        endpoint: &ResolvedEndpoint,
     ) -> Result<(ServiceRoot<RedfishBmc>, Arc<RedfishBmc>), Box<dyn Error>> {
         let (credentials, headers) = if self.proxy_url.is_some() {
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(
                 reqwest::header::FORWARDED,
-                bmc_dispatch::proxy::forwarded_header(&target.mac.to_string())?,
+                bmc_dispatch::proxy::forwarded_header(&endpoint.mac.to_string())?,
             );
             (BmcCredentials::Anonymous, headers)
         } else {
             (
-                BmcCredentials::new(target.username.clone(), target.password.clone()),
+                BmcCredentials::new(endpoint.username.clone(), endpoint.password.clone()),
                 reqwest::header::HeaderMap::new(),
             )
         };
         let gate = self
             .dispatcher
-            .inventory_gate(&target.mac.to_string())
-            .ok_or_else(|| format!("no dispatcher endpoint for target {:?}", target.mac))?;
+            .inventory_gate(&endpoint.mac.to_string())
+            .ok_or_else(|| format!("no dispatcher endpoint for endpoint {:?}", endpoint.mac))?;
         let bmc = Arc::new(HttpBmc::with_custom_headers(
             DispatchingHttpClient::new(self.client.clone(), gate)
                 .with_proxy_url(self.proxy_url.clone()),
-            bmc_url(&target.address)?,
+            bmc_url(&endpoint.address)?,
             credentials,
             CacheSettings::with_capacity(32),
             headers,
@@ -175,16 +176,16 @@ impl RedfishSource {
 
 #[async_trait]
 impl InventorySource for RedfishSource {
-    async fn collect(&self, target: Target) -> NodeInventory {
+    async fn collect(&self, endpoint: ResolvedEndpoint) -> NodeInventory {
         let collected_at = now_rfc3339();
-        let result = self.collect_report(&target).await;
-        // Probe only targets whose Redfish collection completed.
+        let result = self.collect_report(&endpoint).await;
+        // Probe only endpoints whose Redfish collection completed.
         let latency = if result.is_ok() {
-            self.measure_latency(&target).await
+            self.measure_latency(&endpoint).await
         } else {
             Vec::new()
         };
-        assemble(target, collected_at, result, latency)
+        assemble(endpoint, collected_at, result, latency)
     }
 }
 
@@ -197,7 +198,7 @@ fn bmc_url(address: &str) -> Result<Url, Box<dyn Error>> {
     if url.scheme() == "http" {
         tracing::warn!(
             address = %url,
-            "BMC target is configured with http://; Redfish credentials and inventory will not use TLS"
+            "BMC endpoint is configured with http://; Redfish credentials and inventory will not use TLS"
         );
     }
     Ok(url)
@@ -230,8 +231,8 @@ mod tests {
         let source = RedfishSource::new(true, Duration::from_secs(5), Arc::new(test_dispatcher()))
             .expect("source")
             .with_latency_probe(LatencyProbe::Enabled(tcp_probe::TcpProbeConfig::default()));
-        let target = Target {
-            kind: crate::models::TargetKind::Compute,
+        let endpoint = ResolvedEndpoint {
+            kind: crate::models::EndpointKind::Compute,
             name: None,
             compute_zone: None,
             node_group: None,
@@ -245,9 +246,9 @@ mod tests {
             labels: Default::default(),
         };
 
-        let inventory = source.collect(target).await;
+        let inventory = source.collect(endpoint).await;
 
-        assert!(inventory.target_error.is_some());
+        assert!(inventory.endpoint_error.is_some());
         assert!(inventory.latency.is_empty());
     }
 
@@ -328,8 +329,8 @@ mod tests {
             }));
         // Plain HTTP is only injected here; production config requires HTTPS.
         source.proxy_url = Some(proxy_url);
-        let target = Target {
-            kind: crate::models::TargetKind::Compute,
+        let endpoint = ResolvedEndpoint {
+            kind: crate::models::EndpointKind::Compute,
             name: None,
             compute_zone: None,
             node_group: None,
@@ -342,19 +343,19 @@ mod tests {
             password: "must-not-send".into(),
             labels: Default::default(),
         };
-        let inventory = source.collect(target.clone()).await;
+        let inventory = source.collect(endpoint.clone()).await;
         assert!(
-            inventory.target_error.is_none(),
+            inventory.endpoint_error.is_none(),
             "{:?}",
-            inventory.target_error
+            inventory.endpoint_error
         );
         assert!(!inventory.domain_errors.is_empty());
         assert_eq!(
             inventory.latency[0].status,
             crate::models::LatencyStatus::Ok
         );
-        assert_eq!(inventory.source.mac, target.mac.to_string());
-        assert!(!dispatcher.credentials_rejected(&target.mac.to_string()));
+        assert_eq!(inventory.source.mac, endpoint.mac.to_string());
+        assert!(!dispatcher.credentials_rejected(&endpoint.mac.to_string()));
         assert!(
             requests
                 .lock()
@@ -371,7 +372,7 @@ mod tests {
             .unwrap();
         server.abort();
         // A dead proxy cannot cause a direct Redfish connection to the BMC.
-        assert!(source.collect_report(&target).await.is_err());
+        assert!(source.collect_report(&endpoint).await.is_err());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), bmc.accept())
                 .await
@@ -442,8 +443,8 @@ mod tests {
         );
         let source = RedfishSource::new(false, Duration::from_secs(5), Arc::clone(&dispatcher))
             .expect("source");
-        let target = Target {
-            kind: crate::models::TargetKind::Compute,
+        let endpoint = ResolvedEndpoint {
+            kind: crate::models::EndpointKind::Compute,
             name: None,
             compute_zone: None,
             node_group: None,
@@ -457,7 +458,7 @@ mod tests {
             labels: Default::default(),
         };
 
-        let inventory = source.collect(target.clone()).await;
+        let inventory = source.collect(endpoint.clone()).await;
         assert_eq!(
             rejected.load(Ordering::SeqCst),
             1,
@@ -478,7 +479,7 @@ mod tests {
             inventory.domain_errors
         );
 
-        source.collect(target.clone()).await;
+        source.collect(endpoint.clone()).await;
         assert_eq!(
             rejected.load(Ordering::SeqCst),
             1,
@@ -486,7 +487,7 @@ mod tests {
         );
 
         dispatcher.clear_credential_rejections();
-        source.collect(target).await;
+        source.collect(endpoint).await;
         assert_eq!(
             rejected.load(Ordering::SeqCst),
             2,
@@ -499,8 +500,8 @@ mod tests {
         let source = RedfishSource::new(true, Duration::from_secs(5), Arc::new(test_dispatcher()))
             .expect("source")
             .with_latency_probe(LatencyProbe::Disabled);
-        let target = Target {
-            kind: crate::models::TargetKind::Compute,
+        let endpoint = ResolvedEndpoint {
+            kind: crate::models::EndpointKind::Compute,
             name: None,
             compute_zone: None,
             node_group: None,
@@ -514,7 +515,7 @@ mod tests {
             labels: Default::default(),
         };
 
-        let latency = source.measure_latency(&target).await;
+        let latency = source.measure_latency(&endpoint).await;
 
         assert_eq!(latency.len(), 1);
         assert_eq!(latency[0].status, crate::models::LatencyStatus::Disabled);

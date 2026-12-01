@@ -28,14 +28,14 @@ pub struct RedfishMapper;
 
 impl AttestationMapper for RedfishMapper {
     fn map(&self, record: SourceRecord) -> NodeAttestation {
-        let target = record.target;
+        let endpoint = record.endpoint;
         match record.result {
             Ok(report) => {
                 let success = !report.evidences.is_empty();
                 NodeAttestation {
-                    bmc_mac: target.bmc_mac,
-                    target_name: target.name,
-                    bmc_address: target.address,
+                    bmc_mac: endpoint.bmc_mac,
+                    endpoint_name: endpoint.name,
+                    bmc_address: endpoint.address,
                     success,
                     error_message: if success {
                         None
@@ -51,8 +51,12 @@ impl AttestationMapper for RedfishMapper {
                 }
             }
             Err(error) => {
-                let mut node =
-                    NodeAttestation::failed(target.bmc_mac, target.name, target.address, error);
+                let mut node = NodeAttestation::failed(
+                    endpoint.bmc_mac,
+                    endpoint.name,
+                    endpoint.address,
+                    error,
+                );
                 node.nonce_refresh_timestamp = record.nonce_refresh_timestamp;
                 node
             }
@@ -82,13 +86,13 @@ fn map_component_error(error: ComponentErrorData) -> ComponentError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Target;
+    use crate::config::Endpoint;
     use crate::source::{RedfishAttestationReport, SourceRecord};
 
     #[test]
     fn maps_success_report() {
         let node = RedfishMapper.map(SourceRecord {
-            target: target(),
+            endpoint: endpoint(),
             retryable: false,
             collected_at: "2026-01-01T00:00:00Z".to_string(),
             nonce_refresh_timestamp: Some("2026-01-01T00:00:00Z".to_string()),
@@ -115,7 +119,7 @@ mod tests {
     #[test]
     fn sanitizes_component_errors_before_building_attestation_model() {
         let node = RedfishMapper.map(SourceRecord {
-            target: target(),
+            endpoint: endpoint(),
             retryable: false,
             collected_at: "2026-01-01T00:00:00Z".to_string(),
             nonce_refresh_timestamp: None,
@@ -139,7 +143,7 @@ mod tests {
     #[test]
     fn maps_error_record_as_failed_node() {
         let node = RedfishMapper.map(SourceRecord {
-            target: target(),
+            endpoint: endpoint(),
             retryable: false,
             collected_at: "2026-01-01T00:00:00Z".to_string(),
             nonce_refresh_timestamp: Some("2026-01-01T00:00:00Z".to_string()),
@@ -157,8 +161,8 @@ mod tests {
         );
     }
 
-    fn target() -> Target {
-        Target {
+    fn endpoint() -> Endpoint {
+        Endpoint {
             name: "node-a".to_string(),
             bmc_mac: "00:11:22:33:44:55".to_string(),
             address: "10.0.0.1".to_string(),

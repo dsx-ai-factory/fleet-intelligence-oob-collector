@@ -62,7 +62,7 @@ Code style follows standard Rust formatting. Run formatting and lint checks, and
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-endpoints -- -D warnings
 ```
 
 ## Running the Collector
@@ -76,7 +76,7 @@ cp credentials.example.json credentials.json
 chmod 600 config.toml credentials.json
 ```
 
-Before running inventory, edit `config.toml` with your BMC targets and set `credentials.file = "credentials.json"`. Edit `credentials.json` with your BMC credentials and matching profiles or MAC overrides. The relative credential path resolves beside `config.toml`. Keep both files private and outside commits. Then collect inventory:
+Before running inventory, edit `config.toml` with your BMC endpoints and set `credentials.file = "credentials.json"`. Edit `credentials.json` with your BMC credentials and matching profiles or MAC overrides. The relative credential path resolves beside `config.toml`. Keep both files private and outside commits. Then collect inventory:
 
 ```bash
 cargo run --locked -- inventory
@@ -96,7 +96,7 @@ The CLI reads the service key from `FLEETINT_SERVICE_KEY`, keeping it out of the
 
 ### Collector TOML
 
-In Kubernetes, the Helm chart generates this file from `inventory` values. When running from source, you write it yourself. It has the same fields as the [Helm targets](docs/configuration.md#targets), in snake_case, and follows the same rules for MACs, labels, placement, and credentials:
+In Kubernetes, the Helm chart generates this file from `inventory` values. When running from source, you write it yourself. It has the same fields as the [Helm endpoints](docs/configuration.md#endpoints), in snake_case, and follows the same rules for MACs, labels, placement, and credentials:
 
 ```toml
 compute_zone = "us-west-dc1"
@@ -106,7 +106,7 @@ labels = { site = "dc1" }
 [credentials]
 file = "credentials.json"
 
-[[targets]]
+[[endpoints]]
 kind = "compute"
 name = "node-01"
 ip = "192.0.2.10"
@@ -120,10 +120,10 @@ labels = { rack = "rack-12" }
 | --- | --- |
 | `compute_zone`, `node_group`, `labels` | `inventory.computeZone`, `inventory.nodeGroup`, `inventory.labels` |
 | `credentials.file` | Set by the chart to the mounted Secret. A relative path is resolved from the directory containing the TOML file. |
-| `targets[].ip` | `inventory.targets[].address` |
-| `targets[].credentials_profile` | `inventory.targets[].credentialsProfile` |
-| `targets[].compute_zone`, `targets[].node_group` | `inventory.targets[].computeZone`, `inventory.targets[].nodeGroup` |
-| `targets[].kind`, `name`, `port`, `mac`, `labels` | Same names under `inventory.targets[]` |
+| `endpoints[].ip` | `inventory.endpoints[].address` |
+| `endpoints[].credentials_profile` | `inventory.endpoints[].credentialsProfile` |
+| `endpoints[].compute_zone`, `endpoints[].node_group` | `inventory.endpoints[].computeZone`, `inventory.endpoints[].nodeGroup` |
+| `endpoints[].kind`, `name`, `port`, `mac`, `labels` | Same names under `inventory.endpoints[]` |
 
 Unlike Helm, the TOML file accepts a MAC with mixed separators. The collector reports MACs as uppercase with colons and doesn't rewrite the file.
 
@@ -145,7 +145,7 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | Option | Default | Description |
 | --- | --- | --- |
 | `--config` | `config.toml` | Path to the collector TOML file. |
-| `--target-concurrency` | `64` | Number of BMCs collected at the same time. |
+| `--endpoint-concurrency` | `64` | Number of BMCs collected at the same time. |
 | `--bmc-max-in-flight` | `2` | Maximum simultaneous Redfish requests to one BMC. |
 | `--bmc-requests-per-second` | `10` | Maximum request rate to one BMC. |
 | `--bmc-burst` | `10` | Requests allowed in a short burst above that rate. Helm sets it equal to the request rate. |
@@ -186,21 +186,21 @@ These notes describe how the collector works internally. Read them before changi
 
 **Inventory pipeline.** Inventory flows source → model → sink. The Redfish source builds Fleet Intelligence models directly and keeps vendor-specific Redfish structures inside the source. Inventory node identity resolution is independent of attestation.
 
-**Endpoint discovery.** `endpoint_provider::EndpointSource` lists BMC endpoints for a collection cycle. Shared endpoint records, snapshots, and OAuth2 configuration live in `crates/endpoint-provider/src/models.rs`. Static and NICo adapters implement the same trait; provider-specific API data stays in its adapter. A source returns a complete, credential-free listing or an error; an unavailable source must never become an empty listing. Endpoints carry only user labels and a credential profile reference. The collector configuration in `bmc_inventory::config` applies placement defaults, validates labels, adds the generated labels, delegates static-target credential resolution to the provider, and rejects empty or duplicate-MAC listings, so every source produces the same `Target` values. `static_source::StaticEndpointConfig` owns the static endpoint schema, and `StaticEndpointSource::from_config` parses those definitions into credential-free endpoints. The collector deserializes its existing `[[targets]]` section into these provider-owned records while retaining the surrounding collector configuration and file/reload policy. The provider uses `EndpointKind`; inventory re-exports it as `TargetKind` to preserve its API. The provider owns `CredentialsConfig`, validated `CredentialStore` snapshots, profile/per-MAC precedence, file reloads, and redacted `BasicAuthCredentials`. Discovery metadata contains credential references; credential resolution is a separate provider API. Static `mac` is required during deserialization and is validated before constructing an endpoint. Resolved collector records remain in the collector, and `NicoRestConfig` contains only discovery settings. The collector parses proxy settings separately and requires the proxy for NICo collection. NICo REST lists compute BMC endpoints and uses the required BMC proxy for subsequent Redfish collection. Provider authentication, filtering, and pagination belong in each source, not in the interface. The BMC MAC remains the Fleet Intelligence identity; provider IDs are not identities.
+**Endpoint discovery.** `endpoint_provider::EndpointSource` lists BMC endpoints for a collection cycle. Shared endpoint records, snapshots, and OAuth2 configuration live in `crates/endpoint-provider/src/models.rs`. Static and NICo adapters implement the same trait; provider-specific API data stays in its adapter. A source returns a complete, credential-free listing or an error; an unavailable source must never become an empty listing. Endpoints carry only user labels and a credential profile reference. The collector configuration in `bmc_inventory::config` applies placement defaults, validates labels, adds the generated labels, delegates static-endpoint credential resolution to the provider, and rejects empty or duplicate-MAC listings, so every source produces the same `ResolvedEndpoint` values. `static_source::StaticEndpointConfig` owns the static endpoint schema, and `StaticEndpointSource::from_config` parses those definitions into credential-free endpoints. The collector deserializes its existing `[[endpoints]]` section into these provider-owned records while retaining the surrounding collector configuration and file/reload policy. The provider and inventory use the shared `EndpointKind`. The provider owns `CredentialsConfig`, validated `CredentialStore` snapshots, profile/per-MAC precedence, file reloads, and redacted `BasicAuthCredentials`. Discovery metadata contains credential references; credential resolution is a separate provider API. Static `mac` is required during deserialization and is validated before constructing an endpoint. Resolved collector records remain in the collector, and `NicoRestConfig` contains only discovery settings. The collector parses proxy settings separately and requires the proxy for NICo collection. NICo REST lists compute BMC endpoints and uses the required BMC proxy for subsequent Redfish collection. Provider authentication, filtering, and pagination belong in each source, not in the interface. The BMC MAC remains the Fleet Intelligence identity; provider IDs are not identities.
 
 **NICo site scope.** Optional `endpoint_source.site_id` (Helm `endpointSource.siteId`) selects a single site: fetch its details for placement, filter every machine page by `siteId`, and reject any mismatched machine before eligibility filtering. Missing or forbidden site details fail discovery. Without an explicit site, list visible sites for placement and machines at organization scope, then reject more than one distinct machine `siteId`, listing bounded safe site IDs and directing the operator to select one site. The site check covers all listed machines, including records later skipped for invalid metadata or decommissioning. Empty usable snapshots remain errors.
 
-**NICo proxy transport.** The BMC proxy is mandatory for the NICo endpoint source and unavailable to other sources. NICo production deployments target Kubernetes through Helm; the standalone TOML example is retained for local development tests, not Linux package integration. The NICo endpoint source owns required `oauth2` and `bmc_proxy` tables. OAuth2 settings use `token_url`, `client_id_file`, `client_secret_file`, and optional `scopes`. Proxy settings use `url`, `ca_cert_file`, `client_cert_file`, and `client_key_file`; the URL must be an HTTPS origin. Static configuration requires `[credentials].file` and rejects proxy settings. NICo mode rejects top-level placement overrides, `[credentials]`, `[[targets]]`, `credentials_profile`, and `[nico_health]`; finalization supplies credential-free targets. Inventory keeps the logical BMC origin while the dispatcher rewrites every transport URL to the proxy; `HttpBmc` uses anonymous credentials and a MAC `Forwarded` header. Attestation routes GET, measurement POST, task polling, and data/certificate reads through the same mTLS policy. Proxy clients trust only the configured CA bundle, ignore environment proxies, and follow no redirects. A proxy 401 never latches or reloads local BMC credentials. TCP probes still measure the discovered BMC address through the shared dispatcher. The bundled health renderer accepts only static configuration.
+**NICo proxy transport.** The BMC proxy is mandatory for the NICo endpoint source and unavailable to other sources. NICo production deployments endpoint Kubernetes through Helm; the standalone TOML example is retained for local development tests, not Linux package integration. The NICo endpoint source owns required `oauth2` and `bmc_proxy` tables. OAuth2 settings use `token_url`, `client_id_file`, `client_secret_file`, and optional `scopes`. Proxy settings use `url`, `ca_cert_file`, `client_cert_file`, and `client_key_file`; the URL must be an HTTPS origin. Static configuration requires `[credentials].file` and rejects proxy settings. NICo mode rejects top-level placement overrides, `[credentials]`, `[[endpoints]]`, `credentials_profile`, and `[nico_health]`; finalization supplies credential-free endpoints. Inventory keeps the logical BMC origin while the dispatcher rewrites every transport URL to the proxy; `HttpBmc` uses anonymous credentials and a MAC `Forwarded` header. Attestation routes GET, measurement POST, task polling, and data/certificate reads through the same mTLS policy. Proxy clients trust only the configured CA bundle, ignore environment proxies, and follow no redirects. A proxy 401 never latches or reloads local BMC credentials. TCP probes still measure the discovered BMC address through the shared dispatcher. The bundled health renderer accepts only static configuration.
 
-**Configuration snapshot.** Each cycle loads one resolved target and credential snapshot and synchronizes the dispatcher's BMC endpoints before collecting; inventory and attestation share it. Startup validation supplies the first snapshot. For static targets, attestation gets at most one BMC credential reload per target attempt, and the retry pass reloads credentials for the targets it retries. NICo proxy targets skip BMC credential loading and reloading. Before inventory retries, the source rebuilds its proxy client from the current TLS files while retaining its dispatcher and latency probe. A TLS reload failure reports held results without using the old client.
+**Configuration snapshot.** Each cycle loads one resolved endpoint and credential snapshot and synchronizes the dispatcher's BMC endpoints before collecting; inventory and attestation share it. Startup validation supplies the first snapshot. For static endpoints, attestation gets at most one BMC credential reload per endpoint attempt, and the retry pass reloads credentials for the endpoints it retries. NICo proxy endpoints skip BMC credential loading and reloading. Before inventory retries, the source rebuilds its proxy client from the current TLS files while retaining its dispatcher and latency probe. A TLS reload failure reports held results without using the old client.
 
-**Upload queue.** Completed inventories pass through a bounded channel holding at most twice the target concurrency. Inventory item results are matched to submissions by position. Attestation results are matched by normalized BMC MAC, regardless of response order or MAC formatting. A missing or duplicate result leaves only that target unconfirmed, and an unreadable response leaves its batch unconfirmed. Unexpected rows are reported separately, and accepted items are never retried because another item failed. Attestation finishes collection before uploading, which keeps nonce-driven JWT rotation and the authentication retry deterministic. Attestation upload batches are bounded by the target concurrency. Targets that fail as a whole are held for a retry pass about five minutes after the first pass, and only their final results are uploaded; on shutdown, held inventory is uploaded as it was and attestation is not uploaded. A probe round uses one inventory dispatcher admission, and an interception check against an unroutable address runs once per inventory phase.
+**Upload queue.** Completed inventories pass through a bounded channel holding at most twice the endpoint concurrency. Inventory item results are matched to submissions by position. Attestation results are matched by normalized BMC MAC, regardless of response order or MAC formatting. A missing or duplicate result leaves only that endpoint unconfirmed, and an unreadable response leaves its batch unconfirmed. Unexpected rows are reported separately, and accepted items are never retried because another item failed. Attestation finishes collection before uploading, which keeps nonce-driven JWT rotation and the authentication retry deterministic. Attestation upload batches are bounded by the endpoint concurrency. ResolvedEndpoints that fail as a whole are held for a retry pass about five minutes after the first pass, and only their final results are uploaded; on shutdown, held inventory is uploaded as it was and attestation is not uploaded. A probe round uses one inventory dispatcher admission, and an interception check against an unroutable address runs once per inventory phase.
 
 **Backend transport.** Enrollment, inventory, nonce, and attestation requests share `backend-client`. The session owns the enrollment credentials, the current JWT, and the enrollment HTTP client, and re-enrollment reuses that client. Only a typed HTTP `401` counts as a JWT rejection; a `403`, or an error message that merely contains `401`, does not trigger re-enrollment. Backend requests default to a 30-second timeout with a connect timeout of at most 10 seconds; nonce and attestation requests use `--timeout-seconds`. Enrollment and inventory follow redirects; nonce and attestation requests don't. Enrollment and inventory paths extend the configured base path, while attestation paths replace it, so the backend URL should be an API origin. CLI help shows the service key environment variable's name, never its value.
 
 **Sanitized types.** Product-model URI and error fields use transparent sanitized string types with private inner values, so every public construction path applies the same sanitization, including callers that build models without the Redfish source. They serialize as plain strings. Absolute and scheme-relative references keep only their path and fragment; relative paths stay relative with the query removed.
 
-**Helm rollout.** Helm generates only the collector TOML. ConfigMap checksum annotations restart the collector and NICo when targets change, and NICo's init container regenerates its configuration with `render-nico-config` into a pod-local `emptyDir` volume.
+**Helm rollout.** Helm generates only the collector TOML. ConfigMap checksum annotations restart the collector and NICo when endpoints change, and NICo's init container regenerates its configuration with `render-nico-config` into a pod-local `emptyDir` volume.
 
 ## Pull Requests
 
@@ -223,10 +223,10 @@ Use the same format for commit subjects and pull request titles:
 - Allowed types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `chore`, `revert`.
 - Scope is optional and lowercase, for example `cli`, `inventory`, or `deps`.
 - Write a concise, imperative description, for example `fix(inventory): handle missing chassis`.
-- For breaking changes, add `!` after the type/scope, for example `feat(cli)!: require a target file`, and explain the impact and required operator actions in the PR body.
+- For breaking changes, add `!` after the type/scope, for example `feat(cli)!: require a endpoint file`, and explain the impact and required operator actions in the PR body.
 - Sign off every commit with `git commit -s`, using your real name and a valid email address, to comply with the DCO.
 - Name branches `<type>/<short-dash-separated-name>`, for example `fix/missing-chassis` or `docs/configuration-guide`. Use one of the allowed types above.
-- Target `main` unless maintainers specify a release branch.
+- ResolvedEndpoint `main` unless maintainers specify a release branch.
 
 PR descriptions must explain the behavior change, link related GitHub issues (use `Closes #123` when appropriate), report validation and remaining limitations, and highlight breaking changes. Add relevant tests and documentation, follow the PR template, and ensure CI passes. PR titles describe the final user-visible result and may appear in release notes.
 
@@ -234,7 +234,7 @@ Maintainers should **squash merge** each focused PR, using the PR title as the f
 
 ### PR title validation
 
-The **Contribution conventions / PR title** GitHub Actions check validates PR titles when a PR is opened, edited, or updated. Maintainers should require this check in branch protection and configure squash merging to use the PR title as the final commit subject. Local commit-format hooks are optional; individual commit messages do not become target-branch subjects when squash merging. Contributors must sign off every commit, and maintainers must preserve those sign-offs in the final squash commit.
+The **Contribution conventions / PR title** GitHub Actions check validates PR titles when a PR is opened, edited, or updated. Maintainers should require this check in branch protection and configure squash merging to use the PR title as the final commit subject. Local commit-format hooks are optional; individual commit messages do not become endpoint-branch subjects when squash merging. Contributors must sign off every commit, and maintainers must preserve those sign-offs in the final squash commit.
 
 ## Release Process
 

@@ -1,13 +1,13 @@
 # Inventory Collection Notes
 
-This package collects inventory from BMC Redfish endpoints and exports it through table, JSON, and backend sinks. Each target produces a `NodeInventory` observation with collected resources and collection errors.
+This package collects inventory from BMC Redfish endpoints and exports it through table, JSON, and backend sinks. Each endpoint produces a `NodeInventory` observation with collected resources and collection errors.
 
-See the [architecture guide](../../docs/architecture.md) for runtime orchestration and the [configuration guide](../../docs/configuration.md) for target setup.
+See the [architecture guide](../../docs/architecture.md) for runtime orchestration and the [configuration guide](../../docs/configuration.md) for endpoint setup.
 
 ## Pipeline
 
 ```text
-Target
+ResolvedEndpoint
   -> source::RedfishSource
   -> models::NodeInventory
   -> sink::{TableSink, JsonSink, BackendSink}
@@ -15,19 +15,19 @@ Target
 
 Each observation is identified by its required configured BMC MAC in `source.mac`, formatted as uppercase colon-separated text. The collector gathers managers, systems, processors, memory modules, storage/drives, secure boot, chassis, PCIe devices, power supplies, firmware, fabrics, and switches.
 
-Before collection, `endpoint_provider::EndpointSource` discovers credential-free BMC endpoints. `StaticEndpointSource` supplies the existing TOML targets. The collector's provider-independent `config::EndpointConfig` can also load shared settings without TOML targets and resolve any `EndpointSource`; a shared finalizer applies defaults, validates labels and identities, builds derived labels, and resolves static-target credentials to produce the `Target` values consumed by the inventory pipeline. NICo targets use the required authenticated BMC proxy without a local credential profile. The runtime shares one resolved snapshot between inventory and attestation. Future API providers implement endpoint discovery without changing hardware collection or BMC identity. See the [implementation notes](../../CONTRIBUTING.md#implementation-notes) for the provider contract.
+Before collection, `endpoint_provider::EndpointSource` discovers credential-free BMC endpoints. `StaticEndpointSource` supplies the existing TOML endpoints. The collector's provider-independent `config::EndpointConfig` can also load shared settings without TOML endpoints and resolve any `EndpointSource`; a shared finalizer applies defaults, validates labels and identities, builds derived labels, and resolves static-endpoint credentials to produce the `ResolvedEndpoint` values consumed by the inventory pipeline. NICo endpoints use the required authenticated BMC proxy without a local credential profile. The runtime shares one resolved snapshot between inventory and attestation. Future API providers implement endpoint discovery without changing hardware collection or BMC identity. See the [implementation notes](../../CONTRIBUTING.md#implementation-notes) for the provider contract.
 
-A configured target name provides a display label. System hostnames come from the Redfish ComputerSystem resource.
+A configured endpoint name provides a display label. System hostnames come from the Redfish ComputerSystem resource.
 
 ## Backend Integration
 
-All observations, including collection failures, are sent to the backend. Upload failures are reported per target, and collection errors are reported separately from upload outcomes.
+All observations, including collection failures, are sent to the backend. Upload failures are reported per endpoint, and collection errors are reported separately from upload outcomes.
 
 Attestation identifies configured BMCs by MAC and needs each node's inventory to have been uploaded at least once. Attestation is attempted after the inventory phase for every configured BMC, independently of its inventory upload result.
 
 ## Partial Collection
 
-A domain failure is recorded in `domainErrors` while successfully collected data remains available. A failure that prevents collection, such as an unavailable Redfish service root, is recorded in `targetError`.
+A domain failure is recorded in `domainErrors` while successfully collected data remains available. A failure that prevents collection, such as an unavailable Redfish service root, is recorded in `endpointError`.
 
 Fabrics and switches are fetched independently. An unreadable member or malformed switch OEM data produces a scoped domain error. Missing collection `Members` is an error rather than an empty result.
 
@@ -49,15 +49,15 @@ Backend consumers use `domainErrors[].domain` and optional `resource` to decide 
 | `firmware` | `null` | Keep stored firmware data. |
 | `fabrics` or `fabrics.switches` | any | Keep the entire stored fabrics section. |
 
-On first ingest, the backend stores available partial data and its domain errors. A `targetError` records collection failure without updating stored inventory.
+On first ingest, the backend stores available partial data and its domain errors. A `endpointError` records collection failure without updating stored inventory.
 
 ## Network Latency Measurement
 
 `latency[]` reports TCP connection time to the BMC's Redfish port. Successful measurements include `minUs` and `medianUs`. Each probe round makes five attempts with 100 milliseconds between attempts and a two-second timeout per attempt; at least three must succeed to report latency values. Use the minimum to compare latency with less transient queuing noise. The probe excludes TLS, HTTP, and BMC application processing.
 
-Measurement status is `ok`, `unavailable`, `intercepted`, or `disabled`. A check at the start of each local inventory command or runtime inventory phase detects local TCP interception and skips target probes when present. Disable probing with `--disable-latency-probe` or `bmcCollector.latencyProbe.enabled: false`.
+Measurement status is `ok`, `unavailable`, `intercepted`, or `disabled`. A check at the start of each local inventory command or runtime inventory phase detects local TCP interception and skips endpoint probes when present. Disable probing with `--disable-latency-probe` or `bmcCollector.latencyProbe.enabled: false`.
 
-Targets with `targetError` are not probed. Probe failures do not populate `domainErrors` or `targetError`.
+ResolvedEndpoints with `endpointError` are not probed. Probe failures do not populate `domainErrors` or `endpointError`.
 
 ## Output Conventions
 

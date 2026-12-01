@@ -6,7 +6,7 @@ Configure the DEB/RPM installation through files under `/etc/fleetint-oob/`. The
 
 | File | Purpose | Ownership and mode |
 | --- | --- | --- |
-| `/etc/fleetint-oob/config.toml` | Shared targets, placement, credential-file path, and NICo controls | `root:fleetint-oob`, `0640` |
+| `/etc/fleetint-oob/config.toml` | Shared endpoints, placement, credential-file path, and NICo controls | `root:fleetint-oob`, `0640` |
 | `/etc/fleetint-oob/service.conf` | Backend and service key settings and service environment variables | `root:root`, `0600`; systemd reads it before starting each service |
 | `/etc/fleetint-oob/credentials/credentials.json` | Operator-created BMC credentials | `root:fleetint-oob`, `0640` |
 | `/etc/fleetint-oob/service-key` | Optional operator-created service key file | `root:fleetint-oob`, `0640` |
@@ -16,7 +16,7 @@ Keep `/etc/fleetint-oob/` and its `credentials/` directory owned by `root:fleeti
 
 Use `sudoedit` to edit root-owned files. See [rotation and ownership](credentials.md#rotation-and-ownership) for credential reload behavior and restart requirements.
 
-## Targets and placement
+## Endpoints and placement
 
 A minimal shared configuration is:
 
@@ -28,7 +28,7 @@ labels = { site = "dc1" }
 [credentials]
 file = "/etc/fleetint-oob/credentials/credentials.json"
 
-[[targets]]
+[[endpoints]]
 kind = "compute"
 name = "node-01"
 ip = "192.0.2.10"
@@ -42,22 +42,22 @@ Replace the example values before starting services. Both the collector and NICo
 | TOML field | Required | Description |
 | --- | --- | --- |
 | `credentials.file` | Yes | Path to the shared JSON credentials file. Relative paths resolve beside `config.toml`. |
-| `targets` | Yes | One or more `[[targets]]` entries. |
-| `targets[].ip` | Yes | BMC IPv4/IPv6 address, without scheme or port. The TOML name is `ip`; Helm uses `address`. |
-| `targets[].mac` | Yes | Real BMC MAC address; duplicate MACs are rejected. |
-| `targets[].credentials_profile` | Usually | Name of a credential profile. A per-MAC override can provide credentials instead. |
-| `targets[].kind` | No | `compute`, `nvswitch`, `power_shelf`, or `unknown` (default). |
-| `targets[].name` | No | Inventory display name and NICo `machine_name` label. |
-| `targets[].port` | No | Redfish port; omission uses HTTPS port 443. |
+| `endpoints` | Yes | One or more `[[endpoints]]` entries. |
+| `endpoints[].ip` | Yes | BMC IPv4/IPv6 address, without scheme or port. The TOML name is `ip`; Helm uses `address`. |
+| `endpoints[].mac` | Yes | Real BMC MAC address; duplicate MACs are rejected. |
+| `endpoints[].credentials_profile` | Usually | Name of a credential profile. A per-MAC override can provide credentials instead. |
+| `endpoints[].kind` | No | `compute`, `nvswitch`, `power_shelf`, or `unknown` (default). |
+| `endpoints[].name` | No | Inventory display name and NICo `machine_name` label. |
+| `endpoints[].port` | No | Redfish port; omission uses HTTPS port 443. |
 | `compute_zone`, `node_group` | No | Defaults for placement; use names from your Fleet Intelligence account. |
-| `targets[].compute_zone`, `targets[].node_group` | No | Override placement for one target. |
-| `labels`, `targets[].labels` | No | Shared and per-target telemetry labels; a target value overrides the shared value. |
+| `endpoints[].compute_zone`, `endpoints[].node_group` | No | Override placement for one endpoint. |
+| `labels`, `endpoints[].labels` | No | Shared and per-endpoint telemetry labels; an endpoint value overrides the shared value. |
 
-The shared rules for [target identity](configuration.md#target-identity), [placement](configuration.md#placement), and [label limits](configuration.md#labels) apply to TOML too. TOML uses snake_case field names. Keep passwords in the JSON credentials file.
+The shared rules for [endpoint identity](configuration.md#endpoint-identity), [placement](configuration.md#placement), and [label limits](configuration.md#labels) apply to TOML too. TOML uses snake_case field names. Keep passwords in the JSON credentials file.
 
 ## BMC credentials
 
-For a target with `credentials_profile = "compute"`, the credentials file can contain:
+For an endpoint with `credentials_profile = "compute"`, the credentials file can contain:
 
 ```json
 {
@@ -70,7 +70,7 @@ For a target with `credentials_profile = "compute"`, the credentials file can co
 }
 ```
 
-Use the same file for all targets, with profiles and per-MAC overrides as needed. See the shared [credentials format and resolution rules](configuration.md#bmc-credentials-file) for the full reference. NICo's generated configuration points to this file; it does not copy passwords into its TOML.
+Use the same file for all endpoints, with profiles and per-MAC overrides as needed. See the shared [credentials format and resolution rules](configuration.md#bmc-credentials-file) for the full reference. NICo's generated configuration points to this file; it does not copy passwords into its TOML.
 
 ## Fleet Intelligence connection
 
@@ -95,7 +95,7 @@ Set collector options in `/etc/fleetint-oob/service.conf`. The packaged services
 | Variable in `service.conf` | Default | Helm equivalent | Effect |
 | --- | --- | --- | --- |
 | `FLEETINT_INTERVAL_SECONDS` | `86400` | `bmcCollector.intervalSeconds` | Seconds between collection cycles. `0` is treated as one second by the CLI. |
-| `FLEETINT_TARGET_CONCURRENCY` | `64` | `bmcCollector.targetConcurrency` | Targets collected concurrently. Must be positive. |
+| `FLEETINT_ENDPOINT_CONCURRENCY` | `64` | `bmcCollector.endpointConcurrency` | endpoints collected concurrently. Must be positive. |
 | `FLEETINT_BMC_MAX_IN_FLIGHT` | `2` | `bmcCollector.redfish.maxInFlight` | Concurrent Redfish requests per BMC. Must be positive. |
 | `FLEETINT_BMC_REQUESTS_PER_SECOND` | `10` | `bmcCollector.redfish.requestsPerSecond` | Per-BMC request rate and burst capacity. Must be positive. |
 | `FLEETINT_TIMEOUT_SECONDS` | `30` | `bmcCollector.redfish.timeoutSeconds` | Redfish request timeout. Must be positive. |
@@ -108,7 +108,7 @@ Set collector options in `/etc/fleetint-oob/service.conf`. The packaged services
 Boolean settings accept `true` or `false`. Missing or empty launcher settings use their packaged defaults. Invalid values stop startup with a configuration error. For example, to reduce BMC load and enable certificate verification:
 
 ```ini
-FLEETINT_TARGET_CONCURRENCY=16
+FLEETINT_ENDPOINT_CONCURRENCY=16
 FLEETINT_BMC_MAX_IN_FLIGHT=1
 FLEETINT_BMC_REQUESTS_PER_SECOND=5
 FLEETINT_BMC_INSECURE_TLS=false
@@ -118,7 +118,7 @@ Restart the affected services as described in [apply changes](#apply-changes). H
 
 ## NICo health collection
 
-Add optional snake_case controls under `[nico_health]` in `config.toml`, before any `[[targets]]` entries. For example:
+Add optional snake_case controls under `[nico_health]` in `config.toml`, before any `[[endpoints]]` entries. For example:
 
 ```toml
 [nico_health]
@@ -168,7 +168,7 @@ Systemd reads `service.conf` before starting each service and passes its values 
 
 | Report section | Included settings |
 | --- | --- |
-| `collector.config.runtime` | Collection interval, target concurrency, per-BMC concurrency, request rate and burst capacity, timeout, BMC certificate-verification bypass, latency probes, and collector log level. |
+| `collector.config.runtime` | Collection interval, endpoint concurrency, per-BMC concurrency, request rate and burst capacity, timeout, BMC certificate-verification bypass, latency probes, and collector log level. |
 | `collector.config.nicoHealth` | Component enablement, log level, telemetry destination, and explicitly configured `[nico_health]` controls in camelCase. |
 | `collector.config.otelGateway` | Component enablement and log level. |
 
@@ -209,7 +209,7 @@ For password and service key rotation, follow [rotation and ownership](credentia
 | --- | --- |
 | Service stops with exit status `2` | Invalid settings or an unreadable service key file. Check the service log, correct the setting, and restart the affected service. |
 | Collector repeatedly fails to enroll | Service key validity and scope, backend addresses, host connectivity, proxy, and backend certificate trust. |
-| Inventory cannot read a BMC | Target address/MAC, credential profile or MAC override, and BMC certificate trust if you enabled verification. See [proxy and TLS](host-configuration.md#proxy-and-tls). |
+| Inventory cannot read a BMC | Endpoint address/MAC, credential profile or MAC override, and BMC certificate trust if you enabled verification. See [proxy and TLS](host-configuration.md#proxy-and-tls). |
 | NICo fails before starting | TOML syntax, a readable credentials file, and valid `[nico_health]` settings. |
 | Services run but telemetry is absent | BMC credentials, NICo logs, the OTLP destination, all gateway URLs, and gateway enrollment/export errors. |
 

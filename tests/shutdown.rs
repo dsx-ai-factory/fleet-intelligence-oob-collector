@@ -26,28 +26,28 @@ impl Runtime {
     }
 
     fn start_with_interval(backend_port: u16, bmc_port: u16, interval_seconds: u64) -> Self {
-        Self::start_with_targets(backend_port, bmc_port, interval_seconds, 1, 1)
+        Self::start_with_endpoints(backend_port, bmc_port, interval_seconds, 1, 1)
     }
 
-    fn start_with_targets(
+    fn start_with_endpoints(
         backend_port: u16,
         bmc_port: u16,
         interval_seconds: u64,
-        target_count: usize,
+        endpoint_count: usize,
         concurrency: usize,
     ) -> Self {
-        // Upload failed targets in the same pass instead of retrying them later.
+        // Upload failed endpoints in the same pass instead of retrying them later.
         Self::launch(
             backend_port,
             bmc_port,
             interval_seconds,
-            target_count,
+            endpoint_count,
             concurrency,
             0,
         )
     }
 
-    fn start_with_target_retry(backend_port: u16, bmc_port: u16, delay_seconds: u64) -> Self {
+    fn start_with_endpoint_retry(backend_port: u16, bmc_port: u16, delay_seconds: u64) -> Self {
         Self::launch(backend_port, bmc_port, 86400, 1, 1, delay_seconds)
     }
 
@@ -55,9 +55,9 @@ impl Runtime {
         backend_port: u16,
         bmc_port: u16,
         interval_seconds: u64,
-        target_count: usize,
+        endpoint_count: usize,
         concurrency: usize,
-        target_retry_delay_seconds: u64,
+        endpoint_retry_delay_seconds: u64,
     ) -> Self {
         let config = std::env::temp_dir().join(format!(
             "fleetint-shutdown-{}-{}.toml",
@@ -70,13 +70,13 @@ impl Runtime {
             r#"{"profiles":{"bmc":{"username":"example-user","password":"example-password"}}}"#,
         )
         .expect("write test credentials");
-        let targets = (1..=target_count).map(|index| format!(
-            "[[targets]]\nip = \"127.0.0.1\"\nport = {bmc_port}\nmac = \"02:00:00:00:00:{index:02X}\"\ncredentials_profile = \"bmc\"\n"
+        let endpoints = (1..=endpoint_count).map(|index| format!(
+            "[[endpoints]]\nip = \"127.0.0.1\"\nport = {bmc_port}\nmac = \"02:00:00:00:00:{index:02X}\"\ncredentials_profile = \"bmc\"\n"
         )).collect::<String>();
         std::fs::write(
             &config,
             format!(
-                "[credentials]\nfile = {:?}\n{targets}",
+                "[credentials]\nfile = {:?}\n{endpoints}",
                 credentials.to_str().unwrap()
             ),
         )
@@ -86,15 +86,15 @@ impl Runtime {
             .arg(&config)
             .args([
                 "--disable-latency-probe",
-                "--target-concurrency",
+                "--endpoint-concurrency",
                 &concurrency.to_string(),
                 "--timeout-seconds",
                 "30",
             ])
             .args(["--interval-seconds", &interval_seconds.to_string()])
             .args([
-                "--target-retry-delay-seconds",
-                &target_retry_delay_seconds.to_string(),
+                "--endpoint-retry-delay-seconds",
+                &endpoint_retry_delay_seconds.to_string(),
             ])
             .env(
                 "FLEETINT_BACKEND_URL",
@@ -252,7 +252,7 @@ async fn startup_and_collection_failure_are_visible_before_retry_and_upload() {
     let bmc_port = unavailable.local_addr().unwrap().port();
     drop(unavailable);
     let mut runtime =
-        Runtime::start_with_target_retry(backend.local_addr().unwrap().port(), bmc_port, 300);
+        Runtime::start_with_endpoint_retry(backend.local_addr().unwrap().port(), bmc_port, 300);
     let mut stderr = BufReader::new(runtime.child.stderr.take().unwrap());
     let (mut enrollment, _) = accept_request(&backend).await;
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
@@ -262,7 +262,7 @@ async fn startup_and_collection_failure_are_visible_before_retry_and_upload() {
             let mut line = String::new();
             assert!(stderr.read_line(&mut line).await.unwrap() > 0, "{logs}");
             logs.push_str(&line);
-            if line.contains("retrying failed inventory targets after a delay") {
+            if line.contains("retrying failed inventory endpoints after a delay") {
                 break;
             }
         }
@@ -276,8 +276,8 @@ async fn startup_and_collection_failure_are_visible_before_retry_and_upload() {
         "backend enrollment started",
         "backend enrollment succeeded",
         "inventory collection started",
-        "inventory target collection failed",
-        "retrying failed inventory targets after a delay",
+        "inventory endpoint collection failed",
+        "retrying failed inventory endpoints after a delay",
     ]
     .map(|milestone| {
         let matches = lines
@@ -309,7 +309,7 @@ async fn startup_and_collection_failure_are_visible_before_retry_and_upload() {
     );
     let failure = logs
         .lines()
-        .find(|line| line.contains("inventory target collection failed"))
+        .find(|line| line.contains("inventory endpoint collection failed"))
         .unwrap();
     assert!(failure.contains("bmc_mac=02:00:00:00:00:01"), "{logs}");
     assert!(
@@ -375,18 +375,18 @@ async fn sigint_stops_during_pending_redfish_collection() {
 }
 
 #[tokio::test]
-async fn sigterm_during_target_retry_uploads_held_failure_before_exiting() {
+async fn sigterm_during_endpoint_retry_uploads_held_failure_before_exiting() {
     let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
-    // A BMC that drops every connection, so its target fails transiently.
+    // A BMC that drops every connection, so its endpoint fails transiently.
     let bmc = TcpListener::bind("127.0.0.1:0").await.expect("mock BMC");
-    let mut runtime = Runtime::start_with_target_retry(
+    let mut runtime = Runtime::start_with_endpoint_retry(
         backend.local_addr().unwrap().port(),
         bmc.local_addr().unwrap().port(),
         300,
     );
     let (mut enrollment, _) = accept_request(&backend).await;
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
-    // The first request and its two retries; the failed target is then held
+    // The first request and its two retries; the failed endpoint is then held
     // back while the collector waits to retry it.
     for _ in 0..3 {
         let (connection, _) = timeout(Duration::from_secs(10), bmc.accept())
@@ -399,7 +399,7 @@ async fn sigterm_during_target_retry_uploads_held_failure_before_exiting() {
         timeout(Duration::from_millis(500), backend.accept())
             .await
             .is_err(),
-        "a transiently failed target is held back for a retry, not uploaded"
+        "a transiently failed endpoint is held back for a retry, not uploaded"
     );
 
     runtime.signal("-TERM").await;
@@ -423,7 +423,7 @@ async fn sigterm_during_attestation_retry_pass_exits_promptly() {
     let bmc_port = unavailable.local_addr().unwrap().port();
     drop(unavailable);
     let mut runtime =
-        Runtime::start_with_target_retry(backend.local_addr().unwrap().port(), bmc_port, 1);
+        Runtime::start_with_endpoint_retry(backend.local_addr().unwrap().port(), bmc_port, 1);
     let (mut enrollment, _) = accept_request(&backend).await;
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
     // Request retries make each pass take a few seconds.
@@ -451,7 +451,7 @@ async fn nonce_unauthorized_in_attestation_retry_pass_reenrolls_before_collectin
     let bmc_port = unavailable.local_addr().unwrap().port();
     drop(unavailable);
     let mut runtime =
-        Runtime::start_with_target_retry(backend.local_addr().unwrap().port(), bmc_port, 1);
+        Runtime::start_with_endpoint_retry(backend.local_addr().unwrap().port(), bmc_port, 1);
     let (mut enrollment, _) = accept_request(&backend).await;
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
     // Request retries make each pass take a few seconds.
@@ -519,7 +519,7 @@ async fn complete_attestation(backend: &TcpListener, mac: &str, upload_status: &
 }
 
 #[tokio::test]
-async fn cycle_uses_one_target_and_credential_snapshot_without_inventory_uuid() {
+async fn cycle_uses_one_endpoint_and_credential_snapshot_without_inventory_uuid() {
     let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
     let unavailable = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
     let bmc_port = unavailable.local_addr().unwrap().port();
@@ -529,7 +529,7 @@ async fn cycle_uses_one_target_and_credential_snapshot_without_inventory_uuid() 
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
     let (mut inventory, request) = accept_request(&backend).await;
     assert!(request.starts_with("PUT /v1/agent/oob_nodes "));
-    // Rotate targets while the inventory upload is pending, then remove the
+    // Rotate endpoints while the inventory upload is pending, then remove the
     // credential file. Attestation must use the snapshot already registered
     // with the dispatcher, rather than reload either file mid-cycle.
     let config = std::fs::read_to_string(&runtime.config).unwrap();
@@ -583,7 +583,7 @@ async fn inventory_reenrollment_failure_does_not_skip_attestation_for_existing_s
 }
 
 #[tokio::test]
-async fn next_cycle_reloads_targets_and_dispatcher_membership() {
+async fn next_cycle_reloads_endpoints_and_dispatcher_membership() {
     let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
     let unavailable = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
     let bmc_port = unavailable.local_addr().unwrap().port();
@@ -636,12 +636,12 @@ async fn rejected_attestation_item_is_not_logged_as_successful_sync() {
         .await
         .unwrap();
     assert!(
-        logs.contains("attestation target export rejected"),
+        logs.contains("attestation endpoint export rejected"),
         "{logs}"
     );
     for message in [
-        "attestation target collection failed",
-        "attestation target export rejected",
+        "attestation endpoint collection failed",
+        "attestation endpoint export rejected",
     ] {
         let line = logs
             .lines()
@@ -656,7 +656,7 @@ async fn rejected_attestation_item_is_not_logged_as_successful_sync() {
     }
     let rejection = logs
         .lines()
-        .find(|line| line.contains("attestation target export rejected"))
+        .find(|line| line.contains("attestation endpoint export rejected"))
         .unwrap();
     assert!(
         rejection.contains("reason=\"invalid evidence at [URL_REDACTED]\""),
@@ -675,13 +675,13 @@ async fn rejected_attestation_item_is_not_logged_as_successful_sync() {
 }
 
 #[tokio::test]
-async fn partial_uploads_report_each_target_and_continue_later_batches() {
+async fn partial_uploads_report_each_endpoint_and_continue_later_batches() {
     for malformed in [false, true] {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bmc_port = unavailable.local_addr().unwrap().port();
         drop(unavailable);
-        let mut runtime = Runtime::start_with_targets(
+        let mut runtime = Runtime::start_with_endpoints(
             backend.local_addr().unwrap().port(),
             bmc_port,
             86400,
@@ -762,7 +762,7 @@ async fn partial_uploads_report_each_target_and_continue_later_batches() {
         runtime.signal("-TERM").await;
         runtime.expect_clean_exit().await;
         assert!(
-            !logs.contains("attestation target export accepted"),
+            !logs.contains("attestation endpoint export accepted"),
             "{logs}"
         );
         let summary = logs
@@ -796,7 +796,7 @@ async fn partial_uploads_report_each_target_and_continue_later_batches() {
                 "{summary}"
             );
             assert!(
-                logs.contains("attestation target export rejected"),
+                logs.contains("attestation endpoint export rejected"),
                 "{logs}"
             );
         }
@@ -804,14 +804,14 @@ async fn partial_uploads_report_each_target_and_continue_later_batches() {
 }
 
 #[tokio::test]
-async fn nonce_errors_skip_uploads_and_targets_are_retried_next_cycle() {
+async fn nonce_errors_skip_uploads_and_endpoints_are_retried_next_cycle() {
     for all_skipped in [false, true] {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bmc_port = unavailable.local_addr().unwrap().port();
         drop(unavailable);
         let mut runtime =
-            Runtime::start_with_targets(backend.local_addr().unwrap().port(), bmc_port, 1, 6, 6);
+            Runtime::start_with_endpoints(backend.local_addr().unwrap().port(), bmc_port, 1, 6, 6);
         let (mut enrollment, _) = accept_request(&backend).await;
         reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
         let inventory_ok = format!(r#"{{"results":[{}]}}"#, [r#"{"status":"OK"}"#; 6].join(","));
@@ -888,7 +888,7 @@ async fn nonce_errors_skip_uploads_and_targets_are_retried_next_cycle() {
             .unwrap();
         let summary = logs
             .lines()
-            .find(|line| line.contains("attestation backend sync completed with skipped targets"))
+            .find(|line| line.contains("attestation backend sync completed with skipped endpoints"))
             .expect(&logs);
         assert!(
             summary.contains(if all_skipped {
@@ -902,13 +902,13 @@ async fn nonce_errors_skip_uploads_and_targets_are_retried_next_cycle() {
 }
 
 #[tokio::test]
-async fn nonce_unauthorized_reenrolls_once_for_multiple_targets() {
+async fn nonce_unauthorized_reenrolls_once_for_multiple_endpoints() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bmc_port = unavailable.local_addr().unwrap().port();
     drop(unavailable);
     let mut runtime =
-        Runtime::start_with_targets(backend.local_addr().unwrap().port(), bmc_port, 86400, 3, 3);
+        Runtime::start_with_endpoints(backend.local_addr().unwrap().port(), bmc_port, 86400, 3, 3);
     let (mut enrollment, _) = accept_request(&backend).await;
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
     let (mut inventory, _) = accept_request(&backend).await;
@@ -917,7 +917,7 @@ async fn nonce_unauthorized_reenrolls_once_for_multiple_targets() {
         r#"{"results":[{"status":"OK"},{"status":"OK"},{"status":"OK"}]}"#,
     )
     .await;
-    // Permit either early auth-failure cancellation or collection of all targets.
+    // Permit either early auth-failure cancellation or collection of all endpoints.
     let mut reenrollment = loop {
         let (mut stream, request) = accept_request(&backend).await;
         if request.starts_with("POST /v1/agent/enroll ") {

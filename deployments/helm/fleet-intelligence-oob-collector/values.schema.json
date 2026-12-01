@@ -77,9 +77,9 @@
     "inventory": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["targets", "computeZone", "nodeGroup", "labels"],
+      "required": ["endpoints", "computeZone", "nodeGroup", "labels"],
       "properties": {
-        "targets": {
+        "endpoints": {
           "type": "array",
           "minItems": 0,
           "items": {
@@ -162,7 +162,7 @@
         "podAnnotations",
         "logLevel",
         "intervalSeconds",
-        "targetConcurrency",
+        "endpointConcurrency",
         "redfish",
         "latencyProbe"
       ],
@@ -176,7 +176,7 @@
         "podAnnotations": {"$ref": "#/definitions/podAnnotations"},
         "logLevel": {"type": "string", "enum": ["trace", "debug", "info", "warn", "error", "off"]},
         "intervalSeconds": {"type": "integer", "minimum": 1, "maximum": 2147483647},
-        "targetConcurrency": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "endpointConcurrency": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "redfish": {
           "type": "object",
           "additionalProperties": false,

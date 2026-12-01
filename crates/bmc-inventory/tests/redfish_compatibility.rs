@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bmc_dispatch::{Dispatcher, DispatcherConfig, DispatchingHttpClient};
-use bmc_inventory::config::Target;
-use bmc_inventory::models::{NodeInventory, TargetKind};
+use bmc_inventory::config::ResolvedEndpoint;
+use bmc_inventory::models::{EndpointKind, NodeInventory};
 use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource};
 use nv_redfish::bmc_http::{BmcCredentials, HttpClient};
 use nv_redfish::core::{BmcError, BmcErrorClass, NoRepair};
@@ -18,7 +18,7 @@ const MAC: &str = "00:11:22:33:44:55";
 
 /// Synthetic Redfish responses served through the collector's real HTTP path.
 struct Fixture {
-    target: Target,
+    endpoint: ResolvedEndpoint,
     requests: Arc<Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -98,8 +98,8 @@ impl Fixture {
             }
         });
         Self {
-            target: Target {
-                kind: TargetKind::Compute,
+            endpoint: ResolvedEndpoint {
+                kind: EndpointKind::Compute,
                 name: None,
                 compute_zone: None,
                 node_group: None,
@@ -137,7 +137,7 @@ impl Fixture {
         RedfishSource::new(false, Duration::from_secs(5), self.dispatcher())
             .unwrap()
             .with_latency_probe(LatencyProbe::Disabled)
-            .collect(self.target.clone())
+            .collect(self.endpoint.clone())
             .await
     }
 }
@@ -174,9 +174,9 @@ async fn invalid_chassis_uuids_preserve_inventory_on_affected_platforms() {
         let fixture = Fixture::new(root, chassis, BTreeMap::new()).await;
         let inventory = fixture.collect().await;
         assert!(
-            inventory.target_error.is_none(),
+            inventory.endpoint_error.is_none(),
             "{vendor}: {:?}",
-            inventory.target_error
+            inventory.endpoint_error
         );
         assert!(
             inventory.domain_errors.is_empty(),
@@ -202,7 +202,7 @@ async fn gb300_inventory_avoids_advertised_but_broken_expand() {
         });
         let fixture = Fixture::new(root, chassis(), BTreeMap::new()).await;
         let inventory = fixture.collect().await;
-        assert!(inventory.target_error.is_none());
+        assert!(inventory.endpoint_error.is_none());
         assert!(
             inventory.domain_errors.is_empty(),
             "{:?}",
@@ -243,7 +243,7 @@ async fn liteon_power_supply_repairs_preserve_state_and_inventory() {
             })),
         ])).await;
         let inventory = fixture.collect().await;
-        assert!(inventory.target_error.is_none());
+        assert!(inventory.endpoint_error.is_none());
         assert!(
             inventory.domain_errors.is_empty(),
             "{:?}",
@@ -280,7 +280,7 @@ async fn dispatched_errors_preserve_decode_failures_and_response_bodies() {
         dispatcher.inventory_gate(MAC).unwrap(),
     );
     let credentials = BmcCredentials::new("fixture".into(), "fixture".into());
-    let url = format!("{}/redfish/v1", fixture.target.address)
+    let url = format!("{}/redfish/v1", fixture.endpoint.address)
         .parse()
         .unwrap();
     let error = client
@@ -290,7 +290,7 @@ async fn dispatched_errors_preserve_decode_failures_and_response_bodies() {
     assert_eq!(error.error_class(), BmcErrorClass::ResponseParse);
     assert!(error.into_decode_error().is_ok());
 
-    let url = format!("{}/unavailable", fixture.target.address)
+    let url = format!("{}/unavailable", fixture.endpoint.address)
         .parse()
         .unwrap();
     let error = client

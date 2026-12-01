@@ -50,23 +50,23 @@ pub struct NonceData {
 }
 
 pub struct SourceRecord {
-    pub target: crate::config::Target,
+    pub endpoint: crate::config::Endpoint,
     pub collected_at: String,
     pub nonce_refresh_timestamp: Option<String>,
     pub result: Result<RedfishAttestationReport, String>,
     /// The failure was a credential rejection or a transient error, so the
-    /// target is worth another attempt later in the cycle.
+    /// endpoint is worth another attempt later in the cycle.
     pub retryable: bool,
 }
 
 impl SourceRecord {
     pub fn failed(
-        target: crate::config::Target,
+        endpoint: crate::config::Endpoint,
         nonce_refresh_timestamp: Option<String>,
         error: impl Into<String>,
     ) -> Self {
         Self {
-            target,
+            endpoint,
             collected_at: now_rfc3339(),
             nonce_refresh_timestamp,
             result: Err(error.into()),
@@ -101,7 +101,7 @@ pub struct ComponentErrorData {
 #[derive(Clone, Debug)]
 struct ComponentCandidate {
     id: String,
-    action_target: String,
+    action_endpoint: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -110,12 +110,12 @@ struct GpuContext {
     vbios_version: Option<String>,
 }
 
-/// Resolves current credentials for a target whose identity and endpoint stay fixed.
+/// Resolves current credentials for a endpoint whose identity and endpoint stay fixed.
 pub type CredentialReloader<'a> =
-    dyn Fn(&crate::config::Target) -> Result<(String, String), Box<dyn Error>> + Send + Sync + 'a;
+    dyn Fn(&crate::config::Endpoint) -> Result<(String, String), Box<dyn Error>> + Send + Sync + 'a;
 
 struct BmcSession<'a> {
-    target: crate::config::Target,
+    endpoint: crate::config::Endpoint,
     base_url: Url,
     gate: RequestGate,
     reload_credentials: &'a CredentialReloader<'a>,
@@ -142,12 +142,14 @@ impl BmcSession<'_> {
                 bmc_dispatch::BmcCredentials::Anonymous
             } else {
                 bmc_dispatch::BmcCredentials::new(
-                    self.target.username.clone(),
-                    self.target.password.clone(),
+                    self.endpoint.username.clone(),
+                    self.endpoint.password.clone(),
                 )
             };
             let forwarded = if self.proxy {
-                Some(bmc_dispatch::proxy::forwarded_header(&self.target.bmc_mac)?)
+                Some(bmc_dispatch::proxy::forwarded_header(
+                    &self.endpoint.bmc_mac,
+                )?)
             } else {
                 None
             };
@@ -155,7 +157,7 @@ impl BmcSession<'_> {
                 let request = match &forwarded {
                     Some(header) => request().header(reqwest::header::FORWARDED, header.clone()),
                     None => {
-                        request().basic_auth(&self.target.username, Some(&self.target.password))
+                        request().basic_auth(&self.endpoint.username, Some(&self.endpoint.password))
                     }
                 };
                 request.send().await?.error_for_status()?.json::<T>().await
@@ -194,11 +196,11 @@ impl BmcSession<'_> {
             // Only credentials can change here. Retry this request with the same
             // nonce, retaining measurements already collected for other components.
             // Unchanged credentials stay rejected, so the retry fails locally.
-            let (username, password) = (self.reload_credentials)(&self.target)
+            let (username, password) = (self.reload_credentials)(&self.endpoint)
                 .map_err(|_| "failed to reload BMC credentials")?;
-            self.target.username = username;
-            self.target.password = password;
-            tracing::info!(bmc_mac = %self.target.bmc_mac, "BMC credentials reloaded; retrying authentication once");
+            self.endpoint.username = username;
+            self.endpoint.password = password;
+            tracing::info!(bmc_mac = %self.endpoint.bmc_mac, "BMC credentials reloaded; retrying authentication once");
         }
     }
 }
@@ -250,7 +252,7 @@ impl RedfishAttestationSource {
 
     pub async fn collect(
         &self,
-        target: crate::config::Target,
+        endpoint: crate::config::Endpoint,
         nonce: NonceData,
         request: MeasurementRequest,
         gate: RequestGate,
@@ -259,7 +261,7 @@ impl RedfishAttestationSource {
         let collected_at = now_rfc3339();
         let nonce_refresh_timestamp = nonce.nonce_refresh_timestamp.clone();
         let (result, retryable) = match self
-            .collect_report(&target, &nonce, &request, gate, reload_credentials)
+            .collect_report(&endpoint, &nonce, &request, gate, reload_credentials)
             .await
         {
             Ok((report, retryable)) => (Ok(report), retryable),
@@ -269,7 +271,7 @@ impl RedfishAttestationSource {
             }
         };
         SourceRecord {
-            target,
+            endpoint,
             collected_at,
             nonce_refresh_timestamp,
             result,
@@ -279,17 +281,17 @@ impl RedfishAttestationSource {
 
     async fn collect_report(
         &self,
-        target: &crate::config::Target,
+        endpoint: &crate::config::Endpoint,
         nonce: &NonceData,
         request: &MeasurementRequest,
         gate: RequestGate,
         reload_credentials: &CredentialReloader<'_>,
     ) -> Result<(RedfishAttestationReport, bool), Box<dyn Error>> {
         let mut session = BmcSession {
-            target: target.clone(),
+            endpoint: endpoint.clone(),
             base_url: match &self.proxy_url {
                 Some(url) => url.clone(),
-                None => bmc_url(&target.address, self.port)?,
+                None => bmc_url(&endpoint.address, self.port)?,
             },
             gate,
             reload_credentials,
@@ -370,7 +372,7 @@ impl RedfishAttestationSource {
         let task = self
             .post_json::<SpdmMeasurementBody, TaskResponse>(
                 session,
-                &component.action_target,
+                &component.action_endpoint,
                 &SpdmMeasurementBody {
                     slot_id: DEFAULT_SPDM_SLOT_ID,
                     measurement_indices: request.measurement_indices.clone(),
@@ -382,7 +384,7 @@ impl RedfishAttestationSource {
             self.wait_for_task(session, task_path).await?;
         }
 
-        let data_path = format!("{}/data", component.action_target.trim_end_matches('/'));
+        let data_path = format!("{}/data", component.action_endpoint.trim_end_matches('/'));
         let data = self
             .get_json::<SpdmMeasurementData>(session, &data_path)
             .await?;
@@ -550,7 +552,7 @@ struct ComponentActions {
 
 #[derive(Debug, Deserialize)]
 struct ComponentAction {
-    target: String,
+    endpoint: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -619,8 +621,11 @@ fn component_candidate(
     ]) {
         return None;
     }
-    let action_target = resource.actions?.spdm_get_signed_measurements?.target;
-    Some(ComponentCandidate { id, action_target })
+    let action_endpoint = resource.actions?.spdm_get_signed_measurements?.endpoint;
+    Some(ComponentCandidate {
+        id,
+        action_endpoint,
+    })
 }
 
 fn contains_gpu_irot<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> bool {
@@ -681,11 +686,11 @@ fn bmc_url(address: &str, default_port: u16) -> Result<Url, Box<dyn Error>> {
     } else {
         format!("https://{address}").parse()?
     };
-    // Reject plaintext targets up front: attestation attaches Redfish Basic Auth
+    // Reject plaintext endpoints up front: attestation attaches Redfish Basic Auth
     // credentials, which must never be sent over an unencrypted http:// connection.
     if url.scheme() != "https" {
         return Err(format!(
-            "BMC target {address:?} must use https://; plaintext http:// is not allowed because Redfish credentials would be sent in cleartext"
+            "BMC endpoint {address:?} must use https://; plaintext http:// is not allowed because Redfish credentials would be sent in cleartext"
         )
         .into());
     }
@@ -730,7 +735,7 @@ mod tests {
                 name: Some("My GPU IRoT".to_string()),
                 actions: Some(ComponentActions {
                     spdm_get_signed_measurements: Some(ComponentAction {
-                        target: "/redfish/v1/ComponentIntegrity/Custom_0/Actions/ComponentIntegrity.SPDMGetSignedMeasurements".to_string(),
+                        endpoint: "/redfish/v1/ComponentIntegrity/Custom_0/Actions/ComponentIntegrity.SPDMGetSignedMeasurements".to_string(),
                     }),
                 }),
             },
@@ -739,7 +744,7 @@ mod tests {
 
         assert_eq!(candidate.id, "Custom_0");
         assert_eq!(
-            candidate.action_target,
+            candidate.action_endpoint,
             "/redfish/v1/ComponentIntegrity/Custom_0/Actions/ComponentIntegrity.SPDMGetSignedMeasurements"
         );
     }
@@ -820,7 +825,7 @@ mod tests {
                     "GET",
                     "/redfish/v1/ComponentIntegrity/GPU0",
                     200,
-                    r##"{"Id":"GPU0","Name":"GPU IRoT","Actions":{"#ComponentIntegrity.SPDMGetSignedMeasurements":{"target":"/measurements"}}}"##,
+                    r##"{"Id":"GPU0","Name":"GPU IRoT","Actions":{"#ComponentIntegrity.SPDMGetSignedMeasurements":{"endpoint":"/measurements"}}}"##,
                 ),
                 ("POST", "/measurements", 200, r#"{"@odata.id":"/task"}"#),
                 ("GET", "/task", 200, r#"{"TaskState":"Completed"}"#),
@@ -883,7 +888,7 @@ mod tests {
         .unwrap();
         // Only the fixture injects HTTP. Production uses the HTTPS mTLS builder.
         source.proxy_url = Some(proxy_url);
-        let target = crate::config::Target {
+        let endpoint = crate::config::Endpoint {
             name: mac.into(),
             bmc_mac: mac.into(),
             address: format!("https://{}", direct.local_addr().unwrap()),
@@ -898,12 +903,12 @@ mod tests {
         let request = MeasurementRequest {
             measurement_indices: vec![255],
         };
-        let reload = |_: &crate::config::Target| -> Result<(String, String), Box<dyn Error>> {
+        let reload = |_: &crate::config::Endpoint| -> Result<(String, String), Box<dyn Error>> {
             panic!("proxy mode must never reload BMC credentials")
         };
         let first = source
             .collect(
-                target.clone(),
+                endpoint.clone(),
                 nonce.clone(),
                 request.clone(),
                 dispatcher.attestation_gate(mac).unwrap(),
@@ -917,7 +922,7 @@ mod tests {
         for _ in 0..2 {
             let failed = source
                 .collect(
-                    target.clone(),
+                    endpoint.clone(),
                     nonce.clone(),
                     request.clone(),
                     dispatcher.attestation_gate(mac).unwrap(),
@@ -931,7 +936,7 @@ mod tests {
         assert!(
             source
                 .collect(
-                    target,
+                    endpoint,
                     nonce,
                     request,
                     dispatcher.attestation_gate(mac).unwrap(),
@@ -1003,15 +1008,15 @@ mod tests {
         )
         .unwrap();
         let reload_count = AtomicUsize::new(0);
-        let reload = |target: &crate::config::Target| {
-            assert_eq!(target.bmc_mac, "00:11:22:33:44:55");
-            assert_eq!(target.address, "192.0.2.1");
-            assert_eq!(target.credentials_profile.as_deref(), Some("bmc"));
+        let reload = |endpoint: &crate::config::Endpoint| {
+            assert_eq!(endpoint.bmc_mac, "00:11:22:33:44:55");
+            assert_eq!(endpoint.address, "192.0.2.1");
+            assert_eq!(endpoint.credentials_profile.as_deref(), Some("bmc"));
             reload_count.fetch_add(1, Ordering::Relaxed);
             Ok(("rotated".into(), "new".into()))
         };
         let mut session = BmcSession {
-            target: crate::config::Target {
+            endpoint: crate::config::Endpoint {
                 name: "bmc-1".into(),
                 bmc_mac: "00:11:22:33:44:55".into(),
                 address: "192.0.2.1".into(),
@@ -1043,7 +1048,7 @@ mod tests {
                 &mut session,
                 &ComponentCandidate {
                     id: "GPU_0".into(),
-                    action_target: "/measurements".into(),
+                    action_endpoint: "/measurements".into(),
                 },
                 &NonceData {
                     nonce: "same-nonce".into(),
@@ -1104,14 +1109,14 @@ mod tests {
             )
             .unwrap();
             let count = AtomicUsize::new(0);
-            let reload = |_: &crate::config::Target| {
+            let reload = |_: &crate::config::Endpoint| {
                 count.fetch_add(1, Ordering::Relaxed);
                 reloaded
                     .map(|(username, password)| (username.into(), password.into()))
                     .ok_or_else(|| "private-credential-detail".into())
             };
             let mut session = BmcSession {
-                target: crate::config::Target {
+                endpoint: crate::config::Endpoint {
                     name: "bmc-1".into(),
                     bmc_mac: "00:11:22:33:44:55".into(),
                     address: "192.0.2.1".into(),
@@ -1222,12 +1227,12 @@ mod tests {
                 )
                 .await;
             let reloads = AtomicUsize::new(0);
-            let reload = |_: &crate::config::Target| {
+            let reload = |_: &crate::config::Endpoint| {
                 reloads.fetch_add(1, Ordering::Relaxed);
                 Ok(("user".into(), reloaded.into()))
             };
             let mut session = BmcSession {
-                target: crate::config::Target {
+                endpoint: crate::config::Endpoint {
                     name: "bmc-1".into(),
                     bmc_mac: "00:11:22:33:44:55".into(),
                     address: "192.0.2.1".into(),
@@ -1261,7 +1266,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transient_component_failures_make_the_target_retryable() {
+    async fn transient_component_failures_make_the_endpoint_retryable() {
         use tokio::io::AsyncWriteExt;
         for (status, retryable) in [(503, true), (404, false)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1275,7 +1280,7 @@ mod tests {
                     ),
                     (
                         200,
-                        r##"{"Id":"GPU_0_IRoT","Actions":{"#ComponentIntegrity.SPDMGetSignedMeasurements":{"target":"/measurements"}}}"##,
+                        r##"{"Id":"GPU_0_IRoT","Actions":{"#ComponentIntegrity.SPDMGetSignedMeasurements":{"endpoint":"/measurements"}}}"##,
                     ),
                     (status, "{}"),
                 ] {
@@ -1295,9 +1300,9 @@ mod tests {
                 ["bmc-1".into()],
             )
             .unwrap();
-            let reload = |_: &crate::config::Target| Err("unused".into());
+            let reload = |_: &crate::config::Endpoint| Err("unused".into());
             let mut session = BmcSession {
-                target: crate::config::Target {
+                endpoint: crate::config::Endpoint {
                     name: "bmc-1".into(),
                     bmc_mac: "00:11:22:33:44:55".into(),
                     address: "192.0.2.1".into(),
@@ -1379,11 +1384,11 @@ mod tests {
                 .build()
                 .expect("client");
             // The Secret still holds the rejected credentials.
-            let reload = |target: &crate::config::Target| {
-                Ok((target.username.clone(), target.password.clone()))
+            let reload = |endpoint: &crate::config::Endpoint| {
+                Ok((endpoint.username.clone(), endpoint.password.clone()))
             };
             let mut session = BmcSession {
-                target: crate::config::Target {
+                endpoint: crate::config::Endpoint {
                     name: "bmc-1".to_string(),
                     bmc_mac: "00:11:22:33:44:55".to_string(),
                     address: "127.0.0.1".to_string(),
@@ -1452,7 +1457,7 @@ mod tests {
             Duration::from_millis(5),
         )
         .expect("source");
-        let target = crate::config::Target {
+        let endpoint = crate::config::Endpoint {
             name: "bmc-1".to_string(),
             bmc_mac: "00:11:22:33:44:55".to_string(),
             address: "192.0.2.1".to_string(),
@@ -1462,7 +1467,7 @@ mod tests {
         };
         let base_url = Url::parse("https://192.0.2.1").expect("base URL");
         let mut session = BmcSession {
-            target,
+            endpoint,
             base_url,
             gate: poll_gate,
             reload_credentials: &|_| panic!("no HTTP request should start"),
