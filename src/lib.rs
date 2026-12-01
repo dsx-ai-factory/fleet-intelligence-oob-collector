@@ -206,7 +206,8 @@ fn backend_http_status(error: &(dyn Error + 'static)) -> Option<u16> {
         .map(|error| error.status())
 }
 
-async fn shutdown_signal() -> io::Result<()> {
+/// Wait for SIGINT or SIGTERM; reusable by standalone service commands.
+pub async fn shutdown_signal() -> io::Result<()> {
     #[cfg(unix)]
     {
         let mut terminate =
