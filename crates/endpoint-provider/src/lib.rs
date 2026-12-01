@@ -1,7 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! BMC endpoint discovery, source configuration, and validation.
+//! BMC endpoint discovery, source configuration, and credential resolution.
 //!
 //! A source returns a complete listing or an error. Callers must not interpret
 //! a discovery error as an empty listing or remove existing endpoints on failure.
@@ -12,10 +12,12 @@ use std::error::Error;
 
 use async_trait::async_trait;
 
+pub mod credentials;
 pub mod models;
 pub mod nico_source;
 pub mod static_source;
 
+pub use credentials::{BasicAuthCredentials, CredentialStore, CredentialsConfig};
 pub use models::{Endpoint, EndpointKind, EndpointSnapshot, OAuth2Config};
 pub use static_source::{StaticEndpointConfig, StaticEndpointSource};
 
@@ -49,7 +51,8 @@ pub type EndpointSourceError = Box<dyn Error + Send + Sync>;
 
 /// Provider-independent discovery boundary for static configuration and future
 /// API integrations. Implementations must be safe to share between Tokio tasks.
-/// Credential resolution, collection scheduling, and transport are separate.
+/// Credential resolution uses the credentials module; collection scheduling
+/// and transport remain the consumer's responsibility.
 #[async_trait]
 pub trait EndpointSource: Send + Sync {
     async fn discover(&self) -> Result<EndpointSnapshot, EndpointSourceError>;

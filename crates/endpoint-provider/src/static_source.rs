@@ -29,8 +29,7 @@ pub struct StaticEndpointConfig {
     ip: IpAddr,
     #[serde(default)]
     port: Option<u16>,
-    #[serde(default)]
-    mac: Option<String>,
+    mac: String,
     #[serde(default)]
     credentials_profile: Option<String>,
     #[serde(default)]
@@ -39,10 +38,7 @@ pub struct StaticEndpointConfig {
 
 impl StaticEndpointConfig {
     fn into_endpoint(self, context: &str) -> Result<Endpoint, Box<dyn Error>> {
-        let mac = self
-            .mac
-            .as_deref()
-            .ok_or_else(|| format!("{context}.mac is required"))?;
+        let mac = self.mac;
         if mac.trim().is_empty() {
             return Err(format!("{context}.mac cannot be blank").into());
         }
@@ -152,16 +148,20 @@ mod tests {
     }
 
     #[test]
-    fn invalid_mac_errors_identify_the_configured_endpoint() {
-        for (mac, expected) in [
-            (None, "required"),
-            (Some(" "), "blank"),
-            (Some("invalid"), "invalid"),
-        ] {
-            let mut endpoint = json!({ "ip": "192.0.2.1" });
+    fn static_config_requires_mac_during_deserialization() {
+        for mac in [None, Some(serde_json::Value::Null)] {
+            let mut endpoint = json!({"ip": "192.0.2.1"});
             if let Some(mac) = mac {
-                endpoint["mac"] = json!(mac);
+                endpoint["mac"] = mac;
             }
+            assert!(serde_json::from_value::<StaticEndpointConfig>(endpoint).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_mac_errors_identify_the_configured_endpoint() {
+        for (mac, expected) in [(" ", "blank"), ("invalid", "invalid")] {
+            let endpoint = json!({ "ip": "192.0.2.1", "mac": mac });
             let config = serde_json::from_value(json!([endpoint])).unwrap();
             let error = StaticEndpointSource::from_config(config, "endpoints")
                 .unwrap_err()

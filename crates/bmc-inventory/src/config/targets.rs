@@ -25,6 +25,7 @@ use serde::Deserialize;
 
 use super::{NicoHealthSettings, TargetKind};
 use endpoint_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
+use endpoint_provider::credentials::{CredentialStore, CredentialsConfig};
 use endpoint_provider::nico_source::{NicoRestConfig, NicoRestEndpointSource};
 use endpoint_provider::normalize_value as normalize_config_value;
 use endpoint_provider::static_source::StaticEndpointConfig;
@@ -188,7 +189,7 @@ impl EndpointConfig {
             .map_err(|error| error as Box<dyn Error>)?;
         require_endpoints(&endpoints)?;
         let credentials = match &self.credentials_file {
-            Some(file) => Some(SharedCredentials::load_async(file).await?),
+            Some(file) => Some(CredentialStore::load_async(file).await?),
             None => None,
         };
         self.resolve_endpoints(&endpoints, credentials.as_ref())
@@ -197,7 +198,7 @@ impl EndpointConfig {
     fn resolve_endpoints(
         &self,
         endpoints: &[Endpoint],
-        credentials: Option<&SharedCredentials>,
+        credentials: Option<&CredentialStore>,
     ) -> Result<CollectorConfig, Box<dyn Error>> {
         Ok(CollectorConfig {
             targets: resolve_endpoints(endpoints, credentials, &self.defaults)?,
@@ -276,12 +277,6 @@ struct NicoSourceConfig {
     bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CredentialsConfig {
-    file: PathBuf,
-}
-
 /// Load the selected source without resolving BMC credentials or contacting it.
 pub async fn load_source_config(path: &str) -> Result<SourceConfig, Box<dyn Error>> {
     let contents = tokio::fs::read_to_string(path).await?;
@@ -301,7 +296,7 @@ pub fn load_target_credentials(
     mac: &str,
     profile: Option<&str>,
 ) -> Result<(String, String), Box<dyn Error>> {
-    let credentials = SharedCredentials::load(file, Path::new("."))?;
+    let credentials = CredentialStore::load(file, Path::new("."))?;
     let resolved = credentials.resolve(mac.parse()?, profile)?;
     Ok((resolved.username, resolved.password))
 }
@@ -320,7 +315,7 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
     }
     require_static_targets(&raw, path)?;
     let parsed = prepare_config(raw, path)?;
-    let credentials = SharedCredentials::load_async(
+    let credentials = CredentialStore::load_async(
         parsed
             .settings
             .credentials_file
@@ -341,7 +336,7 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
 
 pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
     let parsed = parse_static_parts(contents, path)?;
-    let credentials = SharedCredentials::load(
+    let credentials = CredentialStore::load(
         parsed
             .settings
             .credentials_file
@@ -416,7 +411,12 @@ fn parse_raw_config(contents: &str, path: &str) -> Result<Config, Box<dyn Error>
     toml::from_str(contents).map_err(|error: toml::de::Error| {
         // Invalid input may contain secrets; never echo TOML input.
         let offset = error.span().map(|span| span.start).unwrap_or_default();
-        format!("invalid TOML config {path} at byte {offset}; expected static targets with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
+        let hint = if error.message() == "missing field `mac`" {
+            "; mac is required for every static endpoint"
+        } else {
+            ""
+        };
+        format!("invalid TOML config {path} at byte {offset}{hint}; expected static targets with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
     })
 }
 
@@ -476,7 +476,7 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     // Keep symlinks intact so atomic credential-file replacement still works.
     let credentials_file = config
         .credentials
-        .map(|credentials| std::path::absolute(config_dir.join(credentials.file)))
+        .map(|credentials| credentials.resolve_path(config_dir))
         .transpose()?;
     Ok(ParsedConfig {
         targets: config.targets,
@@ -501,7 +501,7 @@ fn require_endpoints(endpoints: &[Endpoint]) -> Result<(), Box<dyn Error>> {
 // only raw/user labels; normalized fields and derived labels exist on Target.
 fn resolve_endpoints(
     endpoints: &[Endpoint],
-    credentials: Option<&SharedCredentials>,
+    credentials: Option<&CredentialStore>,
     defaults: &EndpointDefaults,
 ) -> Result<Vec<Target>, Box<dyn Error>> {
     require_endpoints(endpoints)?;
@@ -594,102 +594,6 @@ fn validate_nico_labels(
         }
     }
     Ok(())
-}
-
-// Same JSON schema and field precedence as NICo health's static endpoint credentials.
-// No Debug implementation: credential values must never appear in diagnostics.
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct CredentialFields {
-    username: Option<String>,
-    password: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct SharedCredentials {
-    profiles: BTreeMap<String, CredentialFields>,
-    overrides: BTreeMap<String, CredentialFields>,
-}
-
-impl SharedCredentials {
-    fn load(path: &Path, config_dir: &Path) -> Result<Self, Box<dyn Error>> {
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            config_dir.join(path)
-        };
-        let content = std::fs::read_to_string(&path).map_err(|error| {
-            format!(
-                "failed to read credentials.file {}: {error}",
-                path.display()
-            )
-        })?;
-        Self::parse(&content, &path)
-    }
-
-    async fn load_async(path: &Path) -> Result<Self, Box<dyn Error>> {
-        let content = tokio::fs::read_to_string(path).await.map_err(|error| {
-            format!(
-                "failed to read credentials.file {}: {error}",
-                path.display()
-            )
-        })?;
-        Self::parse(&content, path)
-    }
-
-    fn parse(content: &str, path: &Path) -> Result<Self, Box<dyn Error>> {
-        let mut credentials: Self = serde_json::from_str(content).map_err(|error| {
-            // serde errors can contain secrets (for example, an invalid field type).
-            format!(
-                "invalid credentials JSON {} at line {}, column {}",
-                path.display(),
-                error.line(),
-                error.column()
-            )
-        })?;
-        let mut normalized = BTreeMap::new();
-        for (key, fields) in credentials.overrides {
-            let mac = key
-                .parse::<MacAddress>()
-                .map_err(|_| "invalid MAC key in credentials.file overrides")?;
-            if normalized.insert(mac.to_string(), fields).is_some() {
-                return Err("duplicate MAC key in credentials.file overrides".into());
-            }
-        }
-        credentials.overrides = normalized;
-        Ok(credentials)
-    }
-
-    fn resolve(
-        &self,
-        mac: MacAddress,
-        profile: Option<&str>,
-    ) -> Result<ResolvedCredentials, Box<dyn Error>> {
-        let profile = profile
-            .map(|name| {
-                self.profiles
-                    .get(name)
-                    .ok_or_else(|| format!("unknown credentials_profile {name:?}"))
-            })
-            .transpose()?;
-        let entry = self.overrides.get(&mac.to_string());
-        let username = entry
-            .and_then(|fields| fields.username.clone())
-            .or_else(|| profile.and_then(|fields| fields.username.clone()))
-            .ok_or_else(|| format!("no username configured for BMC {mac}"))?;
-        let password = entry
-            .and_then(|fields| fields.password.clone())
-            .or_else(|| profile.and_then(|fields| fields.password.clone()))
-            .unwrap_or_default();
-        Ok(ResolvedCredentials { username, password })
-    }
-}
-
-/// BMC credentials resolved from the shared JSON secret file.
-struct ResolvedCredentials {
-    username: String,
-    password: String,
 }
 
 #[cfg(test)]
@@ -1275,7 +1179,7 @@ mod tests {
             r#"{"unexpected":"sensitive-value"}"#,
         ] {
             std::fs::write(&path, input).unwrap();
-            let error = SharedCredentials::load(&path, Path::new("."))
+            let error = CredentialStore::load(&path, Path::new("."))
                 .err()
                 .expect("invalid snapshot");
             assert!(!error.to_string().contains("sensitive-value"));
