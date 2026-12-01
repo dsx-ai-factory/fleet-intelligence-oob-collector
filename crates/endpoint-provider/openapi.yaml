@@ -1,0 +1,160 @@
+openapi: 3.1.0
+info:
+  title: Endpoint Provider API
+  version: 1.0.0
+  description: >-
+    Backend-independent Redfish endpoint discovery and memory-only session grants.
+    Disabled by default. When enabled, HTTP runs over TCP or a Unix domain socket.
+    There is no provider TLS or application authentication. UDS access is controlled
+    by filesystem permissions; TCP access belongs within a trusted pod or network.
+    Accepted connections can obtain tokens for all configured endpoints.
+    Clocks must be synchronized for lease deadlines.
+servers:
+  - url: http://localhost:8080
+    description: Default TCP address; UDS uses the same HTTP routes through a shared socket
+security: []
+paths:
+  /v1/endpoints:
+    get:
+      operationId: listEndpoints
+      summary: Read one complete accepted endpoint snapshot
+      description: >-
+        Returns all endpoints, sorted by ID, without credentials or session tokens.
+        Encoded snapshots are limited to 16 MiB and 100,000 endpoints.
+        No pagination. An empty endpoints array is an authoritative empty population.
+        Failure is never an empty population. Refresh failures preserve the last
+        accepted snapshot only until valid_until, without extending that deadline.
+        Reads never trigger upstream discovery or hardware collection.
+      responses:
+        '200':
+          description: Accepted snapshot, with Cache-Control no-store
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Snapshot' }
+        '503':
+          description: No unexpired accepted snapshot
+  /v1/endpoints/{id}/token:
+    post:
+      operationId: getEndpointSession
+      summary: Obtain or renew a shared Redfish session grant
+      description: >-
+        Sessions are created on demand and shared per endpoint. An ordinary
+        request reuses the current device token; expired provider validation
+        triggers a protected session-resource GET before renewing its lease.
+        Report rejected_generation only after the BMC rejects that generation.
+        Concurrent requests rejecting the same generation share one replacement;
+        further replacements are limited to one per 60 seconds per endpoint.
+        Without local BMC credentials, issuance returns HTTP 503.
+        Device session creation is never automatically replayed after an uncertain
+        result. Failures back off for 60 seconds. Requests have a 20-second total
+        deadline, including lock/admission waits and BMC I/O. Grants are bounded by
+        the endpoint snapshot deadline and at most 60 seconds or one third of the
+        BMC's reported idle timeout. Clients must renew before admitting new BMC
+        work after expiry. Expiry is an authorization deadline, not proof of device
+        token revocation. Retired and shutdown sessions expire on the device.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                rejected_generation:
+                  type: [string, 'null']
+                  description: Generation rejected by the BMC; absent or null for normal acquisition or renewal
+                  maxLength: 128
+            examples:
+              acquire:
+                value: {}
+              replace:
+                value: { rejected_generation: 'c2f27c56-e098-4d38-93f3-1ca7b587c07a' }
+      responses:
+        '200':
+          description: Secret-bearing grant, with Cache-Control no-store
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionGrant' }
+        '400': { description: Invalid JSON syntax }
+        '404': { description: Endpoint not in the accepted snapshot }
+        '413': { description: Request body exceeds 4096 bytes }
+        '415': { description: Request Content-Type is not application/json }
+        '422': { description: Request does not match the JSON schema }
+        '502': { description: 'BMC transport, authentication, protocol, or session failure; body omits upstream details' }
+        '503': { description: 'Snapshot expired, endpoint retired, credentials unavailable, or session issuance in cooldown' }
+        '504': { description: 'Session request deadline exceeded; result may be uncertain' }
+components:
+  schemas:
+    Snapshot:
+      type: object
+      required: [generation, valid_until, endpoints]
+      properties:
+        generation:
+          type: string
+          description: Opaque identity for this accepted discovery observation; changes on refresh and restart
+          minLength: 1
+        valid_until:
+          type: integer
+          format: int64
+          description: UTC Unix seconds; clients stop admitting work at this deadline
+        endpoints:
+          type: array
+          maxItems: 100000
+          items: { $ref: '#/components/schemas/Endpoint' }
+    Endpoint:
+      type: object
+      required: [id, mac, ip, port, kind, name, compute_zone, node_group, labels]
+      properties:
+        id:
+          type: string
+          description: Stable provider-scoped identity; collector uses the uppercase colon-separated BMC MAC
+          pattern: '^[A-Za-z0-9_.:-]{1,128}$'
+        mac:
+          type: string
+          description: Actual BMC MAC, never a synthetic compatibility alias
+          pattern: '^([0-9A-F]{2}:){5}[0-9A-F]{2}$'
+        ip:
+          type: string
+          description: IPv4 or IPv6 BMC address without brackets, scheme, path, or port
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        kind: { type: string, enum: [compute, nvswitch, power_shelf, unknown] }
+        name: { type: [string, 'null'] }
+        compute_zone: { type: [string, 'null'] }
+        node_group: { type: [string, 'null'] }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+          description: Endpoint labels from the source; collector-generated labels are excluded
+    SessionGrant:
+      type: object
+      required: [endpoint_id, scheme, token, generation, expires_at]
+      properties:
+        endpoint_id:
+          type: string
+          description: Endpoint ID from the request; token is valid only for its current BMC address
+        scheme: { type: string, const: redfish_session }
+        token:
+          type: string
+          minLength: 1
+          maxLength: 16384
+          description: Secret X-Auth-Token header value; never log or persist
+        generation:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Opaque device-session generation, unique across provider restarts
+        expires_at:
+          type: integer
+          format: int64
+          description: UTC Unix seconds; renewal required before admitting new BMC work after this deadline

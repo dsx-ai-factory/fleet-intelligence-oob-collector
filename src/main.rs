@@ -29,6 +29,50 @@ use fleet_intelligence_oob::{
     InventoryOptions, RuntimeOptions, run_inventory, run_runtime,
 };
 
+#[derive(Debug, Args)]
+struct ServeEndpointsArgs {
+    #[arg(short, long, default_value = "config.toml")]
+    config: String,
+    #[command(flatten)]
+    server: ServerArgs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ServerMode {
+    None,
+    Tcp,
+    Uds,
+}
+
+#[derive(Debug, Args)]
+struct ServerArgs {
+    /// Endpoint API listener; disabled unless explicitly enabled.
+    #[arg(long = "server-mode", value_enum, default_value = "none")]
+    mode: ServerMode,
+    /// Plain HTTP bind address for TCP mode.
+    #[arg(long = "server-address", default_value = "127.0.0.1:8080")]
+    address: std::net::SocketAddr,
+    /// Shared Unix socket path for UDS mode.
+    #[arg(long = "server-socket", default_value = "/run/fleetint/endpoints.sock")]
+    socket: std::path::PathBuf,
+    /// Additional PEM trust anchors used by the server's BMC session client.
+    #[arg(long = "server-bmc-ca")]
+    bmc_ca: Option<std::path::PathBuf>,
+}
+
+impl From<ServerArgs> for endpoint_provider::Config {
+    fn from(args: ServerArgs) -> Self {
+        Self {
+            mode: match args.mode {
+                ServerMode::None => endpoint_provider::ServerMode::None,
+                ServerMode::Tcp => endpoint_provider::ServerMode::Tcp(args.address),
+                ServerMode::Uds => endpoint_provider::ServerMode::Uds(args.socket),
+            },
+            bmc_ca: args.bmc_ca,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "fleet-intelligence-oob", version = bmc_inventory::COLLECTOR_VERSION)]
 #[command(about = "Fleet Intelligence out-of-band collector")]
@@ -39,6 +83,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(about = "Serve endpoint discovery and BMC session tokens without backend enrollment")]
+    ServeEndpoints(ServeEndpointsArgs),
     #[command(about = "Collect BMC data and write it to local output")]
     Inventory(InventoryArgs),
     #[command(about = "List discovered endpoints without BMC credentials or hardware queries")]
@@ -197,6 +243,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let cli = Cli::parse();
     match cli.command {
+        Command::ServeEndpoints(args) => {
+            let server: endpoint_provider::Config = args.server.into();
+            let credentials_file = if server.mode == endpoint_provider::ServerMode::None {
+                None
+            } else {
+                config::load_provider_source_config(&args.config)
+                    .await?
+                    .settings
+                    .credentials_file()
+                    .map(std::path::Path::to_owned)
+            };
+            let source = std::sync::Arc::new(ServerSource {
+                path: args.config,
+                credentials_file: credentials_file.clone(),
+            });
+            endpoint_provider::serve(
+                source,
+                credentials_file,
+                server,
+                fleet_intelligence_oob::shutdown_signal(),
+            )
+            .await
+            .map_err(|error| error as Box<dyn Error>)?;
+        }
+
         Command::Discover(args) => {
             let selected = config::load_source_config(&args.config).await?;
             let endpoints = selected.discover().await?;
@@ -236,4 +307,93 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+// Enclosing TOML parsing stays in the collector. The provider only sees its own
+// source interface; each refresh reloads endpoint definitions and placement.
+struct ServerSource {
+    path: String,
+    credentials_file: Option<std::path::PathBuf>,
+}
+
+#[async_trait::async_trait]
+impl endpoint_provider::EndpointSource for ServerSource {
+    async fn discover(
+        &self,
+    ) -> Result<endpoint_provider::EndpointSnapshot, endpoint_provider::EndpointSourceError> {
+        let selected = config::load_provider_source_config(&self.path)
+            .await
+            .map_err(|error| error.to_string())?;
+        if selected.settings.credentials_file() != self.credentials_file.as_deref() {
+            return Err("credential file path changed; restart the endpoint server".into());
+        }
+        let endpoints = selected
+            .discover()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(endpoints.into())
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_server_is_disabled_by_default() {
+        let cli = Cli::try_parse_from(["bmc-collector", "serve-endpoints"]).unwrap();
+        let Command::ServeEndpoints(args) = cli.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(args.server.mode, ServerMode::None);
+    }
+}
+
+#[cfg(test)]
+mod server_source_tests {
+    use super::*;
+    use endpoint_provider::EndpointSource;
+
+    #[tokio::test]
+    async fn reloads_endpoint_definitions_and_rejects_credential_path_changes() {
+        let directory = std::env::temp_dir().join(format!(
+            "ep-source-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let config = |ip: &str, credentials: &str| {
+            format!(
+                "[credentials]\nfile = '{credentials}'\n[[targets]]\nip = '{ip}'\nmac = '001122334455'\n"
+            )
+        };
+        std::fs::write(&path, config("192.0.2.1", "credentials.json")).unwrap();
+        let source = ServerSource {
+            path: path.to_string_lossy().into_owned(),
+            credentials_file: Some(directory.join("credentials.json")),
+        };
+        assert_eq!(
+            source.discover().await.unwrap()[0].ip.to_string(),
+            "192.0.2.1"
+        );
+        std::fs::write(&path, config("192.0.2.2", "credentials.json")).unwrap();
+        assert_eq!(
+            source.discover().await.unwrap()[0].ip.to_string(),
+            "192.0.2.2"
+        );
+        std::fs::write(&path, config("192.0.2.2", "other.json")).unwrap();
+        assert!(
+            source
+                .discover()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("restart")
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

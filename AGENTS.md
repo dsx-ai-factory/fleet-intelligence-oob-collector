@@ -16,7 +16,7 @@ This file applies to the entire repository. Keep changes focused and use the lin
 - `src/`: CLI, runtime orchestration, enrollment, and backend session lifecycle.
 - `crates/backend-client/`: shared backend HTTP policy, enrollment transport, and typed errors.
 - `crates/bmc-dispatch/`: shared per-BMC admission, rate limiting, and fairness.
-- `crates/endpoint-provider/`: endpoint discovery, source configuration, credential-file loading, Basic Auth resolution, and shared models.
+- `crates/endpoint-provider/`: endpoint discovery, source configuration, credential-file loading, Basic Auth resolution, HTTP serving, Redfish sessions, and shared models.
 - `crates/bmc-inventory/`: collector configuration, provider integration, NICo rendering, Redfish inventory, models, and sinks.
 - `crates/bmc-attestation/`: nonce, evidence collection, and attestation upload.
 - `crates/bmc-error/`: sanitized error and URI types used in exported models.
