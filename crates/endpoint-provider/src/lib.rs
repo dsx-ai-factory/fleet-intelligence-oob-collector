@@ -13,7 +13,7 @@ use std::error::Error;
 use async_trait::async_trait;
 
 pub mod models;
-pub mod nico;
+pub mod nico_source;
 pub mod static_source;
 
 pub use models::{Endpoint, EndpointKind, EndpointSnapshot, OAuth2Config};

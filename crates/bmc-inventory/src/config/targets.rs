@@ -25,7 +25,7 @@ use serde::Deserialize;
 
 use super::{NicoHealthSettings, TargetKind};
 use endpoint_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
-use endpoint_provider::nico::{NicoRestConfig, NicoRestEndpointSource};
+use endpoint_provider::nico_source::{NicoRestConfig, NicoRestEndpointSource};
 use endpoint_provider::normalize_value as normalize_config_value;
 use endpoint_provider::{Endpoint, EndpointSource, StaticEndpointSource};
 
