@@ -25,33 +25,50 @@
             "nico"
           ]
         },
-        "nico": {
+        "apiUrl": {
+          "type": "string"
+        },
+        "org": {
+          "type": "string"
+        },
+        "siteId": {
+          "type": "string",
+          "pattern": "^$|^[^\\s]+$"
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "oauth2": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "apiUrl": {
-              "type": "string"
-            },
-            "org": {
-              "type": "string"
-            },
-            "credentialsProfile": {
-              "type": "string"
-            },
-            "oauth2CredentialsSecretName": {
-              "type": "string"
-            },
             "tokenUrl": {
+              "type": "string"
+            },
+            "credentialsSecretName": {
               "type": "string"
             },
             "scopes": {
               "type": "array",
-              "items": {"type": "string", "minLength": 1}
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "bmcProxy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "type": "string",
+              "pattern": "^$|^https://[^/?#@]+/?$"
             },
-            "timeoutSeconds": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 3600
+            "tlsSecretName": {
+              "type": "string"
             }
           }
         }

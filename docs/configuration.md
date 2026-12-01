@@ -8,30 +8,40 @@ For DEB/RPM installations, use the [Linux package guide](host-configuration.md).
 
 ## Endpoint source
 
-Static targets are the default. To discover compute-host BMCs across the NICo sites visible to your service identity, omit `inventory.targets` and configure:
+Static targets are the default and connect directly to BMCs. The BMC proxy is specific to the NICo endpoint source. To discover compute-host BMCs through NICo, omit `inventory.targets` and configure:
 
 ```yaml
 endpointSource:
   type: nico
-  nico:
-    apiUrl: https://nico.example.com/v2
-    org: example-org
+  apiUrl: https://nico.example.com/v2
+  org: example-org
+  timeoutSeconds: 30
+  oauth2:
     tokenUrl: https://idp.example.com/token
-    oauth2CredentialsSecretName: fi-nico-oauth2-credentials
+    credentialsSecretName: fi-nico-oauth2-credentials
     scopes: [nico] # Use scopes configured by your identity-provider administrator.
-    credentialsProfile: compute
-    timeoutSeconds: 30
+  bmcProxy:
+    url: https://bmc-proxy.example.com:1079
+    tlsSecretName: fi-nico-bmc-proxy-client
 nicoHardwareHealth:
   enabled: false
 otelGateway:
   enabled: false
 ```
 
-Your platform supplies the OAuth2 client and a Secret with `client_id` and `client_secret` keys. The identity needs permission to list sites and read machine BMC metadata. The collector rereads the mounted files and obtains a fresh token for each discovery; `scopes` defaults to `[]`. `timeoutSeconds` bounds the whole discovery, defaults to 30, and accepts 1–3600 seconds. Discovery reads up to 100,000 machines per organization; raise `timeoutSeconds` for large organizations so every page fits in the budget. A shutdown waits for a discovery in progress. If that takes longer than the pod's 30-second termination grace period, Kubernetes stops the collector before it exits on its own; no collected data is lost, because discovery finishes before collection starts. Keep your Fleet Intelligence backend settings, service key, and BMC credentials. Set `credentialsProfile` to an existing shared BMC profile, such as `compute` in the example credentials file. Newly discovered MACs use that profile, with per-MAC overrides where configured.
+Your platform supplies the OAuth2 client and a Secret with `client_id` and `client_secret` keys. The identity needs permission to read the configured site, or list visible sites when `siteId` is unset, and read machine BMC metadata. The collector rereads the mounted files and obtains a fresh token for each discovery; `scopes` defaults to `[]`. `timeoutSeconds` bounds the whole discovery, defaults to 30, and accepts 1–3600 seconds. Discovery reads up to 100,000 machines per organization; raise `timeoutSeconds` for large organizations so every page fits in the budget. A shutdown waits for a discovery in progress. If that takes longer than the pod's 30-second termination grace period, Kubernetes stops the collector before it exits on its own; no collected data is lost, because discovery finishes before collection starts. Keep your Fleet Intelligence backend settings and service key. NICo mode requires the authenticated BMC proxy for inventory and attestation and uses no local BMC credential file or profile.
+
+Provide the proxy client identity and CA bundle in `endpointSource.bmcProxy.tlsSecretName`, using the keys `tls.crt`, `tls.key`, and `ca.crt`. NICo must trust and authorize that client identity for the inventory GET requests and attestation measurement POST, data GET, and task-poll GET requests. The collector identifies each BMC with its MAC in a `Forwarded` header; the proxy resolves the target and supplies BMC credentials. The collector verifies the proxy certificate against this CA bundle even when `bmcCollector.redfish.insecureTls` is enabled. Proxy traffic bypasses environment HTTP/SOCKS proxies, and neither redirects nor proxy failures cause a direct Redfish connection to a BMC. The proxy must support MAC target selection and follow any required same-origin BMC redirects itself.
+
+TCP latency probes still connect directly to each discovered BMC IP on port 443 for geolocation tracking. Keep network access to these BMC ports as well as to the NICo API, identity provider, BMC proxy, and Fleet Intelligence backend. The existing probe settings and per-BMC limits apply. If direct BMC access is blocked, the measurement reports `status: unavailable`, with `minUs` and `medianUs` set to `null`; inventory and attestation through the proxy continue independently. These measurements cannot provide geolocation without direct connectivity. To omit measurements in a proxy-only network, explicitly set `bmcCollector.latencyProbe.enabled: false`; the collector does not disable them automatically.
+
+The BMC proxy serves one site. Leave `endpointSource.siteId` unset for the default organization-wide discovery flow used by DSX: the collector lists visible sites for placement, then lists machines across the organization. All returned machines must share one `siteId`. If they span multiple sites, discovery fails with each site's ID and name and asks you to set `endpoint_source.site_id` (`endpointSource.siteId` in Helm). A site missing from the placement list is named `name unavailable` in this diagnostic. Sites with no returned machines do not affect this check, and zero usable targets still fails discovery rather than becoming an empty snapshot.
+
+To select the proxy's site explicitly, set `endpointSource.siteId` (or `endpoint_source.site_id` in the local test configuration). The collector retrieves that site's details directly for placement and filters every machine-list page with `siteId`. A missing or forbidden site, a failed site request, or any returned machine belonging to another site fails the entire discovery; no partial or empty listing is adopted.
 
 Each machine takes its placement from its NICo site: the site's name is its node group, and its lowercased, hyphen-separated country/state/city is its compute zone, such as `usa-az-phoenix`. Leave `inventory.nodeGroup` and `inventory.computeZone` empty; the chart rejects them with NICo discovery, because one value would put every site in the same group. Missing location components are omitted; no usable location leaves compute zone unset. NICo machine labels are ignored.
 
-The collector lists the sites and machines your service identity can see in the organization and matches each machine to its site. A site whose machines the identity can't list doesn't block discovery. Machines that can't be collected safely are skipped, and the rest of the organization is still collected. Each skipped machine logs one `skipping NICo machine` warning with its `machine_id` and `reason`; decommissioned machines are logged only at debug level:
+With organization-wide discovery, the collector matches each returned machine to its listed site for placement. A visible site with no returned machines does not block discovery. Machines that can't be collected safely are skipped after the site checks, and the remaining machines in the selected site are collected. Each skipped machine logs one `skipping NICo machine` warning with its `machine_id` and `reason`; decommissioned machines are logged only at debug level:
 
 | `reason` in the log | What to check in NICo |
 | --- | --- |
@@ -47,7 +57,9 @@ If a site's name or location can't be used as a node group or compute zone, the 
 
 All site and machine pages must succeed before BMC collection begins. A failed discovery skips that cycle instead of using a partial list, and the next cycle discovers again. If discovery fails when the collector starts, for example because NICo or the identity provider isn't reachable yet, the collector exits and Kubernetes restarts it with its usual backoff.
 
-For TOML, use the optional `[endpoint_source]` section in [config.example.toml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/config.example.toml) and remove the static `[[targets]]` blocks. Run `bmc-collector discover --config config.toml` to inspect discovered IPs, MACs, names, and placement without reading BMC passwords or querying hardware.
+Deploy NICo integration on Kubernetes through Helm. Configure discovery and proxy access with the values above, and disable the bundled NICo health and telemetry gateway workloads. NICo integration is not supported by the Linux packages. For local development tests, [config.nico.example.toml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/config.nico.example.toml) exercises the same NICo API and BMC proxy path. See [rotation and ownership](credentials.md#rotation-and-ownership) for certificate renewal. Use `bmc-collector discover --config config.nico.example.toml` with your local test endpoints and OAuth2 credential paths to inspect discovered targets without contacting BMCs.
+
+The local NICo configuration keeps REST authentication in `[endpoint_source.oauth2]` and proxy transport in `[endpoint_source.bmc_proxy]`. Set the proxy TLS paths with `ca_cert_file`, `client_cert_file`, and `client_key_file`. Optional top-level `[labels]` apply to every discovered target. NICo mode rejects top-level `compute_zone` and `node_group`, `[credentials]`, `[[targets]]`, `credentials_profile`, and `[nico_health]`; placement comes from the site and health collection stays with the existing NICo service.
 
 ## Targets
 
@@ -330,6 +342,6 @@ proxy:
   noProxy: localhost,127.0.0.1,.svc,.cluster.local
 ```
 
-`proxy` also accepts `httpProxy` and `allProxy`. The default `noProxy` keeps local and in-cluster traffic off the proxy; if you change it, keep those entries.
+`proxy` also accepts `httpProxy` and `allProxy`. NICo BMC proxy requests connect directly to the configured proxy and ignore these environment proxy settings. The default `noProxy` keeps local and in-cluster traffic off the proxy; if you change it, keep those entries.
 
-`bmcCollector.redfish.insecureTls` defaults to `true`, turning off BMC certificate checks for the collector. Set it to `false` to verify BMC certificates. It doesn't change how the collector verifies the Fleet Intelligence backend. NICo doesn't verify BMC certificates, whatever this setting is.
+`bmcCollector.redfish.insecureTls` defaults to `true`, turning off BMC certificate checks for the collector. Set it to `false` to verify BMC certificates. It doesn't change how the collector verifies the Fleet Intelligence backend or the NICo BMC proxy. Bundled NICo health doesn't verify BMC certificates, whatever this setting is.

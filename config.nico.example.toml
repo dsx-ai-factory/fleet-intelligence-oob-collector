@@ -1,0 +1,33 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Local NICo integration test config. Production deployments use Kubernetes/Helm,
+# not the Linux installer. Run only the OOB collector.
+
+# Optional labels added to every discovered target.
+# compute_zone and node_group come from the NICo site; don't set them here.
+[labels]
+environment = "production"
+
+[endpoint_source]
+type = "nico"
+api_url = "https://nico.example.com/v2"
+org = "example-org"
+# Optional. When unset, discovery fails if machines span more than one site,
+# because the BMC proxy serves a single site.
+# site_id = "8f1c2d3e-0000-4000-8000-000000000000"
+timeout_seconds = 30 # Whole-discovery budget, 1-3600.
+
+# How the collector logs in to the NICo REST API.
+[endpoint_source.oauth2]
+token_url = "https://idp.example.com/token"
+client_id_file = "/run/secrets/nico-oauth2/client_id"
+client_secret_file = "/run/secrets/nico-oauth2/client_secret"
+scopes = ["nico"]
+
+# The proxy holds BMC credentials. The collector uses mTLS and selects BMCs by MAC.
+[endpoint_source.bmc_proxy]
+url = "https://nico-bmc-proxy.example.svc:1079" # HTTPS origin only.
+ca_cert_file = "/run/secrets/nico-bmc-proxy/ca.crt"
+client_cert_file = "/run/secrets/nico-bmc-proxy/tls.crt"
+client_key_file = "/run/secrets/nico-bmc-proxy/tls.key"

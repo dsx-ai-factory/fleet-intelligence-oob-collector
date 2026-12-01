@@ -4,9 +4,8 @@
 //! NICo REST machine discovery. BMC credentials and Fleet normalization are
 //! resolved separately by the shared endpoint configuration.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -15,7 +14,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
-use super::{Endpoint, EndpointSnapshot, EndpointSource, EndpointSourceError};
+use super::{Endpoint, EndpointSnapshot, EndpointSource, EndpointSourceError, OAuth2Config};
 use crate::models::TargetKind;
 
 type Result<T> = std::result::Result<T, EndpointSourceError>;
@@ -33,15 +32,11 @@ pub struct NicoRestConfig {
     /// REST prefix including `/v2`, without organization or resource segments.
     pub api_url: String,
     pub org: String,
-    pub token_url: String,
-    pub client_id_file: PathBuf,
-    pub client_secret_file: PathBuf,
-    /// Scopes requested from the identity provider; empty omits the scope parameter.
+    /// Optional site served by the required BMC proxy.
     #[serde(default)]
-    pub scopes: Vec<String>,
-    /// Required shared BMC credential profile applied to every discovered machine.
-    #[serde(default)]
-    pub credentials_profile: Option<String>,
+    pub site_id: Option<String>,
+    pub oauth2: OAuth2Config,
+    pub bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig,
     /// Whole-discovery budget, including credential loading, OAuth2, and all pages.
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
@@ -66,25 +61,30 @@ impl NicoRestEndpointSource {
     /// the config directory by the caller before constructing this source.
     pub fn new(config: NicoRestConfig) -> Result<Self> {
         let mut url = https_url("NICo api_url", &config.api_url)?;
-        let token_url = https_url("OAuth2 token_url", &config.token_url)?;
+        let token_url = https_url("OAuth2 token_url", &config.oauth2.token_url)?;
         if config.org.trim().is_empty()
             || config.org == "."
             || config.org == ".."
-            || !config.client_id_file.is_absolute()
-            || !config.client_secret_file.is_absolute()
+            || !config.oauth2.client_id_file.is_absolute()
+            || !config.oauth2.client_secret_file.is_absolute()
             || !(1..=3600).contains(&config.timeout_seconds)
-            || config
-                .credentials_profile
-                .as_ref()
-                .is_none_or(|name| name.trim().is_empty())
         {
-            return Err("NICo requires organization, absolute OAuth2 client credential paths, timeout_seconds in 1..=3600; a nonblank shared credentials_profile is required".into());
+            return Err("NICo requires organization, absolute OAuth2 client credential paths, timeout_seconds in 1..=3600".into());
         }
         url.path_segments_mut()
             .map_err(|_| "invalid NICo REST API prefix")?
             .pop_if_empty()
             .extend(["org", &config.org, "nico", "machine"]);
         let sites_url = url.join("site").map_err(|_| "invalid NICo site URL")?;
+        if config
+            .site_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty() || id.trim() != id || matches!(id, "." | ".."))
+        {
+            return Err(
+                "NICo site_id must be a nonblank site ID without surrounding whitespace".into(),
+            );
+        }
         let timeout = Duration::from_secs(config.timeout_seconds);
         let client = client_builder(timeout)
             .https_only(true)
@@ -104,8 +104,8 @@ impl NicoRestEndpointSource {
         let started = Instant::now();
         // Read mounted Secret files for every exchange. A new discovery never
         // reuses credentials or a bearer token across a Vault/VSO rotation.
-        let client_id = read_client_credential(&self.config.client_id_file).await?;
-        let client_secret = read_client_credential(&self.config.client_secret_file).await?;
+        let client_id = read_client_credential(&self.config.oauth2.client_id_file).await?;
+        let client_secret = read_client_credential(&self.config.oauth2.client_secret_file).await?;
         let authorization = self
             .request_access_token(&client_id, &client_secret)
             .await?;
@@ -118,8 +118,8 @@ impl NicoRestEndpointSource {
     /// HTTP Basic client authentication.
     fn token_request(&self, client_id: &str, client_secret: &str) -> reqwest::RequestBuilder {
         let mut form = vec![("grant_type", "client_credentials".to_string())];
-        if !self.config.scopes.is_empty() {
-            form.push(("scope", self.config.scopes.join(" ")));
+        if !self.config.oauth2.scopes.is_empty() {
+            form.push(("scope", self.config.oauth2.scopes.join(" ")));
         }
         // RFC 6749 section 2.3.1 form-encodes both values before Basic
         // encoding, so a `:` in the client ID cannot split the pair.
@@ -210,22 +210,54 @@ impl NicoRestEndpointSource {
         Err("NICo discovery exceeded the page limit".into())
     }
 
+    async fn get_site(&self, site_id: &str, authorization: &HeaderValue) -> Result<Site> {
+        let mut url = self.sites_url.clone();
+        url.path_segments_mut()
+            .map_err(|_| "invalid NICo site URL")?
+            .pop_if_empty()
+            .push(site_id);
+        let response = self
+            .client
+            .get(url)
+            .header(AUTHORIZATION, authorization.clone())
+            .send()
+            .await
+            .map_err(|_| "NICo site request failed; check connectivity and CA trust")?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "NICo site {} returned HTTP {}; discovery requires access to the configured site",
+                super::safe_source_reference(site_id),
+                response.status().as_u16()
+            )
+            .into());
+        }
+        let site: Site = read_json(response).await?;
+        if site.id != site_id {
+            return Err(
+                "NICo returned a site whose ID differs from endpoint_source.site_id".into(),
+            );
+        }
+        Ok(site)
+    }
+
     async fn discover_pages(
         &self,
         authorization: &HeaderValue,
         started: Instant,
     ) -> Result<EndpointSnapshot> {
-        let sites: Vec<Site> = self
-            .list_pages(
-                &self.sites_url,
-                authorization,
-                &[("orderBy", "NAME_ASC".into())],
-            )
-            .await?;
-        // Sites only supply placement. The site list can include sites the
-        // identity sees through a tenant role but cannot list machines for, so
-        // machines are listed once at org scope, where NICo applies the caller's
-        // own scope, and joined to their site by `siteId`.
+        let sites: Vec<Site> = match &self.config.site_id {
+            Some(site_id) => vec![self.get_site(site_id, authorization).await?],
+            None => {
+                self.list_pages(
+                    &self.sites_url,
+                    authorization,
+                    &[("orderBy", "NAME_ASC".into())],
+                )
+                .await?
+            }
+        };
+        // Without an explicit site, preserve org-scoped machine access rather
+        // than querying every visible site, which can include tenant-only sites.
         let mut placements = HashMap::new();
         for site in &sites {
             if site.id.trim().is_empty() {
@@ -238,16 +270,52 @@ impl NicoRestEndpointSource {
                 return Err(LISTING_CHANGED.into());
             }
         }
+        let mut query = vec![
+            ("includeMetadata", "true".into()),
+            ("orderBy", "ID_ASC".into()),
+        ];
+        if let Some(site_id) = &self.config.site_id {
+            query.push(("siteId", site_id.clone()));
+        }
         let machines: Vec<Machine> = self
-            .list_pages(
-                &self.machines_url,
-                authorization,
-                &[
-                    ("includeMetadata", "true".into()),
-                    ("orderBy", "ID_ASC".into()),
-                ],
-            )
+            .list_pages(&self.machines_url, authorization, &query)
             .await?;
+        if let Some(site_id) = &self.config.site_id {
+            if let Some(machine) = machines.iter().find(|machine| machine.site_id != *site_id) {
+                return Err(format!(
+                    "NICo machine {} has siteId {}, which differs from endpoint_source.site_id {}",
+                    super::safe_source_reference(&machine.id),
+                    super::safe_source_reference(&machine.site_id),
+                    super::safe_source_reference(site_id)
+                )
+                .into());
+            }
+        } else {
+            let machine_sites: BTreeSet<_> = machines
+                .iter()
+                .map(|machine| machine.site_id.as_str())
+                .collect();
+            if machine_sites.len() > 1 {
+                let names: HashMap<_, _> = sites
+                    .iter()
+                    .map(|site| (site.id.as_str(), site.name.as_str()))
+                    .collect();
+                let sites = machine_sites
+                    .into_iter()
+                    .map(|id| {
+                        let name = names.get(id).copied().unwrap_or("name unavailable");
+                        let name: String = name.chars().take(1024).collect();
+                        format!(
+                            "{} ({})",
+                            super::safe_source_reference(id),
+                            bmc_error::SanitizedErrorMessage::new(name)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!("NICo machines span multiple sites: {sites}; set endpoint_source.site_id because the BMC proxy serves only one site").into());
+            }
+        }
         let mut candidates = Vec::new();
         let mut ids = HashSet::new();
         let mut skips = Skips::default();
@@ -264,8 +332,7 @@ impl NicoRestEndpointSource {
                 .get(machine.site_id.as_str())
                 .cloned()
                 .unwrap_or_default();
-            let mut candidate =
-                machine.into_candidate(machine_id, self.config.credentials_profile.clone());
+            let mut candidate = machine.into_candidate(machine_id);
             if let Ok(endpoint) = &mut candidate.endpoint {
                 endpoint.compute_zone = compute_zone;
                 endpoint.node_group = node_group;
@@ -648,7 +715,7 @@ impl Machine {
     /// Decommissioned machines and machines without BMC metadata claim nothing;
     /// otherwise each BMC IP and MAC that parses is claimed, even when another
     /// field makes the machine unusable.
-    fn into_candidate(self, machine_id: String, credentials_profile: Option<String>) -> Candidate {
+    fn into_candidate(self, machine_id: String) -> Candidate {
         let mut candidate = Candidate {
             machine_id,
             mac: None,
@@ -691,7 +758,7 @@ impl Machine {
                 ip,
                 port: None,
                 mac,
-                credentials_profile,
+                credentials_profile: None,
                 compute_zone: None,
                 node_group: None,
                 labels: BTreeMap::new(),
@@ -704,6 +771,7 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -732,11 +800,19 @@ mod tests {
         NicoRestConfig {
             api_url: "https://nico.example.com/v2/".into(),
             org: "example".into(),
-            token_url: "https://idp.example.com/token".into(),
-            client_id_file: path.with_extension("id"),
-            client_secret_file: path,
-            scopes: vec!["test-scope".into()],
-            credentials_profile: Some("bmc".into()),
+            site_id: None,
+            oauth2: OAuth2Config {
+                token_url: "https://idp.example.com/token".into(),
+                client_id_file: path.with_extension("id"),
+                client_secret_file: path,
+                scopes: vec!["test-scope".into()],
+            },
+            bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig {
+                url: "https://proxy.example.com".into(),
+                ca_cert_file: "/unused/ca.crt".into(),
+                client_cert_file: "/unused/client.crt".into(),
+                client_key_file: "/unused/client.key".into(),
+            },
             timeout_seconds: 2,
         }
     }
@@ -825,7 +901,7 @@ mod tests {
         let token = CredentialFiles::new("fixture-secret");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut source = NicoRestEndpointSource::new(config(token.0.clone())).unwrap();
-        source.config.scopes = scopes;
+        source.config.oauth2.scopes = scopes;
         source.machines_url = Url::parse(&format!(
             "http://{}/v2/org/example/nico/machine",
             listener.local_addr().unwrap()
@@ -837,7 +913,7 @@ mod tests {
             .build()
             .unwrap();
         source.sites_url = source.machines_url.join("site").unwrap();
-        let requested_scopes = source.config.scopes.join(" ");
+        let requested_scopes = source.config.oauth2.scopes.join(" ");
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
             let mut replies = replies.into_iter().peekable();
@@ -953,7 +1029,7 @@ mod tests {
         assert_eq!(endpoints[100].mac.to_string(), "02:00:00:00:00:64");
         assert_eq!(endpoints[0].kind, TargetKind::Compute);
         assert_eq!(endpoints[0].port, None);
-        assert_eq!(endpoints[0].credentials_profile.as_deref(), Some("bmc"));
+        assert!(endpoints[0].credentials_profile.is_none());
         assert!(endpoints[0].labels.is_empty());
         let requests = server.await.unwrap();
         assert!(requests[0].starts_with("GET /v2/org/example/nico/site?"));
@@ -1013,7 +1089,7 @@ mod tests {
             body(&request),
             "grant_type=client_credentials&scope=test-scope"
         );
-        source.config.scopes = vec![];
+        source.config.oauth2.scopes = vec![];
         let request = source.token_request("id", "secret").build().unwrap();
         assert_eq!(body(&request), "grant_type=client_credentials");
     }
@@ -1308,7 +1384,7 @@ mod tests {
         let machines: Vec<_> = (0..101)
             .map(|index| {
                 let mut row = machine(index);
-                row["siteId"] = format!("site-{index}").into();
+                row["siteId"] = "site-100".into();
                 row
             })
             .collect();
@@ -1321,11 +1397,8 @@ mod tests {
         let (source, _files, server) = fixture_with_sites(replies, None, vec![], false).await;
         let endpoints = source.discover().await.unwrap();
         assert_eq!(endpoints.len(), 101);
-        for (index, endpoint) in endpoints.iter().enumerate() {
-            assert_eq!(
-                endpoint.node_group.as_deref(),
-                Some(format!("cluster-{index}").as_str())
-            );
+        for endpoint in endpoints.iter() {
+            assert_eq!(endpoint.node_group.as_deref(), Some("cluster-100"));
             assert_eq!(endpoint.compute_zone.as_deref(), Some("usa-az-phoenix"));
         }
         let requests = server.await.unwrap();
@@ -1349,18 +1422,161 @@ mod tests {
                 serde_json::json!({"id":"empty", "name":"empty-cluster"}),
             ],
         );
-        let mut unlisted = machine(1);
-        unlisted["siteId"] = "unlisted-site".into();
-        let (source, _files, server) = fixture_with_sites(
-            vec![sites, page(1, 2, vec![machine(0), unlisted])],
+        for (site_id, expected_group) in [("site-id", Some("own-cluster")), ("unlisted-site", None)]
+        {
+            let mut row = machine(0);
+            row["siteId"] = site_id.into();
+            let (source, _files, server) = fixture_with_sites(
+                vec![sites.clone(), page(1, 1, vec![row])],
+                None,
+                vec![],
+                false,
+            )
+            .await;
+            let endpoints = source.discover().await.unwrap();
+            assert_eq!(endpoints[0].node_group.as_deref(), expected_group);
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(!requests[1].contains("siteId="));
+        }
+    }
+
+    fn site_reply(id: &str) -> Reply {
+        Reply {
+            status: 200, pagination: None, extra_header: String::new(),
+            body: serde_json::json!({"id":id,"name":"scoped-cluster","location":{"country":"USA","city":"Phoenix"}}).to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_site_uses_detail_placement_and_filters_every_machine_page() {
+        let replies = vec![
+            site_reply("site-id"),
+            page(1, 101, (0..100).map(machine).collect()),
+            page(2, 101, vec![machine(100)]),
+        ];
+        let (mut source, _files, server) = fixture_with_sites(replies, None, vec![], false).await;
+        source.config.site_id = Some("site-id".into());
+        let endpoints = source.discover().await.unwrap();
+        assert_eq!(endpoints.len(), 101);
+        assert!(
+            endpoints
+                .iter()
+                .all(
+                    |endpoint| endpoint.node_group.as_deref() == Some("scoped-cluster")
+                        && endpoint.compute_zone.as_deref() == Some("usa-phoenix")
+                )
+        );
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("GET /v2/org/example/nico/site/site-id "));
+        for request in &requests[1..] {
+            assert_eq!(query_value(request, "siteId"), "site-id");
+            assert_eq!(query_value(request, "includeMetadata"), "true");
+        }
+        assert_eq!(query_value(&requests[2], "pageNumber"), "2");
+        let (mut empty, _files, server) = fixture_with_sites(
+            vec![site_reply("site-id"), page(1, 0, vec![])],
             None,
             vec![],
             false,
         )
         .await;
-        let endpoints = source.discover().await.unwrap();
-        let groups: Vec<_> = endpoints.iter().map(|e| e.node_group.as_deref()).collect();
-        assert_eq!(groups, [Some("own-cluster"), None]);
+        empty.config.site_id = Some("site-id".into());
+        assert!(
+            empty
+                .discover()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("no usable BMC targets")
+        );
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn explicit_site_failures_abort_before_listing_machines() {
+        let mut forbidden = site_reply("site-id");
+        forbidden.status = 403;
+        let mut missing = site_reply("site-id");
+        missing.status = 404;
+        let mut invalid = site_reply("site-id");
+        invalid.body = "private-site-response".into();
+        for (reply, expected) in [
+            (forbidden, "HTTP 403"),
+            (missing, "HTTP 404"),
+            (site_reply("wrong-site"), "differs from"),
+            (invalid, "JSON contract"),
+        ] {
+            let (mut source, _files, server) =
+                fixture_with_sites(vec![reply], None, vec![], false).await;
+            source.config.site_id = Some("site-id".into());
+            let error = source.discover().await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("private-site-response"));
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_site_rejects_mismatched_machines_even_if_they_would_be_skipped() {
+        let mut other = machine(100);
+        other["siteId"] = "other-site".into();
+        other["metadata"] = serde_json::Value::Null;
+        let (mut source, _files, server) = fixture_with_sites(
+            vec![
+                site_reply("site-id"),
+                page(1, 101, (0..100).map(machine).collect()),
+                page(2, 101, vec![other]),
+            ],
+            None,
+            vec![],
+            false,
+        )
+        .await;
+        source.config.site_id = Some("site-id".into());
+        let error = source.discover().await.unwrap_err().to_string();
+        for expected in [
+            "machine-100",
+            "other-site",
+            "endpoint_source.site_id",
+            "site-id",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn unscoped_discovery_rejects_multiple_machine_sites_and_lists_their_names() {
+        let mut other = machine(1);
+        other["siteId"] = "site-b".into();
+        other["metadata"] = serde_json::Value::Null;
+        let sites = page(
+            1,
+            3,
+            vec![
+                serde_json::json!({"id":"site-id","name":"Site One"}),
+                serde_json::json!({"id":"site-b","name":"Site Two"}),
+                serde_json::json!({"id":"unused-site","name":"Unused Site"}),
+            ],
+        );
+        let (source, _files, server) = fixture_with_sites(
+            vec![sites, page(1, 2, vec![machine(0), other])],
+            None,
+            vec![],
+            false,
+        )
+        .await;
+        let error = source.discover().await.unwrap_err().to_string();
+        for expected in [
+            "site-id (Site One)",
+            "site-b (Site Two)",
+            "endpoint_source.site_id",
+            "BMC proxy serves only one site",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(!error.contains("Unused Site"), "{error}");
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(!requests[1].contains("siteId="));
@@ -1577,6 +1793,17 @@ mod tests {
                 .to_string();
             assert!(!error.contains("secret"));
         }
+        for site_id in ["", "   ", ".", "..", " site-id"] {
+            let mut cfg = config(token.0.clone());
+            cfg.site_id = Some(site_id.into());
+            assert!(
+                NicoRestEndpointSource::new(cfg)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("site_id")
+            );
+        }
         cfg = config(token.0.clone());
         cfg.timeout_seconds = 0;
         assert!(NicoRestEndpointSource::new(cfg).is_err());
@@ -1584,51 +1811,33 @@ mod tests {
         assert!(NicoRestEndpointSource::new(cfg).is_err());
     }
 
-    #[test]
-    fn requires_a_shared_bmc_profile_before_discovery() {
-        let files = CredentialFiles::new("fixture-secret");
-        for profile in [None, Some("".into()), Some("   ".into())] {
-            let mut cfg = config(files.0.clone());
-            cfg.credentials_profile = profile;
-            let error = NicoRestEndpointSource::new(cfg).err().unwrap().to_string();
-            assert!(error.contains("credentials_profile is required"), "{error}");
-        }
-    }
-
     #[tokio::test]
     async fn bad_hostnames_skip_machines_and_bad_site_placement_is_dropped() {
-        let sites = page(
-            1,
-            3,
-            vec![
-                serde_json::json!({"id":"site-id", "name":"good-cluster"}),
-                serde_json::json!({"id":"long-site", "name":"é".repeat(513)}),
-                serde_json::json!({"id":"blank-site", "name":" "}),
-            ],
-        );
-        let mut long_host = machine(1);
-        long_host["hostname"] = "é".repeat(513).into();
-        let mut long_site_host = machine(2);
-        long_site_host["siteId"] = "long-site".into();
-        let mut blank_site_host = machine(3);
-        blank_site_host["siteId"] = "blank-site".into();
-        let replies = vec![
-            sites,
-            page(
+        for (site_name, expected_group) in [
+            ("good-cluster".to_string(), Some("good-cluster")),
+            ("é".repeat(513), None),
+            (" ".into(), None),
+        ] {
+            let sites = page(
                 1,
-                4,
-                vec![machine(0), long_host, long_site_host, blank_site_host],
-            ),
-        ];
-        let (source, _files, server) = fixture_with_sites(replies, None, vec![], false).await;
-        let endpoints = source.discover().await.unwrap();
-        // The long hostname skips only machine 1. Unusable site names leave the
-        // node group unset.
-        let names: Vec<_> = endpoints.iter().map(|e| e.name.as_deref()).collect();
-        assert_eq!(names, [Some("host-0"), Some("host-2"), Some("host-3")]);
-        let groups: Vec<_> = endpoints.iter().map(|e| e.node_group.as_deref()).collect();
-        assert_eq!(groups, [Some("good-cluster"), None, None]);
-        server.await.unwrap();
+                1,
+                vec![serde_json::json!({"id":"site-id", "name":site_name})],
+            );
+            let mut long_host = machine(1);
+            long_host["hostname"] = "é".repeat(513).into();
+            let (source, _files, server) = fixture_with_sites(
+                vec![sites, page(1, 2, vec![machine(0), long_host])],
+                None,
+                vec![],
+                false,
+            )
+            .await;
+            let endpoints = source.discover().await.unwrap();
+            assert_eq!(endpoints.len(), 1);
+            assert_eq!(endpoints[0].name.as_deref(), Some("host-0"));
+            assert_eq!(endpoints[0].node_group.as_deref(), expected_group);
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
