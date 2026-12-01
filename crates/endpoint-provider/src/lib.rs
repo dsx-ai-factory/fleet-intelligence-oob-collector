@@ -17,7 +17,7 @@ pub mod nico_source;
 pub mod static_source;
 
 pub use models::{Endpoint, EndpointKind, EndpointSnapshot, OAuth2Config};
-pub use static_source::StaticEndpointSource;
+pub use static_source::{StaticEndpointConfig, StaticEndpointSource};
 
 /// Longest name, placement, or label value accepted for an endpoint.
 pub const MAX_LABEL_VALUE_BYTES: usize = 1024;

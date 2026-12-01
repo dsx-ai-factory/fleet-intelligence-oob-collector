@@ -27,6 +27,7 @@ use super::{NicoHealthSettings, TargetKind};
 use endpoint_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
 use endpoint_provider::nico_source::{NicoRestConfig, NicoRestEndpointSource};
 use endpoint_provider::normalize_value as normalize_config_value;
+use endpoint_provider::static_source::StaticEndpointConfig;
 use endpoint_provider::{Endpoint, EndpointSource, StaticEndpointSource};
 
 const MAX_NICO_LABELS: usize = 32;
@@ -254,7 +255,7 @@ struct Config {
     #[serde(default)]
     credentials: Option<CredentialsConfig>,
     #[serde(default)]
-    targets: Vec<RawTargetConfig>,
+    targets: Vec<StaticEndpointConfig>,
     #[serde(default)]
     endpoint_source: SourceSelection,
 }
@@ -279,28 +280,6 @@ struct NicoSourceConfig {
 #[serde(deny_unknown_fields)]
 struct CredentialsConfig {
     file: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawTargetConfig {
-    #[serde(default)]
-    kind: Option<TargetKind>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    compute_zone: Option<String>,
-    #[serde(default)]
-    node_group: Option<String>,
-    ip: IpAddr,
-    #[serde(default)]
-    port: Option<u16>,
-    #[serde(default)]
-    mac: Option<String>,
-    #[serde(default)]
-    credentials_profile: Option<String>,
-    #[serde(default)]
-    labels: BTreeMap<String, String>,
 }
 
 /// Load the selected source without resolving BMC credentials or contacting it.
@@ -377,7 +356,7 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
 }
 
 struct ParsedConfig {
-    targets: Vec<RawTargetConfig>,
+    targets: Vec<StaticEndpointConfig>,
     settings: EndpointConfig,
     source: SourceSelection,
 }
@@ -422,14 +401,8 @@ impl ParsedConfig {
     }
 
     fn into_static(self) -> Result<StaticConfig, Box<dyn Error>> {
-        let endpoints = self
-            .targets
-            .into_iter()
-            .enumerate()
-            .map(|(index, target)| target.into_endpoint(&format!("targets[{index}]")))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(StaticConfig {
-            source: StaticEndpointSource::new(endpoints),
+            source: StaticEndpointSource::from_config(self.targets, "targets")?,
             settings: self.settings,
         })
     }
@@ -621,33 +594,6 @@ fn validate_nico_labels(
         }
     }
     Ok(())
-}
-
-impl RawTargetConfig {
-    fn into_endpoint(self, context: &str) -> Result<Endpoint, Box<dyn Error>> {
-        let mac = self
-            .mac
-            .as_deref()
-            .ok_or_else(|| format!("{context}.mac is required"))?;
-        if mac.trim().is_empty() {
-            return Err(format!("{context}.mac cannot be blank").into());
-        }
-        let mac = mac
-            .trim()
-            .parse::<MacAddress>()
-            .map_err(|error| format!("{context}.mac is invalid: {error}"))?;
-        Ok(Endpoint {
-            kind: self.kind.unwrap_or_default(),
-            name: self.name,
-            compute_zone: self.compute_zone,
-            node_group: self.node_group,
-            ip: self.ip,
-            port: self.port,
-            mac,
-            credentials_profile: self.credentials_profile,
-            labels: self.labels,
-        })
-    }
 }
 
 // Same JSON schema and field precedence as NICo health's static endpoint credentials.
