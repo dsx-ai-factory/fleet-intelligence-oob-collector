@@ -16,7 +16,7 @@ org = "example-org"
 # Optional. When unset, discovery fails if machines span more than one site,
 # because the BMC proxy serves a single site.
 # site_id = "8f1c2d3e-0000-4000-8000-000000000000"
-timeout_seconds = 30 # Whole-discovery budget, 1-3600.
+timeout_seconds = 30 # Per-HTTP-request timeout, 1-3600.
 
 # How the collector logs in to the NICo REST API.
 [endpoint_source.oauth2]
