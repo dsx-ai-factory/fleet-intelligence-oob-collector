@@ -24,8 +24,8 @@ use serde::ser::{SerializeMap, Serializer};
 use url::Url;
 
 use crate::COLLECTOR_VERSION;
-use crate::config::NicoHealthSettings;
 use crate::models::NodeInventory;
+use endpoint_provider::config::NicoHealthSettings;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -548,7 +548,7 @@ mod tests {
     #[test]
     fn batch_reports_nico_overrides_from_the_shared_configuration() {
         let settings = toml::from_str::<NicoHealthSettings>(include_str!(
-            "../../tests/fixtures/nico-health-settings.toml"
+            "../../../endpoint-provider/tests/fixtures/nico-health-settings.toml"
         ))
         .unwrap();
         let mut expected = serde_json::to_value(&settings).unwrap();

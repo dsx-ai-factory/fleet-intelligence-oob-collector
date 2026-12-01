@@ -165,7 +165,7 @@ dependencies = [
  "backend-client",
  "bmc-dispatch",
  "bmc-error",
- "mac_address",
+ "endpoint-provider",
  "nv-redfish",
  "nv-redfish-bmc-mock",
  "reqwest",
@@ -327,6 +327,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "endpoint-provider"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bmc-dispatch",
+ "bmc-error",
+ "mac_address",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -358,6 +375,7 @@ dependencies = [
  "bmc-error",
  "bmc-inventory",
  "clap",
+ "endpoint-provider",
  "futures",
  "reqwest",
  "tokio",

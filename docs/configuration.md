@@ -154,7 +154,7 @@ Labels are added to NICo telemetry for each target.
 - Keys must match `[a-zA-Z_][a-zA-Z0-9_]*`.
 - Each target can have up to 32 labels. That count includes the labels added automatically: `oob="true"`, plus `machine_name`, `compute_zone`, and `node_group` when `name`, `computeZone`, and `nodeGroup` are set.
 - Label values, and the `name`, `computeZone`, and `nodeGroup` fields, can be up to 1,024 bytes. Those three fields are trimmed and can't be blank when set.
-- You can't use reserved names: the four labels above, and the labels NICo sets itself, such as `bmc_ip`, `endpoint_mac`, `gpu_uuid`, `machine_id`, and `system_uuid`. The full list is `RESERVED_NICO_LABELS` in the [configuration source](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/bmc-inventory/src/config/targets.rs).
+- You can't use reserved names: the four labels above, and the labels NICo sets itself, such as `bmc_ip`, `endpoint_mac`, `gpu_uuid`, `machine_id`, and `system_uuid`. The full list is `RESERVED_NICO_LABELS` in the [configuration source](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/endpoint-provider/src/config/targets.rs).
 
 Helm checks key syntax when you install. The remaining rules are checked when the collector and NICo's init container load the configuration, so a violation shows up as a failed pod.
 

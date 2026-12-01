@@ -230,7 +230,7 @@ class NicoHelmTests(unittest.TestCase):
 
     def test_all_flat_controls_preserve_names_values_and_placement(self):
         """Pass every typed setting through Helm, including false, zero, and []."""
-        source = tomllib.loads((ROOT / "crates/bmc-inventory/tests/fixtures/nico-health-settings.toml").read_text())
+        source = tomllib.loads((ROOT / "crates/endpoint-provider/tests/fixtures/nico-health-settings.toml").read_text())
 
         settings = {
             re.sub(r"_([a-z])", lambda match: match[1].upper(), key): value

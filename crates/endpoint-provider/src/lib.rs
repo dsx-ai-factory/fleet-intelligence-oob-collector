@@ -1,7 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! BMC endpoint discovery, separate from credential resolution and collection.
+//! BMC endpoint discovery, shared configuration, and credential resolution.
 //!
 //! A source returns a complete listing or an error. Callers must not interpret
 //! a discovery error as an empty listing or remove existing targets on failure.
@@ -12,6 +12,7 @@ use std::error::Error;
 
 use async_trait::async_trait;
 
+pub mod config;
 pub mod models;
 pub mod nico;
 pub mod static_source;

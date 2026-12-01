@@ -34,13 +34,13 @@ use bmc_attestation::sink::{
 };
 use bmc_dispatch::{Dispatcher, DispatcherConfig};
 use bmc_error::{SanitizedErrorMessage, bmc_log_address as format_bmc_log_address};
-use bmc_inventory::config;
 use bmc_inventory::models::NodeInventory;
 use bmc_inventory::sink::{
     BackendBatchOutcome, BackendNodeOutcome, BackendSink as InventoryBackendSink, CollectorConfig,
     InventorySink, JsonSink, NicoHealthConfig, OtelGatewayConfig, RuntimeConfig, TableSink,
 };
 use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource, TcpProbeConfig};
+use endpoint_provider::config;
 use futures::stream::{self, Stream, StreamExt};
 use tokio::sync::watch;
 

@@ -19,10 +19,10 @@ mod nico_collectors;
 mod services;
 mod targets;
 
-pub use crate::models::TargetKind;
+pub use crate::models::{Target, TargetKind};
 pub use nico::{NicoConfigOptions, render_nico_config};
 pub use services::{NicoHealthSettings, NicoLogMode, NicoReachabilityLogMode};
 pub use targets::{
-    CollectorConfig, EndpointConfig, SourceConfig, Target, load_config, load_config_async,
+    CollectorConfig, EndpointConfig, SourceConfig, load_config, load_config_async,
     load_source_config, load_target_credentials,
 };

@@ -9,6 +9,7 @@ members = [
     "crates/bmc-dispatch",
     "crates/bmc-error",
     "crates/bmc-inventory",
+    "crates/endpoint-provider",
 ]
 resolver = "3"
 
@@ -26,6 +27,7 @@ backend-client = { path = "crates/backend-client" }
 bmc-dispatch = { path = "crates/bmc-dispatch" }
 bmc-error = { path = "crates/bmc-error" }
 bmc-inventory = { path = "crates/bmc-inventory" }
+endpoint-provider = { path = "crates/endpoint-provider" }
 futures = "0.3"
 http = "1"
 mac_address = "1.2.1"
@@ -69,6 +71,7 @@ name = "bmc-collector"
 path = "src/main.rs"
 
 [dependencies]
+endpoint-provider.workspace = true
 bmc-error.workspace = true
 backend-client.workspace = true
 reqwest.workspace = true

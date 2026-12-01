@@ -16,18 +16,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
-use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use mac_address::MacAddress;
 use serde::Deserialize;
 
-use super::{NicoHealthSettings, TargetKind};
-use crate::endpoint::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
-use crate::endpoint::nico::{NicoRestConfig, NicoRestEndpointSource};
-use crate::endpoint::normalize_value as normalize_config_value;
-use crate::endpoint::{Endpoint, EndpointSource, StaticEndpointSource};
+use super::{NicoHealthSettings, Target, TargetKind};
+use crate::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
+use crate::nico::{NicoRestConfig, NicoRestEndpointSource};
+use crate::normalize_value as normalize_config_value;
+use crate::{Endpoint, EndpointSource, StaticEndpointSource};
 
 const MAX_NICO_LABELS: usize = 32;
 const OOB_LABEL_NAME: &str = "oob";
@@ -204,39 +203,6 @@ impl EndpointConfig {
             bmc_proxy: self.bmc_proxy.clone(),
             nico_health: self.nico_health.clone(),
         })
-    }
-}
-
-#[derive(Clone)]
-pub struct Target {
-    pub kind: TargetKind,
-    pub name: Option<String>,
-    pub compute_zone: Option<String>,
-    pub node_group: Option<String>,
-    pub ip: IpAddr,
-    pub port: Option<u16>,
-    pub mac: MacAddress,
-    pub address: String,
-    pub credentials_profile: Option<String>,
-    pub username: String,
-    pub password: String,
-    pub labels: BTreeMap<String, String>,
-}
-
-impl fmt::Debug for Target {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Target")
-            .field("kind", &self.kind)
-            .field("name", &self.name)
-            .field("compute_zone", &self.compute_zone)
-            .field("node_group", &self.node_group)
-            .field("mac", &self.mac)
-            .field("address", &self.address)
-            .field("username", &self.username)
-            .field("labels", &self.labels)
-            .field("password", &"[REDACTED]")
-            .finish()
     }
 }
 
@@ -1479,8 +1445,7 @@ mod tests {
         impl EndpointSource for FailedSource {
             async fn discover(
                 &self,
-            ) -> Result<crate::endpoint::EndpointSnapshot, crate::endpoint::EndpointSourceError>
-            {
+            ) -> Result<crate::EndpointSnapshot, crate::EndpointSourceError> {
                 Err("discovery unavailable".into())
             }
         }
@@ -1545,14 +1510,11 @@ mod tests {
 
     // This intentionally implements the interface independently of the static
     // adapter so provider tests exercise the shared boundary, not TOML mapping.
-    struct ProviderSource(crate::endpoint::EndpointSnapshot);
+    struct ProviderSource(crate::EndpointSnapshot);
 
     #[async_trait::async_trait]
     impl EndpointSource for ProviderSource {
-        async fn discover(
-            &self,
-        ) -> Result<crate::endpoint::EndpointSnapshot, crate::endpoint::EndpointSourceError>
-        {
+        async fn discover(&self) -> Result<crate::EndpointSnapshot, crate::EndpointSourceError> {
             Ok(self.0.clone())
         }
     }

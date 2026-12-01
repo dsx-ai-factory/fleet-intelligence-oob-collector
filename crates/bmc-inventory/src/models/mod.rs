@@ -19,7 +19,7 @@ mod node;
 mod resources;
 
 pub use latency::{LatencyMeasurement, LatencyMethod, LatencyStatus};
-pub use node::{DomainError, InventoryUuid, NodeInventory, TargetKind};
+pub use node::{DomainError, InventoryUuid, NodeInventory};
 pub use resources::{
     ChassisInventory, DriveInventory, FabricInventory, FirmwareInventory, InventoryCondition,
     InventoryLink, InventoryLinkReference, InventoryLocation, InventoryReference,
@@ -30,3 +30,5 @@ pub use resources::{
 };
 
 pub const INVENTORY_SCHEMA_VERSION: &str = "inventory.v1alpha1";
+
+pub use endpoint_provider::models::TargetKind;
