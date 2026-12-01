@@ -296,7 +296,7 @@ pub fn load_target_credentials(
     mac: &str,
     profile: Option<&str>,
 ) -> Result<(String, String), Box<dyn Error>> {
-    let credentials = CredentialStore::load(file, Path::new("."))?;
+    let credentials = CredentialStore::load(file)?;
     let resolved = credentials.resolve(mac.parse()?, profile)?;
     Ok((resolved.username, resolved.password))
 }
@@ -342,7 +342,6 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
             .credentials_file
             .as_deref()
             .ok_or("static targets require [credentials].file")?,
-        Path::new("."),
     )?;
     let config = parsed.into_static()?;
     config
@@ -409,14 +408,19 @@ fn parse_config_parts(contents: &str, path: &str) -> Result<ParsedConfig, Box<dy
 
 fn parse_raw_config(contents: &str, path: &str) -> Result<Config, Box<dyn Error>> {
     toml::from_str(contents).map_err(|error: toml::de::Error| {
-        // Invalid input may contain secrets; never echo TOML input.
-        let offset = error.span().map(|span| span.start).unwrap_or_default();
-        let hint = if error.message() == "missing field `mac`" {
-            "; mac is required for every static endpoint"
-        } else {
-            ""
-        };
-        format!("invalid TOML config {path} at byte {offset}{hint}; expected static targets with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
+        // Invalid input may contain secrets; never echo TOML input or value-bearing messages.
+        let location = error
+            .span()
+            .and_then(|span| contents.get(..span.start))
+            .map(|before| format!(" at line {}", before.matches('\n').count() + 1))
+            .unwrap_or_default();
+        // serde's missing-field message names only the field, never a value.
+        let detail = error
+            .message()
+            .strip_prefix("missing field ")
+            .map(|field| format!(": missing field {field}"))
+            .unwrap_or_default();
+        format!("invalid TOML config {path}{location}{detail}; expected static targets with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
     })
 }
 
@@ -751,17 +755,28 @@ mod tests {
     }
 
     #[test]
-    fn requires_mac_for_targets() {
-        for ip in ["10.0.0.10", "2001:db8::102:304"] {
-            let input = format!(
-                r#"
-                [[targets]]
-                ip = "{ip}"
-                credentials_profile = "bmc"
-                "#
-            );
-            let error = parse_test_config(&input, "test.toml").expect_err("MAC is required");
-            assert!(error.to_string().contains("mac is required"));
+    fn reports_missing_target_fields_by_name_and_line() {
+        for (field, entry) in [
+            ("mac", r#"ip = "10.0.0.10""#),
+            ("mac", r#"ip = "2001:db8::102:304""#),
+            ("ip", r#"mac = "00:11:22:33:44:55""#),
+        ] {
+            for prefix in [
+                "",
+                "[[targets]]\nip = \"192.0.2.1\"\nmac = \"00:11:22:33:44:66\"\n\n",
+            ] {
+                let input =
+                    format!("{prefix}[[targets]]\n{entry}\ncredentials_profile = \"bmc\"\n");
+                let error = parse_test_config(&input, "test.toml")
+                    .expect_err("required field")
+                    .to_string();
+                assert!(
+                    error.contains(&format!("missing field `{field}`")),
+                    "{error}"
+                );
+                let line = prefix.matches('\n').count() + 1;
+                assert!(error.contains(&format!(" at line {line}:")), "{error}");
+            }
         }
     }
 
@@ -1179,7 +1194,7 @@ mod tests {
             r#"{"unexpected":"sensitive-value"}"#,
         ] {
             std::fs::write(&path, input).unwrap();
-            let error = CredentialStore::load(&path, Path::new("."))
+            let error = CredentialStore::load(&path)
                 .err()
                 .expect("invalid snapshot");
             assert!(!error.to_string().contains("sensitive-value"));

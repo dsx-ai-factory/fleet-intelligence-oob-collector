@@ -49,21 +49,18 @@ pub struct CredentialStore {
 }
 
 impl CredentialStore {
-    pub fn load(path: &Path, config_dir: &Path) -> Result<Self, Box<dyn Error>> {
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            config_dir.join(path)
-        };
-        let content = std::fs::read_to_string(&path).map_err(|error| {
+    /// Read the supplied path as-is; use CredentialsConfig::resolve_path for config-relative paths.
+    pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let content = std::fs::read_to_string(path).map_err(|error| {
             format!(
                 "failed to read credentials.file {}: {error}",
                 path.display()
             )
         })?;
-        Self::parse(&content, &path)
+        Self::parse(&content, path)
     }
 
+    /// Async equivalent of load, using exactly the same path interpretation.
     pub async fn load_async(path: &Path) -> Result<Self, Box<dyn Error>> {
         let content = tokio::fs::read_to_string(path).await.map_err(|error| {
             format!(
@@ -228,7 +225,7 @@ mod tests {
             r#"{"profiles":{"compute":{"username":"fixture-user","password":"first"}}}"#,
         )
         .unwrap();
-        let original = CredentialStore::load(Path::new("credentials.json"), &directory.0).unwrap();
+        let original = CredentialStore::load(&path).unwrap();
         let replacement = directory.0.join("replacement.json");
         std::fs::write(
             &replacement,
