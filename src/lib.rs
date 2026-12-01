@@ -245,7 +245,11 @@ async fn run_runtime_until_shutdown(
         "starting OOB collector"
     );
     let collector_config = options.collector_config_from_env(|name| std::env::var(name))?;
-    let target_config = config::load_config_async(&options.inventory.config).await?;
+    let target_config = tokio::select! {
+        biased;
+        () = shutdown.wait() => return Ok(()),
+        config = config::load_config_async(&options.inventory.config) => config?,
+    };
     let dispatcher = Arc::new(start_dispatcher(
         &options.inventory,
         &target_config.targets,
@@ -278,7 +282,11 @@ async fn run_runtime_until_shutdown(
         let cycle = async {
             let target_config = match initial_config.take() {
                 Some(config) => config,
-                None => config::load_config_async(&options.inventory.config).await?,
+                None => tokio::select! {
+                    biased;
+                    () = shutdown.wait() => return Ok(()),
+                    config = config::load_config_async(&options.inventory.config) => config?,
+                },
             };
             run_collection_cycle(
                 &options,

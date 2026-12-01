@@ -35,7 +35,7 @@ pub struct NicoRestConfig {
     #[serde(default)]
     pub site_id: Option<String>,
     pub oauth2: OAuth2Config,
-    /// Whole-discovery budget, including credential loading, OAuth2, and all pages.
+    /// Timeout for each OAuth2, site, or machine-page HTTP request.
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
 }
@@ -51,7 +51,6 @@ pub struct NicoRestEndpointSource {
     sites_url: Url,
     token_url: Url,
     client: reqwest::Client,
-    timeout: Duration,
 }
 
 impl NicoRestEndpointSource {
@@ -94,7 +93,6 @@ impl NicoRestEndpointSource {
             sites_url,
             token_url,
             client,
-            timeout,
         })
     }
 
@@ -588,9 +586,7 @@ fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
 #[async_trait]
 impl EndpointSource for NicoRestEndpointSource {
     async fn discover(&self) -> Result<EndpointSnapshot> {
-        tokio::time::timeout(self.timeout, self.discover_inner())
-            .await
-            .map_err(|_| "NICo endpoint discovery timed out")?
+        self.discover_inner().await
     }
 }
 
@@ -1849,19 +1845,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_deadline_covers_an_unresponsive_server() {
+    async fn paginated_discovery_can_exceed_one_request_timeout() {
+        let token = CredentialFiles::new("fixture-secret");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut cfg = config(token.0.clone());
+        cfg.timeout_seconds = 1;
+        let mut source = NicoRestEndpointSource::new(cfg).unwrap();
+        source.machines_url = Url::parse(&format!("http://{address}/machine")).unwrap();
+        source.sites_url = source.machines_url.join("/site").unwrap();
+        source.token_url = source.machines_url.join("/token").unwrap();
+        source.client = client_builder(Duration::from_secs(1))
+            .no_proxy()
+            .build()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            for (path, reply) in [
+                (
+                    "/token",
+                    Reply {
+                        status: 200,
+                        pagination: None,
+                        extra_header: String::new(),
+                        body: r#"{"access_token":"fixture-token","token_type":"Bearer"}"#.into(),
+                    },
+                ),
+                ("/site?", site_page()),
+                ("/machine?", page(1, 101, (0..100).map(machine).collect())),
+                ("/machine?", page(2, 101, vec![machine(100)])),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(header_end) =
+                        request.windows(4).position(|part| part == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let length = headers
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                            .unwrap_or(0);
+                        if request.len() >= header_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                assert!(String::from_utf8_lossy(&request).contains(path));
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                let pagination = reply
+                    .pagination
+                    .map(|value| format!("X-Pagination: {value}\r\n"))
+                    .unwrap_or_default();
+                socket.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{pagination}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.body.len(), reply.body
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let endpoints = tokio::time::timeout(Duration::from_secs(10), source.discover())
+            .await
+            .expect("discovery finishes")
+            .expect("each request is within its timeout");
+        assert_eq!(endpoints.len(), 101);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_timeout_bounds_an_unresponsive_token_endpoint() {
         let token = CredentialFiles::new("fixture-secret");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut source = NicoRestEndpointSource::new(config(token.0.clone())).unwrap();
         source.machines_url =
             Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         source.token_url = source.machines_url.join("/token").unwrap();
-        source.client = client_builder(Duration::from_secs(2))
+        source.client = client_builder(Duration::from_millis(100))
             .no_proxy()
             .build()
             .unwrap();
-        source.timeout = Duration::from_millis(100);
-        let error = source.discover().await.unwrap_err().to_string();
-        assert!(error.contains("timed out"));
+        let error = tokio::time::timeout(Duration::from_secs(2), source.discover())
+            .await
+            .expect("HTTP request timeout bounds discovery")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(OAUTH2_FAILED), "{error}");
     }
 }

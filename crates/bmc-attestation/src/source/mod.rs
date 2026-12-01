@@ -160,13 +160,7 @@ impl BmcSession<'_> {
                 };
                 request.send().await?.error_for_status()?.json::<T>().await
             };
-            let classify = |error: &reqwest::Error| {
-                if self.proxy && classify_error(error) == FailureKind::CredentialsRejected {
-                    FailureKind::Permanent
-                } else {
-                    classify_error(error)
-                }
-            };
+            let classify = |error: &reqwest::Error| classify_error(error, self.proxy);
             let result = match idempotency {
                 Idempotency::Retry => {
                     self.gate
@@ -185,7 +179,7 @@ impl BmcSession<'_> {
                 Err(DispatchError::CredentialsRejected)
                     if !self.proxy && !self.credentials_reloaded => {}
                 Err(DispatchError::Transport(err))
-                    if classify_error(&err) == FailureKind::CredentialsRejected
+                    if classify_error(&err, self.proxy) == FailureKind::CredentialsRejected
                         && !self.proxy
                         && !self.credentials_reloaded => {}
                 Err(err) => return Err(err.into()),
@@ -264,7 +258,7 @@ impl RedfishAttestationSource {
         {
             Ok((report, retryable)) => (Ok(report), retryable),
             Err(error) => {
-                let retryable = is_retryable(error.as_ref());
+                let retryable = is_retryable(error.as_ref(), self.proxy_url.is_some());
                 (Err(error.to_string()), retryable)
             }
         };
@@ -323,7 +317,7 @@ impl RedfishAttestationSource {
             {
                 Ok(evidence) => evidences.push(evidence),
                 Err(err) => {
-                    retryable |= is_retryable(err.as_ref());
+                    retryable |= is_retryable(err.as_ref(), session.proxy);
                     component_errors.push(ComponentErrorData {
                         component_id: Some(component.id),
                         message: err.to_string(),
@@ -497,19 +491,22 @@ impl RedfishAttestationSource {
 /// Whether a failed collection could succeed on a later attempt this cycle:
 /// the BMC rejected the credentials, which may since have been rotated, or a
 /// request still failed transiently after its retries.
-fn is_retryable(error: &(dyn Error + 'static)) -> bool {
+fn is_retryable(error: &(dyn Error + 'static), proxy: bool) -> bool {
     match error.downcast_ref::<DispatchError<reqwest::Error>>() {
-        Some(DispatchError::CredentialsRejected) => true,
-        Some(DispatchError::Transport(error)) => classify_error(error) != FailureKind::Permanent,
+        Some(DispatchError::CredentialsRejected) => !proxy,
+        Some(DispatchError::Transport(error)) => {
+            classify_error(error, proxy) != FailureKind::Permanent
+        }
         _ => false,
     }
 }
 
-/// Only a 401 rejects the credentials; a 403 forbids one resource. Timeouts,
+/// Only a direct-BMC 401 rejects local credentials; a proxy 401 is permanent.
+/// A 403 forbids one resource. Timeouts,
 /// failed connections and overload responses are transient.
-fn classify_error(error: &reqwest::Error) -> FailureKind {
+fn classify_error(error: &reqwest::Error, proxy: bool) -> FailureKind {
     match error.status().map(|status| status.as_u16()) {
-        Some(401) => FailureKind::CredentialsRejected,
+        Some(401) if !proxy => FailureKind::CredentialsRejected,
         Some(429 | 502 | 503 | 504) => FailureKind::Transient,
         None if error.is_timeout() || error.is_connect() || error.is_request() => {
             FailureKind::Transient
@@ -925,6 +922,10 @@ mod tests {
                 )
                 .await;
             assert!(failed.result.is_err());
+            assert!(
+                !failed.retryable,
+                "proxy authorization and redirect failures are permanent"
+            );
             assert!(!dispatcher.credentials_rejected(mac));
         }
         server.await.unwrap();
@@ -1263,7 +1264,12 @@ mod tests {
     #[tokio::test]
     async fn transient_component_failures_make_the_target_retryable() {
         use tokio::io::AsyncWriteExt;
-        for (status, retryable) in [(503, true), (404, false)] {
+        for (proxy, status, retryable) in [
+            (false, 503, true),
+            (false, 404, false),
+            (true, 401, false),
+            (true, 503, true),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             // Discovery succeeds; the measurement POST, which is sent once, fails.
@@ -1309,7 +1315,7 @@ mod tests {
                 gate: dispatcher.attestation_gate("bmc-1").unwrap(),
                 reload_credentials: &reload,
                 credentials_reloaded: false,
-                proxy: false,
+                proxy,
             };
             let mut source = RedfishAttestationSource::new(
                 443,
@@ -1404,14 +1410,17 @@ mod tests {
                 .get_json::<serde_json::Value>(&mut session, "/redfish/v1/ComponentIntegrity")
                 .await
                 .expect_err("BMC refuses the request");
-            assert_eq!(is_retryable(error.as_ref()), retryable, "{status}");
+            assert_eq!(is_retryable(error.as_ref(), false), retryable, "{status}");
         }
 
         let skipped: Box<dyn Error> =
             Box::new(DispatchError::<reqwest::Error>::CredentialsRejected);
-        assert!(is_retryable(skipped.as_ref()), "skipped after a 401");
+        assert!(is_retryable(skipped.as_ref(), false), "skipped after a 401");
         let no_components: Box<dyn Error> = "no GPU IRoT ComponentIntegrity resources found".into();
-        assert!(!is_retryable(no_components.as_ref()), "nothing to attest");
+        assert!(
+            !is_retryable(no_components.as_ref(), false),
+            "nothing to attest"
+        );
     }
 
     #[tokio::test]
