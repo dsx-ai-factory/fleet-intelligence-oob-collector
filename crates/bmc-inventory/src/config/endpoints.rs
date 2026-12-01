@@ -1600,10 +1600,13 @@ mod tests {
                 .get(),
             120
         );
-        let endpoint = &resolved.endpoints[0];
-        assert_eq!(endpoint.name.as_deref(), Some("new-name"));
-        assert_eq!(endpoint.compute_zone.as_deref(), Some("new-zone"));
-        assert_eq!(endpoint.node_group.as_deref(), Some("default-group"));
+        let resolved_endpoint = &resolved.endpoints[0];
+        assert_eq!(resolved_endpoint.name.as_deref(), Some("new-name"));
+        assert_eq!(resolved_endpoint.compute_zone.as_deref(), Some("new-zone"));
+        assert_eq!(
+            resolved_endpoint.node_group.as_deref(),
+            Some("default-group")
+        );
         for (key, value) in [
             ("oob", "true"),
             ("machine_name", "new-name"),
@@ -1613,7 +1616,10 @@ mod tests {
             ("facility", "dc1"),
             ("rack", "rack-1"),
         ] {
-            assert_eq!(endpoint.labels.get(key).map(String::as_str), Some(value));
+            assert_eq!(
+                resolved_endpoint.labels.get(key).map(String::as_str),
+                Some(value)
+            );
         }
         // Clearing the name on the next snapshot cannot retain a derived label.
         endpoint.name = None;

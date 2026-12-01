@@ -27,7 +27,7 @@ Attestation identifies configured BMCs by MAC and needs each node's inventory to
 
 ## Partial Collection
 
-A domain failure is recorded in `domainErrors` while successfully collected data remains available. A failure that prevents collection, such as an unavailable Redfish service root, is recorded in `endpointError`.
+A domain failure is recorded in `domainErrors` while successfully collected data remains available. A failure that prevents collection, such as an unavailable Redfish service root, is recorded in `targetError`.
 
 Fabrics and switches are fetched independently. An unreadable member or malformed switch OEM data produces a scoped domain error. Missing collection `Members` is an error rather than an empty result.
 
@@ -49,7 +49,7 @@ Backend consumers use `domainErrors[].domain` and optional `resource` to decide 
 | `firmware` | `null` | Keep stored firmware data. |
 | `fabrics` or `fabrics.switches` | any | Keep the entire stored fabrics section. |
 
-On first ingest, the backend stores available partial data and its domain errors. A `endpointError` records collection failure without updating stored inventory.
+On first ingest, the backend stores available partial data and its domain errors. A `targetError` records collection failure without updating stored inventory.
 
 ## Network Latency Measurement
 
@@ -57,7 +57,7 @@ On first ingest, the backend stores available partial data and its domain errors
 
 Measurement status is `ok`, `unavailable`, `intercepted`, or `disabled`. A check at the start of each local inventory command or runtime inventory phase detects local TCP interception and skips endpoint probes when present. Disable probing with `--disable-latency-probe` or `bmcCollector.latencyProbe.enabled: false`.
 
-ResolvedEndpoints with `endpointError` are not probed. Probe failures do not populate `domainErrors` or `endpointError`.
+Endpoints with `targetError` are not probed. Probe failures do not populate `domainErrors` or `targetError`.
 
 ## Output Conventions
 

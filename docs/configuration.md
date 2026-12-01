@@ -61,7 +61,7 @@ Deploy NICo integration on Kubernetes through Helm. Configure discovery and prox
 
 The local NICo configuration keeps REST authentication in `[endpoint_source.oauth2]` and proxy transport in `[endpoint_source.bmc_proxy]`. Set the proxy TLS paths with `ca_cert_file`, `client_cert_file`, and `client_key_file`. Optional top-level `[labels]` apply to every discovered endpoint. NICo mode rejects top-level `compute_zone` and `node_group`, `[credentials]`, `[[endpoints]]`, `credentials_profile`, and `[nico_health]`; placement comes from the site and health collection stays with the existing NICo service.
 
-## ResolvedEndpoints
+## Endpoints
 
 List one entry under `inventory.endpoints` for each BMC. The collector and NICo hardware health both read this list.
 
@@ -112,9 +112,9 @@ These settings apply to every endpoint unless the endpoint overrides them:
 | --- | --- |
 | `inventory.computeZone` | Default compute zone for static endpoints. Leave empty with NICo discovery. |
 | `inventory.nodeGroup` | Default node group for static endpoints. Leave empty with NICo discovery. |
-| `inventory.labels` | Labels for every endpoint. A endpoint label with the same key wins. |
+| `inventory.labels` | Labels for every endpoint. An endpoint label with the same key wins. |
 
-### ResolvedEndpoint identity
+### Endpoint identity
 
 Fleet Intelligence recognizes a machine by its BMC MAC address, not its IP address. That keeps inventory, attestation, and telemetry for the same machine together even if its IP changes, so every endpoint needs its real BMC MAC.
 
@@ -198,7 +198,7 @@ Every endpoint must end up with a username. If neither source sets a password, t
 
 Override keys follow the same MAC rules as endpoints: any separator or case works, and two keys for the same MAC are rejected.
 
-The collector rejects a credentials file with unknown fields, invalid MACs, malformed JSON, unknown profile names, or a endpoint without a username. Error messages never include credential values.
+The collector rejects a credentials file with unknown fields, invalid MACs, malformed JSON, unknown profile names, or an endpoint without a username. Error messages never include credential values.
 
 ### When credential changes take effect
 
