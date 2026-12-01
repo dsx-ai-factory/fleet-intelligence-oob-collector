@@ -1,11 +1,11 @@
 # Endpoint Provider
 
-This crate owns endpoint discovery and configuration shared by inventory and attestation. It has no dependency on either collection crate.
+This library owns credential-free endpoint discovery for the collector and future service consumers. It has no dependencies on other workspace crates, BMC collection, or Redfish transport. HTTP serving and BMC session exchange can be added to this crate separately.
 
 `EndpointSource` returns a complete, credential-free `EndpointSnapshot` or an error. `StaticEndpointSource` supplies configured endpoints; `NicoRestEndpointSource` discovers machines and placement through NICo REST. Provider-specific API types stay inside their adapter. Sources such as NetBox or Nautobot can implement the same interface.
 
-Shared models live in `models.rs`: `Endpoint`, `EndpointSnapshot`, `TargetKind`, `OAuth2Config`, and `Target`. Configuration loading and finalization apply placement defaults, validate identities and labels, and resolve static BMC credentials. NICo endpoints require the authenticated BMC proxy and omit local BMC credentials. The BMC MAC remains the identity for both collection paths.
+Shared models live in `models.rs`: `Endpoint`, `EndpointSnapshot`, `EndpointKind`, and `OAuth2Config`. An endpoint contains its BMC MAC, management IP/port, name, kind, placement, user labels, and a credential profile reference. Sources own upstream authentication, scope validation, filtering, pagination, and field mapping. The BMC MAC remains the endpoint identity.
 
-`config::load_source_config` loads discovery settings without contacting a provider. `config::load_config_async` resolves the selected provider for one collection cycle. Static configuration tools use `config::load_config`; the NICo health renderer projects the shared endpoint configuration into the bundled health service's format.
+`NicoRestConfig` configures NICo API discovery and OAuth2 credential file references without BMC proxy settings. The collector retains its TOML configuration, resolves BMC credentials and proxy TLS settings, applies collection labels, and renders bundled NICo health configuration through `bmc_inventory::config`. The collector shares the discovered endpoint listing between inventory and attestation.
 
 Run the provider and configuration tests with `cargo test -p endpoint-provider --locked`. See [configuration](../../docs/configuration.md) and the [implementation notes](../../CONTRIBUTING.md#implementation-notes) for the operator settings and runtime contract.

@@ -4,7 +4,6 @@
 //! Shared data and authentication configuration for endpoint sources.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TargetKind {
+pub enum EndpointKind {
     #[default]
     Unknown,
     Compute,
@@ -27,7 +26,7 @@ pub enum TargetKind {
 /// the Fleet Intelligence identity, regardless of where the endpoint came from.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
-    pub kind: TargetKind,
+    pub kind: EndpointKind,
     pub name: Option<String>,
     pub compute_zone: Option<String>,
     pub node_group: Option<String>,
@@ -64,37 +63,4 @@ pub struct OAuth2Config {
     /// Scopes requested from the identity provider; empty omits the scope parameter.
     #[serde(default)]
     pub scopes: Vec<String>,
-}
-
-#[derive(Clone)]
-pub struct Target {
-    pub kind: TargetKind,
-    pub name: Option<String>,
-    pub compute_zone: Option<String>,
-    pub node_group: Option<String>,
-    pub ip: IpAddr,
-    pub port: Option<u16>,
-    pub mac: MacAddress,
-    pub address: String,
-    pub credentials_profile: Option<String>,
-    pub username: String,
-    pub password: String,
-    pub labels: BTreeMap<String, String>,
-}
-
-impl fmt::Debug for Target {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Target")
-            .field("kind", &self.kind)
-            .field("name", &self.name)
-            .field("compute_zone", &self.compute_zone)
-            .field("node_group", &self.node_group)
-            .field("mac", &self.mac)
-            .field("address", &self.address)
-            .field("username", &self.username)
-            .field("labels", &self.labels)
-            .field("password", &"[REDACTED]")
-            .finish()
-    }
 }

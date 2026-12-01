@@ -13,6 +13,8 @@ backend-client.workspace = true
 async-trait.workspace = true
 bmc-dispatch.workspace = true
 bmc-error.workspace = true
+mac_address.workspace = true
+toml.workspace = true
 nv-redfish.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -24,6 +26,5 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-toml.workspace = true
 nv-redfish-bmc-mock.workspace = true
 tokio.workspace = true

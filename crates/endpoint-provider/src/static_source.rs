@@ -1,7 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Endpoint source backed by a parsed static target listing.
+//! Endpoint source backed by a parsed static endpoint listing.
 
 use async_trait::async_trait;
 

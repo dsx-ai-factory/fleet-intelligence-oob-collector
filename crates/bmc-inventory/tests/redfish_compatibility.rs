@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bmc_dispatch::{Dispatcher, DispatcherConfig, DispatchingHttpClient};
+use bmc_inventory::config::Target;
 use bmc_inventory::models::{NodeInventory, TargetKind};
 use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource};
-use endpoint_provider::config::Target;
 use nv_redfish::bmc_http::{BmcCredentials, HttpClient};
 use nv_redfish::core::{BmcError, BmcErrorClass, NoRepair};
 use serde_json::{Value, json};

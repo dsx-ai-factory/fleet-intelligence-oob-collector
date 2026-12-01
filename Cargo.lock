@@ -166,6 +166,7 @@ dependencies = [
  "bmc-dispatch",
  "bmc-error",
  "endpoint-provider",
+ "mac_address",
  "nv-redfish",
  "nv-redfish-bmc-mock",
  "reqwest",
@@ -331,14 +332,11 @@ name = "endpoint-provider"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "bmc-dispatch",
- "bmc-error",
  "mac_address",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
- "toml 0.8.23",
  "tracing",
  "url",
 ]

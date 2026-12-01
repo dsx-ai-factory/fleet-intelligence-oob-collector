@@ -26,11 +26,11 @@ use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
 use url::Url;
 
 use super::resources::collect_report_from_root;
+use crate::config::Target;
 use crate::models::{LatencyMeasurement, NodeInventory};
 use crate::source::assembly::assemble;
 use crate::source::tcp_probe::{self, LatencyProbe};
 use crate::source::{InventorySource, RedfishReport, now_rfc3339};
-use endpoint_provider::config::Target;
 
 type RedfishBmc = HttpBmc<DispatchingHttpClient<nv_redfish::bmc_http::reqwest::Client>>;
 

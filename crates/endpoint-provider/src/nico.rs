@@ -1,8 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! NICo REST machine discovery. BMC credentials and Fleet normalization are
-//! resolved separately by the shared endpoint configuration.
+//! NICo REST machine discovery. Consumers resolve BMC credentials separately.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
@@ -15,7 +14,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
 use super::{Endpoint, EndpointSnapshot, EndpointSource, EndpointSourceError, OAuth2Config};
-use crate::models::TargetKind;
+use crate::models::EndpointKind;
 
 type Result<T> = std::result::Result<T, EndpointSourceError>;
 const PAGE_SIZE: usize = 100;
@@ -32,11 +31,10 @@ pub struct NicoRestConfig {
     /// REST prefix including `/v2`, without organization or resource segments.
     pub api_url: String,
     pub org: String,
-    /// Optional site served by the required BMC proxy.
+    /// Optional site used to scope discovery.
     #[serde(default)]
     pub site_id: Option<String>,
     pub oauth2: OAuth2Config,
-    pub bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig,
     /// Whole-discovery budget, including credential loading, OAuth2, and all pages.
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
@@ -296,24 +294,12 @@ impl NicoRestEndpointSource {
                 .map(|machine| machine.site_id.as_str())
                 .collect();
             if machine_sites.len() > 1 {
-                let names: HashMap<_, _> = sites
-                    .iter()
-                    .map(|site| (site.id.as_str(), site.name.as_str()))
-                    .collect();
                 let sites = machine_sites
                     .into_iter()
-                    .map(|id| {
-                        let name = names.get(id).copied().unwrap_or("name unavailable");
-                        let name: String = name.chars().take(1024).collect();
-                        format!(
-                            "{} ({})",
-                            super::safe_source_reference(id),
-                            bmc_error::SanitizedErrorMessage::new(name)
-                        )
-                    })
+                    .map(super::safe_source_reference)
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Err(format!("NICo machines span multiple sites: {sites}; set endpoint_source.site_id because the BMC proxy serves only one site").into());
+                return Err(format!("NICo machines span multiple sites: {sites}; set endpoint_source.site_id to select one site").into());
             }
         }
         let mut candidates = Vec::new();
@@ -341,12 +327,12 @@ impl NicoRestEndpointSource {
         }
         let endpoints = drop_identity_conflicts(candidates, &mut skips);
         if endpoints.is_empty() {
-            return Err("no usable BMC targets found in NICo endpoint source; check sites, metadata and provider permissions".into());
+            return Err("no usable BMC endpoints found in NICo endpoint source; check sites, metadata and provider permissions".into());
         }
         tracing::info!(
             sites = sites.len(),
             machines = ids.len(),
-            targets = endpoints.len(),
+            endpoints = endpoints.len(),
             skipped_machines = skips.total(),
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "NICo discovery completed"
@@ -753,7 +739,7 @@ impl Machine {
                 super::normalize_value("name", hostname.filter(|name| !name.trim().is_empty()))
                     .map_err(|_| SkipReason::InvalidHostname)?;
             Ok(Endpoint {
-                kind: TargetKind::Compute,
+                kind: EndpointKind::Compute,
                 name,
                 ip,
                 port: None,
@@ -807,14 +793,23 @@ mod tests {
                 client_secret_file: path,
                 scopes: vec!["test-scope".into()],
             },
-            bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig {
-                url: "https://proxy.example.com".into(),
-                ca_cert_file: "/unused/ca.crt".into(),
-                client_cert_file: "/unused/client.crt".into(),
-                client_key_file: "/unused/client.key".into(),
-            },
             timeout_seconds: 2,
         }
+    }
+
+    #[test]
+    fn discovery_config_needs_only_upstream_authentication() {
+        let config: NicoRestConfig = serde_json::from_value(serde_json::json!({
+            "api_url": "https://nico.example.com/v2",
+            "org": "example",
+            "oauth2": {
+                "token_url": "https://idp.example.com/token",
+                "client_id_file": "/unused/client-id",
+                "client_secret_file": "/unused/client-secret"
+            }
+        }))
+        .expect("discovery config without BMC credentials or proxy settings");
+        assert!(NicoRestEndpointSource::new(config).is_ok());
     }
 
     fn machine(index: usize) -> serde_json::Value {
@@ -826,11 +821,11 @@ mod tests {
 
     // The exact decoded value of one query parameter in a recorded request line.
     fn query_value(request: &str, key: &str) -> String {
-        let target = request.split(' ').nth(1).unwrap();
-        let query = target.split_once('?').map_or("", |(_, query)| query);
+        let endpoint = request.split(' ').nth(1).unwrap();
+        let query = endpoint.split_once('?').map_or("", |(_, query)| query);
         url::form_urlencoded::parse(query.as_bytes())
             .find(|(name, _)| name == key)
-            .unwrap_or_else(|| panic!("{key} missing from {target}"))
+            .unwrap_or_else(|| panic!("{key} missing from {endpoint}"))
             .1
             .into_owned()
     }
@@ -1027,7 +1022,7 @@ mod tests {
         assert_eq!(endpoints.len(), 101);
         assert_eq!(endpoints[100].name.as_deref(), Some("host-100"));
         assert_eq!(endpoints[100].mac.to_string(), "02:00:00:00:00:64");
-        assert_eq!(endpoints[0].kind, TargetKind::Compute);
+        assert_eq!(endpoints[0].kind, EndpointKind::Compute);
         assert_eq!(endpoints[0].port, None);
         assert!(endpoints[0].credentials_profile.is_none());
         assert!(endpoints[0].labels.is_empty());
@@ -1302,7 +1297,7 @@ mod tests {
                 }
                 "empty" => {
                     reply = page(1, 0, vec![]);
-                    "no usable BMC targets".into()
+                    "no usable BMC endpoints".into()
                 }
                 _ => {
                     reply.body = "x".repeat(MAX_BODY_BYTES + 1);
@@ -1366,7 +1361,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("no usable BMC targets")
+                .contains("no usable BMC endpoints")
         );
         server.await.unwrap();
     }
@@ -1488,7 +1483,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("no usable BMC targets")
+                .contains("no usable BMC endpoints")
         );
         assert_eq!(server.await.unwrap().len(), 2);
     }
@@ -1547,7 +1542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unscoped_discovery_rejects_multiple_machine_sites_and_lists_their_names() {
+    async fn unscoped_discovery_rejects_multiple_machine_sites_and_lists_safe_ids() {
         let mut other = machine(1);
         other["siteId"] = "site-b".into();
         other["metadata"] = serde_json::Value::Null;
@@ -1555,7 +1550,7 @@ mod tests {
             1,
             3,
             vec![
-                serde_json::json!({"id":"site-id","name":"Site One"}),
+                serde_json::json!({"id":"site-id","name":"https://user:secret@example.com/?token=private"}),
                 serde_json::json!({"id":"site-b","name":"Site Two"}),
                 serde_json::json!({"id":"unused-site","name":"Unused Site"}),
             ],
@@ -1568,15 +1563,13 @@ mod tests {
         )
         .await;
         let error = source.discover().await.unwrap_err().to_string();
-        for expected in [
-            "site-id (Site One)",
-            "site-b (Site Two)",
-            "endpoint_source.site_id",
-            "BMC proxy serves only one site",
-        ] {
+        for expected in ["site-id", "site-b", "endpoint_source.site_id"] {
             assert!(error.contains(expected), "{error}");
         }
         assert!(!error.contains("Unused Site"), "{error}");
+        for private in ["secret", "token=private", "Site Two"] {
+            assert!(!error.contains(private), "{error}");
+        }
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(!requests[1].contains("siteId="));
@@ -1676,7 +1669,7 @@ mod tests {
         second["metadata"]["bmcInfo"]["mac"] = "02:00:00:00:00:00".into();
         let (source, _token, server) = fixture(vec![page(1, 2, vec![machine(0), second])]).await;
         let error = source.discover().await.unwrap_err().to_string();
-        assert!(error.contains("no usable BMC targets"), "{error}");
+        assert!(error.contains("no usable BMC endpoints"), "{error}");
         server.await.unwrap();
     }
 
@@ -1699,7 +1692,7 @@ mod tests {
 
     fn endpoint(index: usize, mac: &str, ip: &str) -> Candidate {
         let endpoint = Endpoint {
-            kind: TargetKind::Compute,
+            kind: EndpointKind::Compute,
             name: None,
             ip: ip.parse().unwrap(),
             port: None,

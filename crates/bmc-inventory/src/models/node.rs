@@ -20,7 +20,7 @@ use bmc_error::{SanitizedErrorMessage, SanitizedUriReference};
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
-use endpoint_provider::models::TargetKind;
+use super::TargetKind;
 
 use super::{
     ChassisInventory, FabricInventory, FirmwareInventory, InventorySourceInfo, LatencyMeasurement,

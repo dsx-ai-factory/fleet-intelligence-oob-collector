@@ -17,10 +17,10 @@
 use bmc_error::SanitizedErrorMessage;
 
 use super::RedfishReport;
+use crate::config::Target;
 use crate::models::{
     INVENTORY_SCHEMA_VERSION, InventorySourceInfo, LatencyMeasurement, NodeInventory,
 };
-use endpoint_provider::config::Target;
 
 pub(super) fn assemble(
     target: Target,

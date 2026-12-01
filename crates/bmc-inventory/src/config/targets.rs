@@ -16,17 +16,18 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
+use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use mac_address::MacAddress;
 use serde::Deserialize;
 
-use super::{NicoHealthSettings, Target, TargetKind};
-use crate::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
-use crate::nico::{NicoRestConfig, NicoRestEndpointSource};
-use crate::normalize_value as normalize_config_value;
-use crate::{Endpoint, EndpointSource, StaticEndpointSource};
+use super::{NicoHealthSettings, TargetKind};
+use endpoint_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
+use endpoint_provider::nico::{NicoRestConfig, NicoRestEndpointSource};
+use endpoint_provider::normalize_value as normalize_config_value;
+use endpoint_provider::{Endpoint, EndpointSource, StaticEndpointSource};
 
 const MAX_NICO_LABELS: usize = 32;
 const OOB_LABEL_NAME: &str = "oob";
@@ -206,6 +207,39 @@ impl EndpointConfig {
     }
 }
 
+#[derive(Clone)]
+pub struct Target {
+    pub kind: TargetKind,
+    pub name: Option<String>,
+    pub compute_zone: Option<String>,
+    pub node_group: Option<String>,
+    pub ip: IpAddr,
+    pub port: Option<u16>,
+    pub mac: MacAddress,
+    pub address: String,
+    pub credentials_profile: Option<String>,
+    pub username: String,
+    pub password: String,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Target {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Target")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("compute_zone", &self.compute_zone)
+            .field("node_group", &self.node_group)
+            .field("mac", &self.mac)
+            .field("address", &self.address)
+            .field("username", &self.username)
+            .field("labels", &self.labels)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -230,7 +264,15 @@ struct Config {
 enum SourceSelection {
     #[default]
     Static,
-    Nico(Box<NicoRestConfig>),
+    Nico(Box<NicoSourceConfig>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NicoSourceConfig {
+    #[serde(flatten)]
+    discovery: NicoRestConfig,
+    bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig,
 }
 
 #[derive(Deserialize)]
@@ -361,7 +403,7 @@ impl ParsedConfig {
         match self.source {
             SourceSelection::Nico(config) => Ok(SourceConfig {
                 source: Box::new(
-                    NicoRestEndpointSource::new(*config)
+                    NicoRestEndpointSource::new(config.discovery)
                         .map_err(|error| error as Box<dyn Error>)?,
                 ),
                 settings: self.settings,
@@ -445,8 +487,8 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     let config_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
     let bmc_proxy = if let SourceSelection::Nico(source) = &mut config.endpoint_source {
         for path in [
-            &mut source.oauth2.client_id_file,
-            &mut source.oauth2.client_secret_file,
+            &mut source.discovery.oauth2.client_id_file,
+            &mut source.discovery.oauth2.client_secret_file,
         ] {
             if path.as_os_str().is_empty() {
                 return Err("OAuth2 client credential paths must not be empty".into());
@@ -1445,7 +1487,8 @@ mod tests {
         impl EndpointSource for FailedSource {
             async fn discover(
                 &self,
-            ) -> Result<crate::EndpointSnapshot, crate::EndpointSourceError> {
+            ) -> Result<endpoint_provider::EndpointSnapshot, endpoint_provider::EndpointSourceError>
+            {
                 Err("discovery unavailable".into())
             }
         }
@@ -1510,11 +1553,14 @@ mod tests {
 
     // This intentionally implements the interface independently of the static
     // adapter so provider tests exercise the shared boundary, not TOML mapping.
-    struct ProviderSource(crate::EndpointSnapshot);
+    struct ProviderSource(endpoint_provider::EndpointSnapshot);
 
     #[async_trait::async_trait]
     impl EndpointSource for ProviderSource {
-        async fn discover(&self) -> Result<crate::EndpointSnapshot, crate::EndpointSourceError> {
+        async fn discover(
+            &self,
+        ) -> Result<endpoint_provider::EndpointSnapshot, endpoint_provider::EndpointSourceError>
+        {
             Ok(self.0.clone())
         }
     }
@@ -1881,9 +1927,12 @@ mod tests {
         let SourceSelection::Nico(config) = parsed.source else {
             panic!("NICo source not selected")
         };
-        assert_eq!(config.oauth2.client_id_file, directory.join("client_id"));
         assert_eq!(
-            config.oauth2.client_secret_file,
+            config.discovery.oauth2.client_id_file,
+            directory.join("client_id")
+        );
+        assert_eq!(
+            config.discovery.oauth2.client_secret_file,
             directory.join("client_secret")
         );
         let selected = load_source_config(path).await.unwrap();

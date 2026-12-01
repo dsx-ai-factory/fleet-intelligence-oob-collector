@@ -1,10 +1,10 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! BMC endpoint discovery, shared configuration, and credential resolution.
+//! BMC endpoint discovery, source configuration, and validation.
 //!
 //! A source returns a complete listing or an error. Callers must not interpret
-//! a discovery error as an empty listing or remove existing targets on failure.
+//! a discovery error as an empty listing or remove existing endpoints on failure.
 //! Sources own their scope and authentication; no provider-specific API types
 //! or BMC passwords belong in the shared endpoint model.
 
@@ -12,19 +12,18 @@ use std::error::Error;
 
 use async_trait::async_trait;
 
-pub mod config;
 pub mod models;
 pub mod nico;
 pub mod static_source;
 
-pub use models::{Endpoint, EndpointSnapshot, OAuth2Config};
+pub use models::{Endpoint, EndpointKind, EndpointSnapshot, OAuth2Config};
 pub use static_source::StaticEndpointSource;
 
-/// Longest name, placement, or label value accepted for a target.
-pub(crate) const MAX_LABEL_VALUE_BYTES: usize = 1024;
+/// Longest name, placement, or label value accepted for an endpoint.
+pub const MAX_LABEL_VALUE_BYTES: usize = 1024;
 
 /// Trim a name or placement value and enforce the shared value limits.
-pub(crate) fn normalize_value(
+pub fn normalize_value(
     context: &str,
     value: Option<String>,
 ) -> Result<Option<String>, Box<dyn Error>> {
@@ -44,7 +43,7 @@ pub(crate) fn normalize_value(
     Ok(value)
 }
 
-/// Discovery can fail without producing a usable target snapshot. Providers
+/// Discovery can fail without producing a usable endpoint snapshot. Providers
 /// must omit credentials, response bodies, and sensitive URLs from errors.
 pub type EndpointSourceError = Box<dyn Error + Send + Sync>;
 
@@ -57,7 +56,7 @@ pub trait EndpointSource: Send + Sync {
 }
 
 /// Write the credential-free source listing for discovery diagnostics. Pass
-/// endpoints with effective placement applied (`SourceConfig::discover`); shared
+/// endpoints with effective placement applied (the caller applies placement defaults); shared
 /// labels and BMC credential resolution have not run yet.
 pub fn write_discovery_json(
     endpoints: &[Endpoint],

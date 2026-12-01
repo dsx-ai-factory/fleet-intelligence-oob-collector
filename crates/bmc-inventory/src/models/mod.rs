@@ -31,4 +31,4 @@ pub use resources::{
 
 pub const INVENTORY_SCHEMA_VERSION: &str = "inventory.v1alpha1";
 
-pub use endpoint_provider::models::TargetKind;
+pub use endpoint_provider::models::EndpointKind as TargetKind;

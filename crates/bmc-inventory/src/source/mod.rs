@@ -22,11 +22,11 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::config::Target;
 use crate::models::{
     ChassisInventory, DomainError, FabricInventory, FirmwareInventory, ManagerInventory,
     NodeInventory, SystemInventory,
 };
-use endpoint_provider::config::Target;
 
 pub use redfish::RedfishSource;
 pub use tcp_probe::{LatencyProbe, TcpProbeConfig};
