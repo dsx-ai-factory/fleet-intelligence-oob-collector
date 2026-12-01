@@ -200,7 +200,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::Discover(args) => {
             let selected = config::load_source_config(&args.config).await?;
             let endpoints = selected.discover().await?;
-            endpoint_provider::write_discovery_json(&endpoints, std::io::stdout().lock())?;
+            endpoint_provider::write_discovery_json(&endpoints, std::io::stdout().lock())
+                .map_err(|error| error as Box<dyn Error>)?;
         }
         Command::Inventory(args) => {
             let format = args.format.into();

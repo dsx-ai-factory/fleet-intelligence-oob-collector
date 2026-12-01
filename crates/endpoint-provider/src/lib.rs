@@ -28,7 +28,7 @@ pub const MAX_LABEL_VALUE_BYTES: usize = 1024;
 pub fn normalize_value(
     context: &str,
     value: Option<String>,
-) -> Result<Option<String>, Box<dyn Error>> {
+) -> Result<Option<String>, EndpointSourceError> {
     let value = match value {
         Some(value) if value.trim().is_empty() => {
             return Err(format!("{context} cannot be blank").into());
@@ -45,8 +45,9 @@ pub fn normalize_value(
     Ok(value)
 }
 
-/// Discovery can fail without producing a usable endpoint snapshot. Providers
-/// must omit credentials, response bodies, and sensitive URLs from errors.
+/// Shared error type for discovery, configuration, and credential resolution.
+/// Safe to return across task boundaries. Errors must omit credentials,
+/// response bodies, and sensitive URLs.
 pub type EndpointSourceError = Box<dyn Error + Send + Sync>;
 
 /// Provider-independent discovery boundary for static configuration and future
@@ -64,7 +65,7 @@ pub trait EndpointSource: Send + Sync {
 pub fn write_discovery_json(
     endpoints: &[Endpoint],
     mut output: impl std::io::Write,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), EndpointSourceError> {
     let records: Vec<_> = endpoints
         .iter()
         .map(|endpoint| {
@@ -97,4 +98,34 @@ pub(crate) fn safe_source_reference(id: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn provider_helpers_can_return_results_from_spawned_tasks() {
+        let records = tokio::spawn(async {
+            let name = normalize_value("name", Some(" node-01 ".into()))?;
+            let config = serde_json::from_value(serde_json::json!([{
+                "ip": "192.0.2.1", "mac": "00:11:22:33:44:55", "name": name
+            }]))?;
+            let source = StaticEndpointSource::from_config(config, "endpoints")?;
+            let endpoints = source.discover().await?;
+            let mut output = Vec::new();
+            write_discovery_json(&endpoints, &mut output)?;
+            Ok::<_, EndpointSourceError>(serde_json::from_slice::<serde_json::Value>(&output)?)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(records[0]["name"], "node-01");
+
+        let error = tokio::spawn(async { normalize_value("name", Some(" ".into())) })
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), "name cannot be blank");
+    }
 }

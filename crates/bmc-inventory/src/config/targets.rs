@@ -169,9 +169,12 @@ impl EndpointDefaults {
     ) -> Result<EffectivePlacement, Box<dyn Error>> {
         let (compute_zone, node_group) = self.placement(endpoint);
         Ok((
-            normalize_config_value(&format!("{context}.name"), endpoint.name.clone())?,
-            normalize_config_value(&format!("{context}.compute_zone"), compute_zone)?,
-            normalize_config_value(&format!("{context}.node_group"), node_group)?,
+            normalize_config_value(&format!("{context}.name"), endpoint.name.clone())
+                .map_err(|error| error as Box<dyn Error>)?,
+            normalize_config_value(&format!("{context}.compute_zone"), compute_zone)
+                .map_err(|error| error as Box<dyn Error>)?,
+            normalize_config_value(&format!("{context}.node_group"), node_group)
+                .map_err(|error| error as Box<dyn Error>)?,
         ))
     }
 }
@@ -189,7 +192,11 @@ impl EndpointConfig {
             .map_err(|error| error as Box<dyn Error>)?;
         require_endpoints(&endpoints)?;
         let credentials = match &self.credentials_file {
-            Some(file) => Some(CredentialStore::load_async(file).await?),
+            Some(file) => Some(
+                CredentialStore::load_async(file)
+                    .await
+                    .map_err(|error| error as Box<dyn Error>)?,
+            ),
             None => None,
         };
         self.resolve_endpoints(&endpoints, credentials.as_ref())
@@ -296,8 +303,10 @@ pub fn load_target_credentials(
     mac: &str,
     profile: Option<&str>,
 ) -> Result<(String, String), Box<dyn Error>> {
-    let credentials = CredentialStore::load(file)?;
-    let resolved = credentials.resolve(mac.parse()?, profile)?;
+    let credentials = CredentialStore::load(file).map_err(|error| error as Box<dyn Error>)?;
+    let resolved = credentials
+        .resolve(mac.parse()?, profile)
+        .map_err(|error| error as Box<dyn Error>)?;
     Ok((resolved.username, resolved.password))
 }
 
@@ -322,7 +331,8 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
             .as_deref()
             .ok_or("static targets require [credentials].file")?,
     )
-    .await?;
+    .await
+    .map_err(|error| error as Box<dyn Error>)?;
     let config = parsed.into_static()?;
     let endpoints = config
         .source
@@ -342,7 +352,8 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
             .credentials_file
             .as_deref()
             .ok_or("static targets require [credentials].file")?,
-    )?;
+    )
+    .map_err(|error| error as Box<dyn Error>)?;
     let config = parsed.into_static()?;
     config
         .settings
@@ -396,7 +407,8 @@ impl ParsedConfig {
 
     fn into_static(self) -> Result<StaticConfig, Box<dyn Error>> {
         Ok(StaticConfig {
-            source: StaticEndpointSource::from_config(self.targets, "targets")?,
+            source: StaticEndpointSource::from_config(self.targets, "targets")
+                .map_err(|error| error as Box<dyn Error>)?,
             settings: self.settings,
         })
     }
@@ -457,8 +469,10 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     nico_health.validate()?;
     validate_nico_labels("labels", &config.labels)?;
     let defaults = EndpointDefaults {
-        compute_zone: normalize_config_value("compute_zone", config.compute_zone)?,
-        node_group: normalize_config_value("node_group", config.node_group)?,
+        compute_zone: normalize_config_value("compute_zone", config.compute_zone)
+            .map_err(|error| error as Box<dyn Error>)?,
+        node_group: normalize_config_value("node_group", config.node_group)
+            .map_err(|error| error as Box<dyn Error>)?,
         labels: config.labels,
     };
     let config_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));

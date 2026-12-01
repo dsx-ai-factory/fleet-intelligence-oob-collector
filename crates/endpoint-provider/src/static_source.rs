@@ -4,7 +4,6 @@
 //! Static endpoint configuration parsing and discovery.
 
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::net::IpAddr;
 
 use async_trait::async_trait;
@@ -37,7 +36,7 @@ pub struct StaticEndpointConfig {
 }
 
 impl StaticEndpointConfig {
-    fn into_endpoint(self, context: &str) -> Result<Endpoint, Box<dyn Error>> {
+    fn into_endpoint(self, context: &str) -> Result<Endpoint, EndpointSourceError> {
         let mac = self.mac;
         if mac.trim().is_empty() {
             return Err(format!("{context}.mac cannot be blank").into());
@@ -79,7 +78,7 @@ impl StaticEndpointSource {
     pub fn from_config(
         endpoints: Vec<StaticEndpointConfig>,
         context: &str,
-    ) -> Result<Self, Box<dyn Error>> {
+    ) -> Result<Self, EndpointSourceError> {
         let endpoints = endpoints
             .into_iter()
             .enumerate()

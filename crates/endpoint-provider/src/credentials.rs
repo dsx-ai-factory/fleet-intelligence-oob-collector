@@ -4,12 +4,13 @@
 //! BMC credential configuration, loading, and Basic Auth resolution.
 
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use mac_address::MacAddress;
 use serde::Deserialize;
+
+use crate::EndpointSourceError;
 
 /// Location of the shared BMC credentials file, separate from endpoint metadata.
 #[derive(Deserialize)]
@@ -50,7 +51,7 @@ pub struct CredentialStore {
 
 impl CredentialStore {
     /// Read the supplied path as-is; use CredentialsConfig::resolve_path for config-relative paths.
-    pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
+    pub fn load(path: &Path) -> Result<Self, EndpointSourceError> {
         let content = std::fs::read_to_string(path).map_err(|error| {
             format!(
                 "failed to read credentials.file {}: {error}",
@@ -61,7 +62,7 @@ impl CredentialStore {
     }
 
     /// Async equivalent of load, using exactly the same path interpretation.
-    pub async fn load_async(path: &Path) -> Result<Self, Box<dyn Error>> {
+    pub async fn load_async(path: &Path) -> Result<Self, EndpointSourceError> {
         let content = tokio::fs::read_to_string(path).await.map_err(|error| {
             format!(
                 "failed to read credentials.file {}: {error}",
@@ -71,7 +72,7 @@ impl CredentialStore {
         Self::parse(&content, path)
     }
 
-    fn parse(content: &str, path: &Path) -> Result<Self, Box<dyn Error>> {
+    fn parse(content: &str, path: &Path) -> Result<Self, EndpointSourceError> {
         let credentials: CredentialFile = serde_json::from_str(content).map_err(|error| {
             // serde errors can contain secrets (for example, an invalid field type).
             format!(
@@ -100,7 +101,7 @@ impl CredentialStore {
         &self,
         mac: MacAddress,
         profile: Option<&str>,
-    ) -> Result<BasicAuthCredentials, Box<dyn Error>> {
+    ) -> Result<BasicAuthCredentials, EndpointSourceError> {
         let profile = profile
             .map(|name| {
                 self.profiles
@@ -225,7 +226,11 @@ mod tests {
             r#"{"profiles":{"compute":{"username":"fixture-user","password":"first"}}}"#,
         )
         .unwrap();
-        let original = CredentialStore::load(&path).unwrap();
+        let original_path = path.clone();
+        let original = tokio::spawn(async move { CredentialStore::load(&original_path) })
+            .await
+            .unwrap()
+            .unwrap();
         let replacement = directory.0.join("replacement.json");
         std::fs::write(
             &replacement,
@@ -233,7 +238,10 @@ mod tests {
         )
         .unwrap();
         std::fs::rename(replacement, &path).unwrap();
-        let rotated = CredentialStore::load_async(&path).await.unwrap();
+        let rotated = tokio::spawn(async move { CredentialStore::load_async(&path).await })
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             original
                 .resolve(MAC.parse().unwrap(), Some("compute"))
@@ -265,12 +273,13 @@ mod tests {
             r#"{"profiles":{"compute":{"username":"fixture-private-user","password":"fixture-private-password"}}}"#,
             Path::new("credentials.json")
         ).unwrap();
-        let credentials = store
-            .resolve(
-                endpoints[0].mac,
-                endpoints[0].credentials_profile.as_deref(),
-            )
-            .unwrap();
+        let endpoint = endpoints[0].clone();
+        let credentials = tokio::spawn(async move {
+            store.resolve(endpoint.mac, endpoint.credentials_profile.as_deref())
+        })
+        .await
+        .unwrap()
+        .unwrap();
         let debug = format!("{credentials:?}");
         let mut output = Vec::new();
         crate::write_discovery_json(&endpoints, &mut output).unwrap();
