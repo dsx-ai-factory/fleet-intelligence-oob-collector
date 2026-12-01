@@ -552,6 +552,7 @@ struct ComponentActions {
 
 #[derive(Debug, Deserialize)]
 struct ComponentAction {
+    #[serde(rename = "target")]
     endpoint: String,
 }
 
@@ -726,6 +727,27 @@ mod tests {
     }
 
     #[test]
+    fn component_candidate_reads_redfish_action_target() {
+        let resource = serde_json::from_value(serde_json::json!({
+            "Id": "GPU_0_IRoT",
+            "Actions": {
+                "#ComponentIntegrity.SPDMGetSignedMeasurements": {
+                    "target": "/redfish/v1/ComponentIntegrity/GPU_0_IRoT/Actions/ComponentIntegrity.SPDMGetSignedMeasurements"
+                }
+            }
+        }))
+        .expect("Redfish ComponentIntegrity resource");
+        let candidate =
+            component_candidate("/redfish/v1/ComponentIntegrity/GPU_0_IRoT".into(), resource)
+                .expect("GPU IRoT candidate");
+        assert_eq!(candidate.id, "GPU_0_IRoT");
+        assert_eq!(
+            candidate.action_endpoint,
+            "/redfish/v1/ComponentIntegrity/GPU_0_IRoT/Actions/ComponentIntegrity.SPDMGetSignedMeasurements"
+        );
+    }
+
+    #[test]
     fn component_candidate_requires_gpu_irot_and_action() {
         let candidate = component_candidate(
             "/redfish/v1/ComponentIntegrity/Custom_0".to_string(),
@@ -825,7 +847,7 @@ mod tests {
                     "GET",
                     "/redfish/v1/ComponentIntegrity/GPU0",
                     200,
-                    r##"{"Id":"GPU0","Name":"GPU IRoT","Actions":{"#ComponentIntegrity.SPDMGetSignedMeasurements":{"endpoint":"/measurements"}}}"##,
+                    r##"{"Id":"GPU0","Name":"GPU IRoT","Actions":{"#ComponentIntegrity.SPDMGetSignedMeasurements":{"target":"/measurements"}}}"##,
                 ),
                 ("POST", "/measurements", 200, r#"{"@odata.id":"/task"}"#),
                 ("GET", "/task", 200, r#"{"TaskState":"Completed"}"#),
@@ -1280,7 +1302,7 @@ mod tests {
                     ),
                     (
                         200,
-                        r##"{"Id":"GPU_0_IRoT","Actions":{"#ComponentIntegrity.SPDMGetSignedMeasurements":{"endpoint":"/measurements"}}}"##,
+                        r##"{"Id":"GPU_0_IRoT","Actions":{"#ComponentIntegrity.SPDMGetSignedMeasurements":{"target":"/measurements"}}}"##,
                     ),
                     (status, "{}"),
                 ] {
