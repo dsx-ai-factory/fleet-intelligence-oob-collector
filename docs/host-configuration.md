@@ -150,7 +150,15 @@ System and Chassis status follow discovery cadence; Manager status follows manag
 | `FLEETINT_OTLP_ENDPOINT` | `http://127.0.0.1:4317` | NICo's metrics/logs destination. |
 | `FLEETINT_METRICS_ENDPOINT` | `127.0.0.1:9009` | NICo's metrics and health listener. |
 
-The packaged `gateway.yaml` listens on loopback: OTLP gRPC at `127.0.0.1:4317`, OTLP HTTP at `127.0.0.1:4318`, and gateway health at `127.0.0.1:13133`. NICo's Prometheus endpoint is `http://127.0.0.1:9009/metrics`. Keep these local listeners private to the host.
+The packaged services bind the following TCP listeners. Keep these local listeners private to the host. The inventory and attestation collector does not open an inbound listener in the packaged static-target configuration.
+
+| Component | Default bind address | Purpose | Override |
+| --- | --- | --- | --- |
+| Gateway | `127.0.0.1:4317` | OTLP gRPC input from NICo | `receivers.otlp.protocols.grpc.endpoint` in `gateway.yaml`; also update NICo's `FLEETINT_OTLP_ENDPOINT` destination. |
+| Gateway | `127.0.0.1:4318` | OTLP HTTP input | `receivers.otlp.protocols.http.endpoint` in `gateway.yaml`; also update any clients using this input. |
+| Gateway | `localhost:8888` | Gateway's own Prometheus metrics at `/metrics`; enabled by default even when omitted from `gateway.yaml` | `service.telemetry.metrics.readers` in `gateway.yaml`; see [resolve a port conflict](#resolve-a-port-conflict). |
+| Gateway | `127.0.0.1:13133` | Gateway health at `/` | `extensions.health_check.endpoint` in `gateway.yaml`. |
+| NICo hardware health | `127.0.0.1:9009` | NICo metrics at `/metrics` and health at `/livez` | `FLEETINT_METRICS_ENDPOINT` in `service.conf`. |
 
 Edit `gateway.yaml` when changing the gateway's own listener addresses or processing/export configuration. Set its log level through `FLEETINT_OTEL_GATEWAY_LOG_LEVEL` in `service.conf`; this takes precedence over the log level in `gateway.yaml`. Changing `FLEETINT_OTLP_ENDPOINT` changes NICo's destination only; it does not change a gateway listener. The gateway uses the same service key as the collector but enrolls separately.
 
@@ -161,6 +169,58 @@ extensions:
   sakauth:
     sak_token: ${env:FLEETINT_SERVICE_KEY}
 ```
+
+### Resolve a port conflict
+
+Before starting the services, check for existing TCP listeners. On Linux hosts with `ss` installed, run:
+
+```bash
+sudo ss -ltnp '( sport = :4317 or sport = :4318 or sport = :8888 or sport = :9009 or sport = :13133 )'
+```
+
+Review the local addresses and owning processes in the output. A wildcard listener such as `0.0.0.0:8888` can also conflict with a loopback listener. If the stack is already running, its own listeners appear too.
+
+Another application can already occupy one of these ports. For example, containerd can occupy port `8888` on hosts enrolled in Lepton. When this port is occupied, `fleetint-otel-gateway.service` exits with an error containing `failed to create meter provider` and `localhost:8888` followed by `bind: address already in use`. NICo can then report connection refusals to `127.0.0.1:4317` because the gateway has not started.
+
+To move only the gateway's self-metrics listener, choose an available loopback port. The example below uses `18889`; check it first:
+
+```bash
+sudo ss -ltnp 'sport = :18889'
+sudoedit /etc/fleetint-oob/gateway.yaml
+```
+
+Under the existing `service.telemetry` mapping, add `metrics` beside `logs`, preserving the other gateway settings. The resulting telemetry section is:
+
+```yaml
+service:
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 18889
+                without_scope_info: true
+                without_type_suffix: true
+                without_units: true
+```
+
+Keep a single `service` mapping in the file, retaining its `extensions` and `pipelines`. The `without_*` settings preserve the default metric naming. This changes the gateway's own metrics endpoint; NICo continues sending BMC metrics and logs to the existing OTLP receiver. Update any scraper of the gateway's self-metrics to use the new port.
+
+Restart the gateway and verify its service state, recent logs, health, and relocated metrics endpoint:
+
+```bash
+sudo systemctl restart fleetint-otel-gateway.service
+systemctl is-active fleetint-otel-gateway.service
+sudo journalctl -u fleetint-otel-gateway.service -n 50 --no-pager
+curl --fail --noproxy '*' http://127.0.0.1:13133/
+curl --fail --noproxy '*' http://127.0.0.1:18889/metrics
+```
+
+The service should remain `active`, and both HTTP checks should succeed. If you changed the health listener too, use its configured address. Confirm that NICo reconnects and fresh telemetry arrives in Fleet Intelligence. For conflicts on another listener, use the override in the table above and restart the affected service; restart NICo too if you change its OTLP destination.
 
 ### Component reporting
 
@@ -210,6 +270,7 @@ For password and service key rotation, follow [rotation and ownership](credentia
 | Service stops with exit status `2` | Invalid settings or an unreadable service key file. Check the service log, correct the setting, and restart the affected service. |
 | Collector repeatedly fails to enroll | Service key validity and scope, backend addresses, host connectivity, proxy, and backend certificate trust. |
 | Inventory cannot read a BMC | Target address/MAC, credential profile or MAC override, and BMC certificate trust if you enabled verification. See [proxy and TLS](host-configuration.md#proxy-and-tls). |
+| Gateway fails with `bind: address already in use` | Identify the occupied listener and follow [resolve a port conflict](#resolve-a-port-conflict). |
 | NICo fails before starting | TOML syntax, a readable credentials file, and valid `[nico_health]` settings. |
 | Services run but telemetry is absent | BMC credentials, NICo logs, the OTLP destination, all gateway URLs, and gateway enrollment/export errors. |
 

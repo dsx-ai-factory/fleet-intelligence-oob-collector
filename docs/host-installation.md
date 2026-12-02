@@ -93,6 +93,10 @@ FLEETINT_SERVICE_KEY_FILE=/etc/fleetint-oob/service-key
 
 The collector and gateway use the same service key. The packaged backend addresses point to Fleet Intelligence. To use another endpoint or change collection settings, see [Configure Linux packages](host-configuration.md).
 
+## Check local ports
+
+Before starting the services, check that their configured TCP listen addresses are available. The defaults use ports `4317`, `4318`, `8888`, `9009`, and `13133` on loopback. Follow [gateway and local listeners](host-configuration.md#gateway-and-local-listeners) for the complete port table, availability check, and instructions for resolving conflicts. In particular, another application using port `8888` prevents the telemetry gateway from starting.
+
 ## Start and verify collection
 
 Start the services and enable them at boot:
