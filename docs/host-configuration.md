@@ -172,7 +172,7 @@ extensions:
 
 ### Resolve a port conflict
 
-Before starting the services, check for existing TCP listeners. On Linux hosts with `ss` installed, run:
+Before starting the services, check for existing TCP listeners. The following command checks the default ports on Linux hosts with `ss` installed. Replace or extend the filter with your configured ports if you changed any listener addresses:
 
 ```bash
 sudo ss -ltnp '( sport = :4317 or sport = :4318 or sport = :8888 or sport = :9009 or sport = :13133 )'
@@ -180,7 +180,7 @@ sudo ss -ltnp '( sport = :4317 or sport = :4318 or sport = :8888 or sport = :900
 
 Review the local addresses and owning processes in the output. A wildcard listener such as `0.0.0.0:8888` can also conflict with a loopback listener. If the stack is already running, its own listeners appear too.
 
-Another application can already occupy one of these ports. For example, containerd can occupy port `8888` on hosts enrolled in Lepton. When this port is occupied, `fleetint-otel-gateway.service` exits with an error containing `failed to create meter provider` and `localhost:8888` followed by `bind: address already in use`. NICo can then report connection refusals to `127.0.0.1:4317` because the gateway has not started.
+Another application can already occupy one of these ports. For example, containerd can occupy port `8888` on hosts enrolled in Lepton. If another process binds the same loopback address and port, or a conflicting wildcard address, `fleetint-otel-gateway.service` exits with an error containing `failed to create meter provider` and `localhost:8888` followed by `bind: address already in use`. NICo can then report connection refusals to `127.0.0.1:4317` because the gateway has not started.
 
 To move only the gateway's self-metrics listener, choose an available loopback port. The example below uses `18889`; check it first:
 

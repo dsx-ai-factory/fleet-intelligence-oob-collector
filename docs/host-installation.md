@@ -95,7 +95,7 @@ The collector and gateway use the same service key. The packaged backend address
 
 ## Check local ports
 
-Before starting the services, check that their configured TCP listen addresses are available. The defaults use ports `4317`, `4318`, `8888`, `9009`, and `13133` on loopback. Follow [gateway and local listeners](host-configuration.md#gateway-and-local-listeners) for the complete port table, availability check, and instructions for resolving conflicts. In particular, another application using port `8888` prevents the telemetry gateway from starting.
+Before starting the services, check that their configured TCP listen addresses are available. The defaults use ports `4317`, `4318`, `8888`, `9009`, and `13133` on loopback. Follow [gateway and local listeners](host-configuration.md#gateway-and-local-listeners) for the complete port table, availability check, and instructions for resolving conflicts. In particular, another application listening on the same loopback address and port `8888`, or a conflicting wildcard address, can prevent the telemetry gateway from starting.
 
 ## Start and verify collection
 
