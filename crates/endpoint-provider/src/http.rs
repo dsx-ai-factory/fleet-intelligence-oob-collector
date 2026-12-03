@@ -242,8 +242,8 @@ async fn get_session(
 ///
 /// The caller owns source configuration and process signals. Credentials are
 /// reloaded at each refresh. Disabled mode performs no discovery or file I/O.
-/// This standalone service has its own admission limit; embedding alongside
-/// collection requires integration with the host's shared BMC limits.
+/// Session operations have their own admission limit, separate from the host's
+/// collection request limits.
 pub async fn serve(
     source: Arc<dyn EndpointSource>,
     credentials_file: Option<PathBuf>,

@@ -73,20 +73,20 @@ See [collection settings](configuration.md#collection-settings) to change the li
 
 ## HTTP endpoint provider
 
-Use `serve-endpoints` to list BMC endpoints and obtain shared Redfish session tokens without Fleet Intelligence enrollment. Run one provider instance for the endpoint population. Enable its loopback HTTP listener explicitly:
+Enable the endpoint API on `run` to list BMC endpoints and obtain shared Redfish session tokens while the collector runs. Run one collector instance serving the endpoint population. Set your Fleet Intelligence service key in `FLEETINT_SERVICE_KEY`, then enable the loopback HTTP listener explicitly:
 
 ```bash
-bmc-collector serve-endpoints --config config.toml --server-mode tcp
+bmc-collector run --config config.toml --backend-url https://api.example.com --server-mode tcp
 ```
 
 | Setting | Behavior |
 | --- | --- |
-| `--server-mode none` (default) | Exit without reading configuration or starting a listener. |
+| `--server-mode none` (default) | Run collection without starting an endpoint API listener. |
 | `--server-mode tcp` | Enable HTTP on a loopback address. |
 | `--server-address` | Default `127.0.0.1:8080`; non-loopback addresses are rejected. |
 | `--server-bmc-ca` | Additional PEM trust anchors for BMC HTTPS; read at startup. |
 
-The server uses the collector configuration and separate BMC credentials file. It exposes two routes:
+The server uses the collector configuration and separate BMC credentials file. It starts concurrently with collection startup, serves requests during enrollment and between collection cycles, and stops with the collector on SIGINT or SIGTERM. A startup or serving failure stops the process and lets collection drain its inventory uploads. It exposes two routes:
 
 | Route | Behavior |
 | --- | --- |
@@ -99,11 +99,11 @@ Cache the returned token in your client and send it in the BMC's `X-Auth-Token` 
 
 The provider verifies new tokens against a protected BMC resource before returning them. Failed or uncertain session creation backs off, and repeated replacements are limited to one per endpoint per 60 seconds. A rejected password stops further logins until the resolved username/password or address changes, or the provider restarts. Rotate incorrect credentials in the shared file to recover. A failed permission check returns an error and backs off; it does not trigger another login within the same request. New session creation is never automatically replayed after an uncertain result.
 
-Discovery and credentials refresh every 30 seconds. Requests read the last accepted list. Failed refreshes retain that list without extending its 120-second deadline; an expired list returns HTTP 503. An explicitly empty static population publishes an empty list. NICo discovery retains its nonempty-population validation. Label changes preserve cached sessions; account or address changes retire them. Retired sessions expire under the BMC's idle policy. Restart after changing the credentials-file path or BMC CA path. Top-level collector labels are excluded; endpoint labels come from the source.
+Discovery and credentials refresh every 30 seconds. Requests read the last accepted list. Failed refreshes retain that list without extending its 120-second deadline; an expired list returns HTTP 503. A refresh with an explicitly empty static population publishes an empty list; collection still requires a nonempty target list. NICo discovery retains its nonempty-population validation. Label changes preserve cached sessions; account or address changes retire them. Retired sessions expire under the BMC's idle policy. Restart after changing the credentials-file path or BMC CA path. Top-level collector labels are excluded; endpoint labels come from the source.
 
 The listener serves plain HTTP on loopback and has no application authentication. Local callers can obtain tokens for configured endpoints, so keep access within the trusted local environment. BMC HTTPS certificate validation remains enabled. Remote BMCs require HTTPS; port 80 is accepted only for loopback development fixtures. Tokens remain in memory and are excluded from discovery and logs. Keep tokens out of client logs and persistent storage.
 
-A token request has a 20-second deadline including lock and admission waits. BMC requests have five-second connect and ten-second total timeouts. Session creation is serialized per endpoint, with at most 64 BMC operations admitted globally. These limits apply to the standalone server. Serving alongside `run`, Unix sockets, and NICo proxy token exchange are deferred. NICo-discovered endpoints can be listed, but the token route returns HTTP 503 without local BMC credentials.
+A token request has a 20-second deadline including lock and admission waits. BMC requests have five-second connect and ten-second total timeouts. Session creation is serialized per endpoint, with at most 64 BMC operations admitted globally. These limits apply to provider session operations separately from inventory and attestation request limits. Unix sockets and NICo proxy token exchange are deferred. NICo-discovered endpoints can be listed, but the token route returns HTTP 503 without local BMC credentials.
 
 ## Host packages
 

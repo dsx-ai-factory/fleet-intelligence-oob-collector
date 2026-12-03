@@ -139,8 +139,7 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | --- | --- |
 | `discover` | Lists endpoints from the configured source without reading BMC passwords or querying hardware. |
 | `inventory` | Collects once and prints a table. Add `--format json` for JSON or `--detail` for more columns. |
-| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. |
-| `serve-endpoints` | Serves discovery and BMC session tokens without backend enrollment. Enable loopback TCP explicitly; see [HTTP endpoint provider](docs/architecture.md#http-endpoint-provider). |
+| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. Add `--server-mode tcp` to serve the [endpoint API](docs/architecture.md#http-endpoint-provider) concurrently. |
 | `render-nico-config --output nico.toml` | Generates NICo configuration that references the credentials file without copying passwords. The Helm chart runs it in NICo's init container. |
 
 `inventory` and `run` share these options. The matching Helm values are in [collection settings](docs/configuration.md#collection-settings).
@@ -184,7 +183,7 @@ These notes describe how the collector works internally. Read them before changi
 | `crates/backend-client` | Backend URL validation, HTTP policy, enrollment transport, and typed HTTP errors |
 | `crates/http-proxy` | Independent backend, BMC, and endpoint-source proxy environment settings; no workspace crate dependencies |
 | `crates/bmc-dispatch` | Shared per-BMC concurrency, rate limiting, and fair scheduling |
-| `crates/endpoint-provider` | Endpoint discovery, source configuration, credential-file loading, Basic Auth resolution, standalone HTTP discovery and Redfish session tokens; shares only the HTTP proxy policy with other workspace crates |
+| `crates/endpoint-provider` | Endpoint discovery, source configuration, credential-file loading, Basic Auth resolution, HTTP discovery and Redfish session tokens; shares only the HTTP proxy policy with other workspace crates |
 | `crates/bmc-inventory` | Collector configuration, provider integration, NICo health rendering, Redfish inventory collection, mapping, and output |
 | `crates/bmc-attestation` | Nonce retrieval, GPU evidence collection, and upload |
 

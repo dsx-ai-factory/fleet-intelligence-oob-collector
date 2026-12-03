@@ -5,9 +5,13 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 struct Directory(PathBuf);
@@ -16,10 +20,7 @@ impl Directory {
         let path = std::env::temp_dir().join(format!(
             "ep-cli-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).unwrap();
         Self(path)
@@ -32,8 +33,8 @@ impl Drop for Directory {
 }
 
 #[tokio::test]
-async fn standalone_cli_serves_metadata_and_empty_static_populations_then_shuts_down() {
-    for empty in [false, true] {
+async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() {
+    for (signal, enroll) in [("-TERM", false), ("-INT", true)] {
         let directory = Directory::new();
         let config = directory.0.join("config.toml");
         let credentials = directory.0.join("credentials.json");
@@ -41,11 +42,12 @@ async fn standalone_cli_serves_metadata_and_empty_static_populations_then_shuts_
         let address = reservation.local_addr().unwrap();
         drop(reservation);
         let origin = format!("http://{address}");
-        let entries = if empty {
-            ""
-        } else {
-            "[[targets]]\nkind = 'compute'\nname = 'fixture-node'\nip = '192.0.2.10'\nmac = '001122334455'\ncredentials_profile = 'fixture'\nlabels = {rack = 'fixture-rack'}\n"
-        };
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bmc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bmc_port = bmc.local_addr().unwrap().port();
+        let entries = format!(
+            "[[targets]]\nkind = 'compute'\nname = 'fixture-node'\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '001122334455'\ncredentials_profile = 'fixture'\nlabels = {{rack = 'fixture-rack'}}\n"
+        );
         std::fs::write(&config, format!("compute_zone = 'fixture-zone'\nnode_group = 'fixture-group'\n[credentials]\nfile = 'credentials.json'\n{entries}")).unwrap();
         std::fs::write(
             &credentials,
@@ -53,15 +55,61 @@ async fn standalone_cli_serves_metadata_and_empty_static_populations_then_shuts_
         )
         .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
-            .args(["serve-endpoints", "--server-mode", "tcp", "--config"])
+            .args(["run", "--server-mode", "tcp", "--config"])
             .arg(&config)
             .arg("--server-address")
             .arg(address.to_string())
+            .args([
+                "--disable-latency-probe",
+                "--insecure-tls",
+                "--target-retry-delay-seconds",
+                "0",
+            ])
+            .args([
+                "--backend-url",
+                &format!("http://{}", backend.local_addr().unwrap()),
+            ])
+            .env("FLEETINT_SERVICE_KEY", "fixture-service-key")
+            .env("NO_PROXY", "*")
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        let (mut enrollment, _) = tokio::time::timeout(Duration::from_secs(5), backend.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let _pending_redfish = if enroll {
+            let mut request = Vec::new();
+            loop {
+                let mut buffer = [0; 4096];
+                let length = enrollment.read(&mut buffer).await.unwrap();
+                assert!(length > 0);
+                request.extend_from_slice(&buffer[..length]);
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    let body_length = headers
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                    if request.len() >= end + 4 + body_length {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"jwtAssertion":"fixture-jwt"}"#;
+            enrollment.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            Some(
+                tokio::time::timeout(Duration::from_secs(5), bmc.accept())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(1))
@@ -86,18 +134,14 @@ async fn standalone_cli_serves_metadata_and_empty_static_populations_then_shuts_
         })
         .await
         .unwrap();
-        if empty {
-            assert!(snapshot["endpoints"].as_array().unwrap().is_empty());
-        } else {
-            let endpoint = &snapshot["endpoints"][0];
-            assert_eq!(endpoint["id"], "00:11:22:33:44:55");
-            assert_eq!(endpoint["name"], "fixture-node");
-            assert_eq!(endpoint["compute_zone"], "fixture-zone");
-            assert_eq!(endpoint["node_group"], "fixture-group");
-            assert_eq!(endpoint["labels"]["rack"], "fixture-rack");
-        }
+        let endpoint = &snapshot["endpoints"][0];
+        assert_eq!(endpoint["id"], "00:11:22:33:44:55");
+        assert_eq!(endpoint["name"], "fixture-node");
+        assert_eq!(endpoint["compute_zone"], "fixture-zone");
+        assert_eq!(endpoint["node_group"], "fixture-group");
+        assert_eq!(endpoint["labels"]["rack"], "fixture-rack");
         let status = Command::new("kill")
-            .args(["-TERM", &child.id().unwrap().to_string()])
+            .args([signal, &child.id().unwrap().to_string()])
             .status()
             .await
             .unwrap();
@@ -116,13 +160,70 @@ async fn standalone_cli_serves_metadata_and_empty_static_populations_then_shuts_
     }
 }
 
-#[test]
-fn disabled_cli_does_not_read_configuration() {
-    assert!(
-        std::process::Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
-            .args(["serve-endpoints", "--config", "/nonexistent/config.toml"])
-            .status()
+#[tokio::test]
+async fn startup_failure_stops_both_runtime_tasks() {
+    for fail_server in [false, true] {
+        let directory = Directory::new();
+        let config = directory.0.join("config.toml");
+        std::fs::write(&config, "[credentials]\nfile = 'credentials.json'\n[[targets]]\nip = '192.0.2.10'\nmac = '001122334455'\ncredentials_profile = 'fixture'\n").unwrap();
+        std::fs::write(
+            directory.0.join("credentials.json"),
+            r#"{"profiles":{"fixture":{"username":"fixture-user","password":"fixture-password"}}}"#,
+        )
+        .unwrap();
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reservation.local_addr().unwrap();
+        let _occupied = if fail_server {
+            Some(reservation)
+        } else {
+            drop(reservation);
+            None
+        };
+        let child = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
+            .args([
+                "run",
+                "--server-mode",
+                "tcp",
+                "--server-address",
+                &address.to_string(),
+                "--config",
+            ])
+            .arg(config)
+            .args([
+                "--backend-url",
+                &format!("http://{}", backend.local_addr().unwrap()),
+            ])
+            .env(
+                "FLEETINT_SERVICE_KEY",
+                if fail_server {
+                    "fixture-service-key"
+                } else {
+                    ""
+                },
+            )
+            .env("NO_PROXY", "*")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
             .unwrap()
-            .success()
-    );
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            if fail_server {
+                error.contains("Address already in use")
+            } else {
+                error.contains("service key is required")
+            },
+            "{error}"
+        );
+        if !fail_server {
+            assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        }
+    }
 }
