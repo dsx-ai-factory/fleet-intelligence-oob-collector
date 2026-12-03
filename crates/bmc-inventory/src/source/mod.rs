@@ -28,7 +28,7 @@ use crate::models::{
     NodeInventory, SystemInventory,
 };
 
-pub use redfish::RedfishSource;
+pub use redfish::{ExpandPolicy, RedfishSource};
 pub use tcp_probe::{LatencyProbe, TcpProbeConfig};
 
 pub mod inventory_domain {
@@ -69,7 +69,7 @@ struct ServiceRootData {
     product: Option<String>,
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())

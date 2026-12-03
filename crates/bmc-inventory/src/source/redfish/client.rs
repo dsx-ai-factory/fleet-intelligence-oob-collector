@@ -20,13 +20,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bmc_dispatch::{Dispatcher, DispatchingHttpClient};
+use bmc_dispatch::{Dispatcher, DispatchingHttpClient, RequestObserver};
 use nv_redfish::ServiceRoot;
 use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
+use serde::Serialize;
 use url::Url;
 
 use super::resources::collect_report_from_root;
 use crate::config::Target;
+use crate::diagnostics::{FailureReports, RequestTrace};
 use crate::models::{LatencyMeasurement, NodeInventory};
 use crate::source::assembly::assemble;
 use crate::source::tcp_probe::{self, LatencyProbe};
@@ -39,6 +41,19 @@ const MAX_REDIRECTS: usize = 3;
 const USER_AGENT: &str = "fleet-intelligence-oob-collector";
 const DEFAULT_REDFISH_PORT: u16 = 443;
 
+/// When the Redfish source reads a collection together with its members in
+/// one `$expand` request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExpandPolicy {
+    /// When the BMC advertises `$expand`, unless nv-redfish turns it off for
+    /// that BMC's platform.
+    #[default]
+    Advertised,
+    /// Never.
+    Off,
+}
+
 #[derive(Clone)]
 pub struct RedfishSource {
     request_timeout: Duration,
@@ -46,6 +61,9 @@ pub struct RedfishSource {
     dispatcher: Arc<Dispatcher>,
     latency_probe: LatencyProbe,
     proxy_url: Option<Url>,
+    expand: ExpandPolicy,
+    observer: Option<Arc<dyn RequestObserver>>,
+    failure_reports: Option<Arc<FailureReports>>,
 }
 
 impl RedfishSource {
@@ -75,7 +93,40 @@ impl RedfishSource {
             dispatcher,
             latency_probe: LatencyProbe::Disabled,
             proxy_url: None,
+            expand: ExpandPolicy::Advertised,
+            observer: None,
+            failure_reports: None,
         })
+    }
+
+    /// Read collections with `$expand` as `expand` says. Diagnostics compare
+    /// policies; collection keeps the default.
+    #[must_use]
+    pub fn with_expand(mut self, expand: ExpandPolicy) -> Self {
+        self.expand = expand;
+        self
+    }
+
+    /// Report every Redfish read attempt to `observer`.
+    #[must_use]
+    pub fn with_request_observer(mut self, observer: Arc<dyn RequestObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Stop saving failure reports, for a read whose caller traces it.
+    #[must_use]
+    pub fn without_failure_reports(mut self) -> Self {
+        self.failure_reports = None;
+        self
+    }
+
+    /// Trace each collection and save a report to `reports` when it fails
+    /// as a whole or in part. The trace replaces any request observer.
+    #[must_use]
+    pub fn with_failure_reports(mut self, reports: FailureReports) -> Self {
+        self.failure_reports = Some(Arc::new(reports));
+        self
     }
 
     pub fn with_proxy(
@@ -163,19 +214,40 @@ impl RedfishSource {
             .ok_or_else(|| format!("no dispatcher endpoint for target {:?}", target.mac))?;
         let bmc = Arc::new(HttpBmc::with_custom_headers(
             DispatchingHttpClient::new(self.client.clone(), gate)
-                .with_proxy_url(self.proxy_url.clone()),
+                .with_proxy_url(self.proxy_url.clone())
+                .with_request_observer(self.observer.clone()),
             bmc_url(&target.address)?,
             credentials,
             CacheSettings::with_capacity(32),
             headers,
         ));
-        Ok((ServiceRoot::new(bmc.clone()).await?, bmc))
+        let root = ServiceRoot::new(bmc.clone()).await?;
+        let root = match self.expand {
+            ExpandPolicy::Advertised => root,
+            ExpandPolicy::Off => root.restrict_expand(),
+        };
+        Ok((root, bmc))
     }
 }
 
 #[async_trait]
 impl InventorySource for RedfishSource {
     async fn collect(&self, target: Target) -> NodeInventory {
+        if let Some(reports) = &self.failure_reports {
+            let trace = Arc::new(RequestTrace::failure_documents_only());
+            let traced = Self {
+                failure_reports: None,
+                ..self.clone()
+            }
+            .with_request_observer(trace.clone());
+            let inventory = traced.collect(target.clone()).await;
+            if inventory.target_error.is_some() || !inventory.domain_errors.is_empty() {
+                reports
+                    .save(&target, &inventory, self.expand, trace.take())
+                    .await;
+            }
+            return inventory;
+        }
         let collected_at = now_rfc3339();
         let result = self.collect_report(&target).await;
         // Probe only targets whose Redfish collection completed.

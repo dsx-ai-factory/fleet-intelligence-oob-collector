@@ -15,10 +15,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::error::Error;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
-use bmc_dispatch::{DispatchError, FailureKind, RequestGate};
+use bmc_dispatch::{
+    DispatchError, FailureKind, ObservedRequest, RequestGate, RequestObserver, RequestOutcome,
+};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -36,6 +39,7 @@ pub struct RedfishAttestationSource {
     task_timeout: Duration,
     task_poll_interval: Duration,
     client: reqwest::Client,
+    observer: Option<Arc<dyn RequestObserver>>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +139,7 @@ impl BmcSession<'_> {
     async fn request_json<T: serde::de::DeserializeOwned>(
         &mut self,
         idempotency: Idempotency,
+        observer: Option<&dyn RequestObserver>,
         request: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<T, Box<dyn Error>> {
         loop {
@@ -158,7 +163,16 @@ impl BmcSession<'_> {
                         request().basic_auth(&self.target.username, Some(&self.target.password))
                     }
                 };
-                request.send().await?.error_for_status()?.json::<T>().await
+                match observer {
+                    None => request
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json::<T>()
+                        .await
+                        .map(Ok),
+                    Some(observer) => observed_send::<T>(request, observer).await,
+                }
             };
             let classify = |error: &reqwest::Error| classify_error(error, self.proxy);
             let result = match idempotency {
@@ -174,7 +188,7 @@ impl BmcSession<'_> {
                 }
             };
             match result {
-                Ok(value) => return Ok(value),
+                Ok(decoded) => return decoded.map_err(Into::into),
                 // Inventory may have latched these credentials already.
                 Err(DispatchError::CredentialsRejected)
                     if !self.proxy && !self.credentials_reloaded => {}
@@ -227,6 +241,64 @@ impl RedfishAttestationSource {
             task_timeout,
             task_poll_interval,
             client,
+            observer: None,
+        })
+    }
+
+    /// Report every request attempt to `observer`.
+    #[must_use]
+    pub fn with_request_observer(mut self, observer: Arc<dyn RequestObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Reads the JSON document at `path`, which may carry a query, the way
+    /// attestation reads, for diagnostics. Credentials are not reloaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read fails or its body is not JSON.
+    pub async fn read_document(
+        &self,
+        target: &crate::config::Target,
+        path: &str,
+        gate: RequestGate,
+    ) -> Result<serde_json::Value, Box<dyn Error>> {
+        let no_reload = |_: &crate::config::Target| -> Result<(String, String), Box<dyn Error>> {
+            Err("diagnostic reads do not reload credentials".into())
+        };
+        let mut session = self.session(target, gate, &no_reload)?;
+        let (path, query) = path
+            .split_once('?')
+            .map_or((path, None), |(path, query)| (path, Some(query)));
+        // Set the path as recorded: rebuilding it from segments would encode
+        // its escapes again and drop a trailing slash.
+        let mut url = session.base_url.clone();
+        url.set_path(path);
+        url.set_query(query);
+        session
+            .request_json(Idempotency::Retry, self.observer.as_deref(), || {
+                self.client.get(url.clone())
+            })
+            .await
+    }
+
+    fn session<'a>(
+        &self,
+        target: &crate::config::Target,
+        gate: RequestGate,
+        reload_credentials: &'a CredentialReloader<'a>,
+    ) -> Result<BmcSession<'a>, Box<dyn Error>> {
+        Ok(BmcSession {
+            target: target.clone(),
+            base_url: match &self.proxy_url {
+                Some(url) => url.clone(),
+                None => bmc_url(&target.address, self.port)?,
+            },
+            gate,
+            reload_credentials,
+            credentials_reloaded: false,
+            proxy: self.proxy_url.is_some(),
         })
     }
 
@@ -279,17 +351,7 @@ impl RedfishAttestationSource {
         gate: RequestGate,
         reload_credentials: &CredentialReloader<'_>,
     ) -> Result<(RedfishAttestationReport, bool), Box<dyn Error>> {
-        let mut session = BmcSession {
-            target: target.clone(),
-            base_url: match &self.proxy_url {
-                Some(url) => url.clone(),
-                None => bmc_url(&target.address, self.port)?,
-            },
-            gate,
-            reload_credentials,
-            credentials_reloaded: false,
-            proxy: self.proxy_url.is_some(),
-        };
+        let mut session = self.session(target, gate, reload_credentials)?;
         self.collect_session_report(&mut session, nonce, request)
             .await
     }
@@ -469,7 +531,9 @@ impl RedfishAttestationSource {
     ) -> Result<T, Box<dyn Error>> {
         let url = join_redfish_path(&session.base_url, path)?;
         session
-            .request_json(Idempotency::Retry, || self.client.get(url.clone()))
+            .request_json(Idempotency::Retry, self.observer.as_deref(), || {
+                self.client.get(url.clone())
+            })
             .await
     }
 
@@ -481,10 +545,108 @@ impl RedfishAttestationSource {
     ) -> Result<T, Box<dyn Error>> {
         let url = join_redfish_path(&session.base_url, path)?;
         session
-            .request_json(Idempotency::SendOnce, || {
+            .request_json(Idempotency::SendOnce, self.observer.as_deref(), || {
                 self.client.post(url.clone()).json(body)
             })
             .await
+    }
+}
+
+/// Sends `request` and reports the attempt to `observer`, with the body it
+/// received. Transport and status failures stay `reqwest` errors, so the
+/// dispatcher classifies them as it does unobserved requests; a body that does
+/// not decode comes back as the inner error, with serde's reason.
+async fn observed_send<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    observer: &dyn RequestObserver,
+) -> Result<Result<T, serde_json::Error>, reqwest::Error> {
+    let (client, request) = request.build_split();
+    let request = request?;
+    let method = request.method().to_string();
+    let path = bmc_dispatch::path_and_query(request.url());
+    let request_document = request
+        .body()
+        .and_then(reqwest::Body::as_bytes)
+        .and_then(|body| serde_json::from_slice(body).ok());
+    let started = Instant::now();
+    let (result, status, body) = match client.execute(request).await {
+        Err(error) => (Err(error), None, None),
+        Ok(response) => {
+            let status = response.status().as_u16();
+            match response.error_for_status_ref().err() {
+                // A failed status wins over its body, which is read only as
+                // far as the limits allow, so recording it cannot delay the
+                // retry the status allows.
+                Some(error) => (Err(error), Some(status), error_body(response).await),
+                None => match response.bytes().await {
+                    Err(error) => (Err(error), Some(status), None),
+                    Ok(body) => (
+                        Ok(serde_json::from_slice::<T>(&body)),
+                        Some(status),
+                        Some(body.to_vec()),
+                    ),
+                },
+            }
+        }
+    };
+    let elapsed = started.elapsed();
+    let document = body
+        .as_deref()
+        .and_then(|body| serde_json::from_slice(body).ok());
+    let text = match (&document, &body) {
+        (None, Some(body)) if !body.is_empty() => Some(String::from_utf8_lossy(body).into_owned()),
+        _ => None,
+    };
+    let (outcome, error) = match &result {
+        Ok(Ok(_)) => (RequestOutcome::Ok, None),
+        Ok(Err(error)) => (RequestOutcome::DecodeError, Some(error.to_string())),
+        Err(error) => (request_outcome(error), Some(error.to_string())),
+    };
+    observer.observe(ObservedRequest {
+        method,
+        path,
+        request_document,
+        elapsed,
+        outcome,
+        status,
+        document,
+        text,
+        error,
+    });
+    result
+}
+
+/// The most of an error response's body a traced request records.
+const ERROR_BODY_LIMIT: usize = 64 * 1024;
+/// The longest a traced request waits for an error response's body.
+const ERROR_BODY_WAIT: Duration = Duration::from_secs(2);
+
+/// Up to [`ERROR_BODY_LIMIT`] bytes of an error response's body, read for at
+/// most [`ERROR_BODY_WAIT`], or `None` if none arrived in time.
+async fn error_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
+    let read = async {
+        let mut body = Vec::new();
+        while body.len() < ERROR_BODY_LIMIT {
+            match response.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        body.truncate(ERROR_BODY_LIMIT);
+        body
+    };
+    tokio::time::timeout(ERROR_BODY_WAIT, read).await.ok()
+}
+
+fn request_outcome(error: &reqwest::Error) -> RequestOutcome {
+    if error.status().is_some() {
+        RequestOutcome::HttpError
+    } else if error.is_decode() {
+        RequestOutcome::DecodeError
+    } else if error.is_timeout() || error.is_connect() || error.is_request() || error.is_body() {
+        RequestOutcome::TransportError
+    } else {
+        RequestOutcome::Error
     }
 }
 
@@ -1132,7 +1294,7 @@ mod tests {
                 .build()
                 .unwrap();
             let error = session
-                .request_json::<serde_json::Value>(Idempotency::Retry, || {
+                .request_json::<serde_json::Value>(Idempotency::Retry, None, || {
                     client.get(format!("http://{address}/redfish/v1"))
                 })
                 .await
@@ -1248,7 +1410,7 @@ mod tests {
                 .build()
                 .unwrap();
             let result = session
-                .request_json::<serde_json::Value>(Idempotency::Retry, || {
+                .request_json::<serde_json::Value>(Idempotency::Retry, None, || {
                     client.get(format!("http://{address}/redfish/v1"))
                 })
                 .await;
@@ -1420,6 +1582,277 @@ mod tests {
         assert!(
             !is_retryable(no_components.as_ref(), false),
             "nothing to attest"
+        );
+    }
+
+    #[derive(Default)]
+    struct Observed(std::sync::Mutex<Vec<ObservedRequest>>);
+
+    impl RequestObserver for Observed {
+        fn observe(&self, request: ObservedRequest) {
+            self.0.lock().unwrap().push(request);
+        }
+    }
+
+    #[tokio::test]
+    async fn observed_requests_carry_what_was_sent_and_received() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url: Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            for (request_line, status, body) in [
+                (
+                    "GET /redfish/v1/ComponentIntegrity ",
+                    200,
+                    r#"{"Members":[{"@odata.id":"/redfish/v1/ComponentIntegrity/GPU0"}]}"#,
+                ),
+                (
+                    "GET /redfish/v1/ComponentIntegrity/GPU0 ",
+                    200,
+                    r##"{"Id":"GPU0","Name":"GPU IRoT","Actions":{"#ComponentIntegrity.SPDMGetSignedMeasurements":{"target":"/measurements"}}}"##,
+                ),
+                ("POST /measurements ", 202, r#"{"@odata.id":"/task"}"#),
+                ("GET /task ", 200, r#"{"TaskState":"Running"}"#),
+                ("GET /task ", 200, r#"{"TaskState":"Completed"}"#),
+                ("GET /measurements/data ", 200, "<html>busy</html>"),
+                (
+                    "GET /redfish/v1/Systems?$expand=. ",
+                    503,
+                    r#"{"error":"busy"}"#,
+                ),
+                (
+                    "GET /redfish/v1/Systems?$expand=. ",
+                    200,
+                    r#"{"Members":[]}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                assert!(request.starts_with(request_line), "{request}");
+                socket.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let mac = "00:11:22:33:44:55";
+        let dispatcher = Dispatcher::start(
+            DispatcherConfig {
+                global_max_in_flight: 1,
+                bmc_max_in_flight: 1,
+                bmc_requests_per_second: 100,
+                bmc_burst: 100,
+                workflow_queue_capacity: 8,
+            },
+            [mac.to_string()],
+        )
+        .unwrap();
+        let observed = Arc::new(Observed::default());
+        let mut source = RedfishAttestationSource::new(
+            443,
+            false,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+        )
+        .unwrap()
+        .with_request_observer(observed.clone());
+        // Only the fixture injects HTTP. Production uses the HTTPS mTLS builder.
+        source.proxy_url = Some(proxy_url);
+        let target = crate::config::Target {
+            name: mac.into(),
+            bmc_mac: mac.into(),
+            address: "https://192.0.2.10".into(),
+            credentials_profile: None,
+            username: String::new(),
+            password: String::new(),
+        };
+        let reload = |_: &crate::config::Target| -> Result<(String, String), Box<dyn Error>> {
+            panic!("proxy mode must never reload BMC credentials")
+        };
+
+        let record = source
+            .collect(
+                target.clone(),
+                NonceData {
+                    nonce: "diagnostic-nonce".into(),
+                    nonce_refresh_timestamp: None,
+                },
+                MeasurementRequest {
+                    measurement_indices: vec![255],
+                },
+                dispatcher.attestation_gate(mac).unwrap(),
+                &reload,
+            )
+            .await;
+        let read = source
+            .read_document(
+                &target,
+                "/redfish/v1/Systems?$expand=.",
+                dispatcher.attestation_gate(mac).unwrap(),
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let report = record.result.unwrap();
+        assert!(report.evidences.is_empty());
+        assert!(
+            report.errors[0].message.contains("expected value"),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(read, serde_json::json!({"Members": []}));
+        let observed = observed.0.lock().unwrap();
+        let summary: Vec<_> = observed
+            .iter()
+            .map(|request| {
+                (
+                    request.method.as_str(),
+                    request.path.as_str(),
+                    request.status,
+                    request.outcome,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "GET",
+                    "/redfish/v1/ComponentIntegrity",
+                    Some(200),
+                    RequestOutcome::Ok
+                ),
+                (
+                    "GET",
+                    "/redfish/v1/ComponentIntegrity/GPU0",
+                    Some(200),
+                    RequestOutcome::Ok
+                ),
+                ("POST", "/measurements", Some(202), RequestOutcome::Ok),
+                ("GET", "/task", Some(200), RequestOutcome::Ok),
+                ("GET", "/task", Some(200), RequestOutcome::Ok),
+                (
+                    "GET",
+                    "/measurements/data",
+                    Some(200),
+                    RequestOutcome::DecodeError
+                ),
+                (
+                    "GET",
+                    "/redfish/v1/Systems?$expand=.",
+                    Some(503),
+                    RequestOutcome::HttpError
+                ),
+                (
+                    "GET",
+                    "/redfish/v1/Systems?$expand=.",
+                    Some(200),
+                    RequestOutcome::Ok
+                ),
+            ]
+        );
+        assert_eq!(
+            observed[2].request_document.as_ref().unwrap()["Nonce"],
+            "diagnostic-nonce"
+        );
+        assert_eq!(
+            observed[4].document.as_ref().unwrap()["TaskState"],
+            "Completed"
+        );
+        assert_eq!(observed[5].text.as_deref(), Some("<html>busy</html>"));
+        assert_eq!(observed[6].document.as_ref().unwrap()["error"], "busy");
+    }
+
+    #[tokio::test]
+    async fn diagnostic_reads_keep_the_recorded_path_and_do_not_wait_on_error_bodies() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url: Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let path = "/redfish/v1/Chassis/Tray%201/";
+        let server = tokio::spawn(async move {
+            // The first answer's headers say 503 and its body never ends.
+            let (mut stalled, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stalled).await;
+            assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+            stalled
+                .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 100\r\n\r\n{\"error\"")
+                .await
+                .unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+            let body = r#"{"Id":"Tray 1"}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stalled
+        });
+        let mac = "00:11:22:33:44:55";
+        let dispatcher = Dispatcher::start(
+            DispatcherConfig {
+                global_max_in_flight: 1,
+                bmc_max_in_flight: 1,
+                bmc_requests_per_second: 100,
+                bmc_burst: 100,
+                workflow_queue_capacity: 8,
+            },
+            [mac.to_string()],
+        )
+        .unwrap();
+        let observed = Arc::new(Observed::default());
+        // A request timeout far longer than the wait for an error body.
+        let mut source = RedfishAttestationSource::new(
+            443,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_millis(1),
+        )
+        .unwrap()
+        .with_request_observer(observed.clone());
+        source.proxy_url = Some(proxy_url);
+        let target = crate::config::Target {
+            name: mac.into(),
+            bmc_mac: mac.into(),
+            address: "https://192.0.2.10".into(),
+            credentials_profile: None,
+            username: String::new(),
+            password: String::new(),
+        };
+
+        let read = tokio::time::timeout(
+            Duration::from_secs(10),
+            source.read_document(&target, path, dispatcher.attestation_gate(mac).unwrap()),
+        )
+        .await
+        .expect("an error body must not hold up the retry")
+        .unwrap();
+        drop(server.await.unwrap());
+
+        assert_eq!(read, serde_json::json!({"Id": "Tray 1"}));
+        let observed = observed.0.lock().unwrap();
+        let summary: Vec<_> = observed
+            .iter()
+            .map(|request| (request.path.as_str(), request.status, request.outcome))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (path, Some(503), RequestOutcome::HttpError),
+                (path, Some(200), RequestOutcome::Ok),
+            ]
         );
     }
 

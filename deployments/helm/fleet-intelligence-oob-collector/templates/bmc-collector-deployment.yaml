@@ -91,6 +91,11 @@ spec:
               valueFrom:
                 secretKeyRef:
                   {{- include "fleet-intelligence-oob-collector.serviceKeySecretRef" . | nindent 18 }}
+            {{- if .Values.bmcCollector.failureReports.enabled }}
+            # `diagnose` run with kubectl exec inherits this and includes the reports.
+            - name: FLEETINT_DIAGNOSTICS_DIR
+              value: /var/lib/fleet-intelligence/failure-reports
+            {{- end }}
             {{- include "fleet-intelligence-oob-collector.proxyEnv" . | nindent 12 }}
           resources:
             {{- toYaml .Values.bmcCollector.resources | nindent 12 }}
@@ -98,6 +103,10 @@ spec:
             - name: hardware-config
               mountPath: /etc/fleet-intelligence
               readOnly: true
+            {{- if .Values.bmcCollector.failureReports.enabled }}
+            - name: failure-reports
+              mountPath: /var/lib/fleet-intelligence/failure-reports
+            {{- end }}
             {{- if eq (default dict .Values.endpointSource).type "nico" }}
             - name: nico-oauth2-credentials
               mountPath: /run/secrets/nico-oauth2
@@ -147,5 +156,11 @@ spec:
             items:
               - key: {{ .Values.credentials.secretKey | quote }}
                 path: credentials.json
+        {{- end }}
+        {{- if .Values.bmcCollector.failureReports.enabled }}
+        # The collector keeps at most 64 MiB of reports here.
+        - name: failure-reports
+          emptyDir:
+            sizeLimit: 256Mi
         {{- end }}
 {{- end }}

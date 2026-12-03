@@ -20,4 +20,4 @@ mod location;
 mod resources;
 mod status;
 
-pub use client::RedfishSource;
+pub use client::{ExpandPolicy, RedfishSource};

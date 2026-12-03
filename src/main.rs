@@ -19,14 +19,15 @@ use std::fs::OpenOptions;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 
 use bmc_inventory::config::{self, NicoConfigOptions};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fleet_intelligence_oob::{
     DEFAULT_BMC_BURST, DEFAULT_BMC_MAX_IN_FLIGHT, DEFAULT_BMC_REQUESTS_PER_SECOND,
     DEFAULT_INVENTORY_INTERVAL_SECONDS, DEFAULT_REDFISH_TIMEOUT_SECONDS,
-    DEFAULT_TARGET_CONCURRENCY, DEFAULT_TARGET_RETRY_DELAY_SECONDS, InventoryFormat,
-    InventoryOptions, RuntimeOptions, run_inventory, run_runtime,
+    DEFAULT_TARGET_CONCURRENCY, DEFAULT_TARGET_RETRY_DELAY_SECONDS, DiagnosticsOptions,
+    InventoryFormat, InventoryOptions, RuntimeOptions, run_diagnostics, run_inventory, run_runtime,
 };
 
 #[derive(Debug, Parser)]
@@ -47,6 +48,57 @@ enum Command {
     Run(RuntimeArgs),
     #[command(about = "Generate NICo static configuration from the collector config")]
     RenderNicoConfig(RenderNicoConfigArgs),
+    #[command(about = "Read and attest named BMCs and print a JSON diagnostics report")]
+    Diagnose(DiagnoseArgs),
+}
+
+#[derive(Debug, Parser)]
+struct DiagnoseArgs {
+    #[arg(short, long, default_value = "config.toml")]
+    config: String,
+
+    /// BMC MAC of a configured target to read. Repeat to read more targets.
+    #[arg(long = "bmc-mac", required = true)]
+    bmc_macs: Vec<String>,
+
+    /// Write the report to this new file, readable only by you, instead of
+    /// standard output. An existing file is never overwritten.
+    #[arg(short, long)]
+    output: Option<String>,
+
+    #[arg(long)]
+    insecure_tls: bool,
+
+    #[arg(long, default_value_t = DEFAULT_BMC_MAX_IN_FLIGHT)]
+    bmc_max_in_flight: u32,
+
+    #[arg(long, default_value_t = DEFAULT_BMC_REQUESTS_PER_SECOND)]
+    bmc_requests_per_second: u64,
+
+    #[arg(long, default_value_t = DEFAULT_BMC_BURST)]
+    bmc_burst: u64,
+
+    #[arg(long, default_value_t = DEFAULT_REDFISH_TIMEOUT_SECONDS)]
+    timeout_seconds: u64,
+
+    /// Skip attestation, which asks the BMC's GPUs for signed measurements.
+    #[arg(long)]
+    skip_attestation: bool,
+
+    /// Skip the survey, which reads every page and member of the BMC's
+    /// Systems, Chassis, Managers, and FirmwareInventory collections.
+    #[arg(long)]
+    skip_survey: bool,
+
+    /// Also read this Redfish path, such as /redfish/v1/Chassis?$skip=50,
+    /// and include the response. Repeat to read more paths.
+    #[arg(long = "path")]
+    paths: Vec<String>,
+
+    /// Include the reports `run` and `inventory` saved in this directory
+    /// when collecting a named BMC failed.
+    #[arg(long, env = "FLEETINT_DIAGNOSTICS_DIR")]
+    diagnostics_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -93,6 +145,11 @@ struct CollectorArgs {
     /// Skip the per-BMC TCP connect latency probe.
     #[arg(long, env = "FLEETINT_DISABLE_LATENCY_PROBE")]
     disable_latency_probe: bool,
+
+    /// Save a diagnostics report in this directory each time collecting a
+    /// BMC's inventory fails, keeping the newest 3 per BMC.
+    #[arg(long, env = "FLEETINT_DIAGNOSTICS_DIR")]
+    diagnostics_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -167,6 +224,7 @@ impl CollectorArgs {
             bmc_burst: self.bmc_burst,
             timeout_seconds: self.timeout_seconds,
             latency_probe: !self.disable_latency_probe,
+            diagnostics_dir: self.diagnostics_dir,
         }
     }
 }
@@ -180,6 +238,23 @@ fn write_private_file(path: &str, contents: &str) -> Result<(), Box<dyn Error>> 
     #[cfg(unix)]
     file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
     file.write_all(contents.as_bytes())?;
+    Ok(())
+}
+
+/// Creates `path` only if nothing, not even a symlink, is there, and leaves
+/// it readable only by its owner.
+fn write_new_private_file(path: &str, contents: &str) -> Result<(), Box<dyn Error>> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("cannot create {path}: {error}"))?;
+    #[cfg(unix)]
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents.as_bytes())?;
+    file.write_all(b"\n")?;
     Ok(())
 }
 
@@ -233,6 +308,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 },
             )?;
             write_private_file(&args.output, &rendered)?;
+        }
+        Command::Diagnose(args) => {
+            // Fail before reading any BMC. Creating the file stays the check
+            // that keeps an existing file safe.
+            if let Some(path) = &args.output
+                && std::fs::symlink_metadata(path).is_ok()
+            {
+                return Err(format!("{path} already exists; choose a new output file").into());
+            }
+            let report = run_diagnostics(DiagnosticsOptions {
+                config: args.config,
+                bmc_macs: args.bmc_macs,
+                insecure_tls: args.insecure_tls,
+                bmc_max_in_flight: args.bmc_max_in_flight,
+                bmc_requests_per_second: args.bmc_requests_per_second,
+                bmc_burst: args.bmc_burst,
+                timeout_seconds: args.timeout_seconds,
+                skip_attestation: args.skip_attestation,
+                skip_survey: args.skip_survey,
+                paths: args.paths,
+                diagnostics_dir: args.diagnostics_dir,
+            })
+            .await?;
+            match &args.output {
+                Some(path) => write_new_private_file(path, &report)?,
+                None => println!("{report}"),
+            }
         }
     }
     Ok(())
