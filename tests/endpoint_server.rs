@@ -38,15 +38,13 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         let directory = Directory::new();
         let config = directory.0.join("config.toml");
         let credentials = directory.0.join("credentials.json");
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reservation.local_addr().unwrap();
-        drop(reservation);
-        let origin = format!("http://{address}");
+        let socket = directory.0.join("api.sock");
+        let origin = "http://localhost";
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bmc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bmc_port = bmc.local_addr().unwrap().port();
         let entries = format!(
-            "[[targets]]\nkind = 'compute'\nname = 'fixture-node'\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '001122334455'\ncredentials_profile = 'fixture'\nlabels = {{rack = 'fixture-rack'}}\n"
+            "[[targets]]\nkind = 'compute'\nname = 'fixture-node'\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '001122334455'\ncredentials_profile = 'fixture'\nlabels = {{rack = 'fixture-rack'}}\n[[targets]]\nip = '192.0.2.11'\nmac = '001122334466'\ncredentials_profile = 'missing'\n"
         );
         std::fs::write(&config, format!("compute_zone = 'fixture-zone'\nnode_group = 'fixture-group'\n[credentials]\nfile = 'credentials.json'\n{entries}")).unwrap();
         std::fs::write(
@@ -55,10 +53,10 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         )
         .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
-            .args(["run", "--server-mode", "tcp", "--config"])
+            .args(["run", "--server-mode", "unix", "--config"])
             .arg(&config)
-            .arg("--server-address")
-            .arg(address.to_string())
+            .arg("--server-socket")
+            .arg(&socket)
             .args([
                 "--disable-latency-probe",
                 "--insecure-tls",
@@ -111,6 +109,7 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
             None
         };
         let client = reqwest::Client::builder()
+            .unix_socket(socket.as_path())
             .no_proxy()
             .timeout(Duration::from_secs(1))
             .build()
@@ -134,6 +133,7 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         })
         .await
         .unwrap();
+        assert_eq!(snapshot["endpoints"].as_array().unwrap().len(), 2);
         let endpoint = &snapshot["endpoints"][0];
         assert_eq!(endpoint["id"], "00:11:22:33:44:55");
         assert_eq!(endpoint["name"], "fixture-node");
@@ -154,7 +154,7 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
                 .success()
         );
         assert!(
-            tokio::net::TcpStream::connect(address).await.is_err(),
+            tokio::net::UnixStream::connect(&socket).await.is_err(),
             "shutdown closes the listener"
         );
     }
@@ -172,21 +172,19 @@ async fn startup_failure_stops_both_runtime_tasks() {
         )
         .unwrap();
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reservation.local_addr().unwrap();
+        let socket = directory.0.join("api.sock");
         let _occupied = if fail_server {
-            Some(reservation)
+            Some(std::os::unix::net::UnixListener::bind(&socket).unwrap())
         } else {
-            drop(reservation);
             None
         };
         let child = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
             .args([
                 "run",
                 "--server-mode",
-                "tcp",
-                "--server-address",
-                &address.to_string(),
+                "unix",
+                "--server-socket",
+                socket.to_str().unwrap(),
                 "--config",
             ])
             .arg(config)
@@ -216,14 +214,14 @@ async fn startup_failure_stops_both_runtime_tasks() {
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
             if fail_server {
-                error.contains("Address already in use")
+                error.contains("already listening")
             } else {
                 error.contains("service key is required")
             },
             "{error}"
         );
         if !fail_server {
-            assert!(tokio::net::TcpStream::connect(address).await.is_err());
+            assert!(tokio::net::UnixStream::connect(&socket).await.is_err());
         }
     }
 }

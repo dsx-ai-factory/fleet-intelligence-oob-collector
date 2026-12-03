@@ -73,37 +73,25 @@ See [collection settings](configuration.md#collection-settings) to change the li
 
 ## HTTP endpoint provider
 
-Enable the endpoint API on `run` to list BMC endpoints and obtain shared Redfish session tokens while the collector runs. Run one collector instance serving the endpoint population. Set your Fleet Intelligence service key in `FLEETINT_SERVICE_KEY`, then enable the loopback HTTP listener explicitly:
+Serve BMC endpoints and shared Redfish session tokens alongside collection:
 
 ```bash
-bmc-collector run --config config.toml --backend-url https://api.example.com --server-mode tcp
+bmc-collector run --config config.toml --backend-url https://api.example.com \
+  --server-mode unix --server-socket /run/fleetint/endpoints.sock
 ```
 
-| Setting | Behavior |
+Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Create the socket's parent directory and arrange shared group access for the collector and NICo health. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
+
+| Route | Request and response |
 | --- | --- |
-| `--server-mode none` (default) | Run collection without starting an endpoint API listener. |
-| `--server-mode tcp` | Enable HTTP on a loopback address. |
-| `--server-address` | Default `127.0.0.1:8080`; non-loopback addresses are rejected. |
-| `--server-bmc-ca` | Additional PEM trust anchors for BMC HTTPS; read at startup. |
+| `GET /v1/endpoints` | Returns `{"endpoints":[...]}` with canonical BMC MAC IDs, addresses, kinds, placement and labels; excludes credentials. |
+| `POST /v1/endpoints/{id}/token` | Send `{}` to obtain `{"type":"session","token":"..."}`. Cache the token in memory and use it as the BMC's `X-Auth-Token`. |
 
-The server uses the collector configuration and separate BMC credentials file. It starts concurrently with collection startup, serves requests during enrollment and between collection cycles, and stops with the collector on SIGINT or SIGTERM. A startup or serving failure stops the process and lets collection drain its inventory uploads. It exposes two routes:
+After a BMC `401`, send `{"rejected_token":"<token you used>"}` to replace it. Concurrent reports for the same token share one replacement, and replacements are limited to one per 60 seconds. A BMC `403` is a permission failure. There is no periodic renewal or background keepalive. Session creation uses the collector's BMC TLS verification setting, including explicit `--insecure-tls` when needed. Keep tokens out of logs and persistent storage.
 
-| Route | Behavior |
-| --- | --- |
-| `GET /v1/endpoints` | Return a complete list with generation, `valid_until`, endpoint IDs, BMC MACs, addresses, kinds, names, placement, and endpoint labels. |
-| `POST /v1/endpoints/{id}/token` | Send `{}` to obtain a shared token. Return fields are `endpoint_id`, `scheme`, `token`, and `generation`. |
+Discovery and credentials refresh every 30 seconds. Failed refreshes log the reason and preserve the last list for at most its original 120-second deadline; expired lists return `503`. Missing endpoint credentials leave discovery available and return `503` for that endpoint's token route. Invalid or duplicate endpoints are skipped with a warning. With serving enabled, collection also skips unusable targets. Labels preserve cached sessions; account or address changes drop them. A login `401` blocks logins until credentials or the address change, or the process restarts; other failures back off for 60 seconds. Restart after changing the credential-file path. NICo endpoints can be listed, but token issuance requires local BMC credentials; proxy token exchange is outside this API.
 
-IDs are uppercase colon-separated BMC MACs. Discovery excludes credentials and tokens. See the [OpenAPI contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/endpoint-provider/openapi.yaml) for JSON fields and error responses.
-
-Cache the returned token in your client and send it in the BMC's `X-Auth-Token` header. After the BMC returns HTTP 401, request a replacement with `{"rejected_generation":"<generation you used>"}`. Concurrent reports for the same generation receive one replacement. HTTP 403 indicates a permission failure; report that failure instead of replacing the token. Tokens have no provider-issued expiry or periodic renewal. The BMC may expire an idle session; the next HTTP 401 triggers the same recovery. Session creation and token validation happen on demand, with no background keepalive.
-
-The provider verifies new tokens against a protected BMC resource before returning them. Failed or uncertain session creation backs off, and repeated replacements are limited to one per endpoint per 60 seconds. A rejected password stops further logins until the resolved username/password or address changes, or the provider restarts. Rotate incorrect credentials in the shared file to recover. A failed permission check returns an error and backs off; it does not trigger another login within the same request. New session creation is never automatically replayed after an uncertain result.
-
-Discovery and credentials refresh every 30 seconds. Requests read the last accepted list. Failed refreshes retain that list without extending its 120-second deadline; an expired list returns HTTP 503. A refresh with an explicitly empty static population publishes an empty list; collection still requires a nonempty target list. NICo discovery retains its nonempty-population validation. Label changes preserve cached sessions; account or address changes retire them. Retired sessions expire under the BMC's idle policy. Restart after changing the credentials-file path or BMC CA path. Top-level collector labels are excluded; endpoint labels come from the source.
-
-The listener serves plain HTTP on loopback and has no application authentication. Local callers can obtain tokens for configured endpoints, so keep access within the trusted local environment. BMC HTTPS certificate validation remains enabled. Remote BMCs require HTTPS; port 80 is accepted only for loopback development fixtures. Tokens remain in memory and are excluded from discovery and logs. Keep tokens out of client logs and persistent storage.
-
-A token request has a 20-second deadline including lock and admission waits. BMC requests have five-second connect and ten-second total timeouts. Session creation is serialized per endpoint, with at most 64 BMC operations admitted globally. These limits apply to provider session operations separately from inventory and attestation request limits. Unix sockets and NICo proxy token exchange are deferred. NICo-discovered endpoints can be listed, but the token route returns HTTP 503 without local BMC credentials.
+See the [two-route API contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/endpoint-provider/openapi.yaml) for endpoint fields and response statuses.
 
 ## Host packages
 

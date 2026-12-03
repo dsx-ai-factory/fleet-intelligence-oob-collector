@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize)]
 pub(super) struct Snapshot {
-    pub generation: String,
-    pub valid_until: u64,
     pub endpoints: Vec<Endpoint>,
 }
 
@@ -47,14 +45,13 @@ impl From<&DiscoveredEndpoint> for Endpoint {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionRequest {
-    pub rejected_generation: Option<String>,
+    pub rejected_token: Option<String>,
 }
 
 // Intentionally no Debug: this is the only secret-bearing API response.
 #[derive(Serialize)]
 pub(super) struct SessionGrant {
-    pub endpoint_id: String,
-    pub scheme: &'static str,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
     pub token: String,
-    pub generation: String,
 }

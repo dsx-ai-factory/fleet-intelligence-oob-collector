@@ -310,6 +310,51 @@ pub async fn load_provider_source_config(path: &str) -> Result<SourceConfig, Box
     parsed.into_source()
 }
 
+/// Collection beside the endpoint API skips unusable records individually so
+/// one missing account or duplicate endpoint cannot stop the shared service.
+pub async fn load_provider_collection_config(
+    path: &str,
+) -> Result<CollectorConfig, Box<dyn Error>> {
+    let selected = load_provider_source_config(path).await?;
+    let endpoints = selected.discover().await?;
+    let credentials = match selected.settings.credentials_file() {
+        Some(path) => Some(
+            CredentialStore::load_async(path)
+                .await
+                .map_err(|error| error as Box<dyn Error>)?,
+        ),
+        None => None,
+    };
+    let mut macs = HashSet::new();
+    let mut addresses = HashSet::new();
+    let mut targets = Vec::new();
+    for endpoint in endpoints {
+        if endpoint.port == Some(0)
+            || !macs.insert(endpoint.mac)
+            || !addresses.insert((endpoint.ip, endpoint.port.unwrap_or(443)))
+        {
+            tracing::warn!(bmc_mac = %endpoint.mac, "skipping invalid or duplicate collection endpoint");
+            continue;
+        }
+        match resolve_endpoints(
+            std::slice::from_ref(&endpoint),
+            credentials.as_ref(),
+            &selected.settings.defaults,
+        ) {
+            Ok(resolved) => targets.extend(resolved),
+            Err(error) => {
+                tracing::warn!(bmc_mac = %endpoint.mac, %error, "skipping unavailable collection endpoint")
+            }
+        }
+    }
+    Ok(CollectorConfig {
+        targets,
+        credentials_file: selected.settings.credentials_file,
+        bmc_proxy: selected.settings.bmc_proxy,
+        nico_health: selected.settings.nico_health,
+    })
+}
+
 /// Synchronous static-only loader for configuration tools such as
 /// `render-nico-config`; the runtime uses `load_config_async`.
 pub fn load_config(path: &str) -> Result<CollectorConfig, Box<dyn Error>> {

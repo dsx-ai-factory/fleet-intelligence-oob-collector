@@ -137,7 +137,7 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | --- | --- |
 | `discover` | Lists endpoints from the configured source without reading BMC passwords or querying hardware. |
 | `inventory` | Collects once and prints a table. Add `--format json` for JSON or `--detail` for more columns. |
-| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. Add `--server-mode tcp` to serve the [endpoint API](docs/architecture.md#http-endpoint-provider) concurrently. |
+| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. Add `--server-mode unix` to serve the [endpoint API](docs/architecture.md#http-endpoint-provider) concurrently. |
 | `render-nico-config --output nico.toml` | Generates NICo configuration that references the credentials file without copying passwords. The Helm chart runs it in NICo's init container. |
 
 `inventory` and `run` share these options. The matching Helm values are in [collection settings](docs/configuration.md#collection-settings).
