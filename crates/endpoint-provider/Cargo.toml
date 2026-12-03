@@ -9,7 +9,6 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
-uuid.workspace = true
 async-trait.workspace = true
 http-proxy.workspace = true
 mac_address.workspace = true

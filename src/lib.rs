@@ -299,6 +299,16 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
     }
 }
 
+async fn load_runtime_targets(
+    options: &RuntimeOptions,
+) -> Result<config::CollectorConfig, Box<dyn Error>> {
+    if options.endpoint_server.mode == endpoint_provider::ServerMode::None {
+        config::load_config_async(&options.inventory.config).await
+    } else {
+        config::load_provider_collection_config(&options.inventory.config).await
+    }
+}
+
 async fn run_runtime_until_shutdown(
     mut options: RuntimeOptions,
     mut shutdown: Shutdown,
@@ -311,7 +321,7 @@ async fn run_runtime_until_shutdown(
     let target_config = tokio::select! {
         biased;
         () = shutdown.wait() => return Ok(()),
-        config = config::load_config_async(&options.inventory.config) => config?,
+        config = load_runtime_targets(&options) => config?,
     };
     let dispatcher = Arc::new(start_dispatcher(
         &options.inventory,
@@ -348,7 +358,7 @@ async fn run_runtime_until_shutdown(
                 None => tokio::select! {
                     biased;
                     () = shutdown.wait() => return Ok(()),
-                    config = config::load_config_async(&options.inventory.config) => config?,
+                    config = load_runtime_targets(&options) => config?,
                 },
             };
             run_collection_cycle(

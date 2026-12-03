@@ -18,7 +18,7 @@ Where to look:
 | Runtime cycle, shutdown, upload batching, re-enrollment | `tests/shutdown.rs`, which runs the collector as a child process against localhost fixtures |
 | Attestation uploads and response matching | `crates/bmc-attestation/src/sink/backend_tests.rs` |
 | BMC credential reload and retry | Attestation source unit tests in `crates/bmc-attestation/src/source/` |
-| Endpoint snapshots, token reuse/replacement, loopback TCP alongside collection, snapshot expiry, shared shutdown, credential rotation, and session validation | `crates/endpoint-provider/src/http_tests.rs`, session unit tests, and `tests/endpoint_server.rs` |
+| Endpoint snapshots, token reuse/replacement, Unix socket permissions and serving alongside collection, snapshot expiry, shared shutdown, credential rotation, and session validation | `crates/endpoint-provider/src/http_tests.rs`, session unit tests, and `tests/endpoint_server.rs` |
 | Backend URL validation, endpoint paths, enrollment, HTTP errors | `crates/backend-client/src/lib.rs` |
 | mTLS selection with invalid unused BMC forward-proxy settings | `tests/bmc_transport.rs`, using OpenSSL-generated disposable identities and isolated child processes |
 
