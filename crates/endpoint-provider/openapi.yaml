@@ -1,0 +1,71 @@
+openapi: 3.1.0
+info:
+  title: Local Endpoint Provider
+  version: 1.0.0
+  description: >-
+    HTTP over a Unix socket with mode 0660. Socket permissions control access.
+    Discovery refreshes every 30 seconds; snapshots expire internally after 120 seconds.
+paths:
+  /v1/endpoints:
+    get:
+      operationId: listEndpoints
+      responses:
+        '200':
+          description: Credential-free endpoint list; Cache-Control is no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [endpoints]
+                properties:
+                  endpoints:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, mac, ip, port, kind]
+                      properties:
+                        id: {type: string, description: Canonical BMC MAC}
+                        mac: {type: string}
+                        ip: {type: string}
+                        port: {type: integer}
+                        kind: {type: string, enum: [compute, nvswitch, power_shelf, unknown]}
+                        name: {type: [string, 'null']}
+                        compute_zone: {type: [string, 'null']}
+                        node_group: {type: [string, 'null']}
+                        labels: {type: object, additionalProperties: {type: string}}
+        '503': {description: Snapshot unavailable or expired}
+  /v1/endpoints/{id}/token:
+    post:
+      operationId: getEndpointToken
+      description: >-
+        Send {} to obtain a cached shared session token. After a BMC 401, send
+        rejected_token with that token; concurrent rejections share one replacement.
+        BMC 403 is a permission failure and must not trigger replacement.
+        Replacements and other failed logins back off for 60 seconds. Login 401
+        blocks logins until the account or address changes, or the provider restarts.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                rejected_token: {type: [string, 'null']}
+      responses:
+        '200':
+          description: Memory-only token; Cache-Control is no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [type, token]
+                properties:
+                  type: {type: string, const: session}
+                  token: {type: string}
+        '404': {description: Unknown endpoint}
+        '502': {description: BMC session creation failed}
+        '503': {description: Snapshot expired or endpoint retired; credentials unavailable or login in cooldown}
+        '504': {description: Token request exceeded its 20-second deadline}

@@ -19,6 +19,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+axum = "0.8"
 async-trait = "0.1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
@@ -58,7 +59,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
-uuid = { version = "1", default-features = false, features = ["v5"] }
+uuid = { version = "1", default-features = false, features = ["v4", "v5"] }
 
 [package]
 name = "fleet-intelligence-oob"
@@ -71,6 +72,7 @@ name = "bmc-collector"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 endpoint-provider.workspace = true
 bmc-error.workspace = true
 backend-client.workspace = true
@@ -83,3 +85,6 @@ futures.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -29,6 +29,34 @@ use fleet_intelligence_oob::{
     InventoryOptions, RuntimeOptions, run_inventory, run_runtime,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ServerMode {
+    None,
+    Unix,
+}
+
+#[derive(Debug, Args)]
+struct ServerArgs {
+    /// Endpoint API listener; disabled unless explicitly enabled.
+    #[arg(long = "server-mode", value_enum, default_value = "none")]
+    mode: ServerMode,
+    /// Endpoint API Unix socket path; its parent directory must exist.
+    #[arg(long = "server-socket", default_value = "/run/fleetint/endpoints.sock")]
+    socket: std::path::PathBuf,
+}
+
+impl From<ServerArgs> for endpoint_provider::Config {
+    fn from(args: ServerArgs) -> Self {
+        Self {
+            mode: match args.mode {
+                ServerMode::None => endpoint_provider::ServerMode::None,
+                ServerMode::Unix => endpoint_provider::ServerMode::Unix(args.socket),
+            },
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "fleet-intelligence-oob", version = bmc_inventory::COLLECTOR_VERSION)]
 #[command(about = "Fleet Intelligence out-of-band collector")]
@@ -97,6 +125,9 @@ struct CollectorArgs {
 
 #[derive(Debug, Parser)]
 struct RuntimeArgs {
+    #[command(flatten)]
+    server: ServerArgs,
+
     #[command(flatten)]
     collector: CollectorArgs,
 
@@ -209,6 +240,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         Command::Run(args) => {
             let format = InventoryFormat::Json;
+            let insecure_tls = args.collector.insecure_tls;
             run_runtime(RuntimeOptions {
                 inventory: args.collector.into_inventory_options(false, format),
                 backend_url: args.backend_url,
@@ -217,6 +249,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 target_retry_delay: (args.target_retry_delay_seconds > 0)
                     .then(|| std::time::Duration::from_secs(args.target_retry_delay_seconds)),
                 log_level,
+                endpoint_server: endpoint_provider::Config {
+                    insecure_tls,
+                    ..args.server.into()
+                },
             })
             .await?
         }
@@ -236,4 +272,40 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_server_is_disabled_by_default() {
+        let cli = Cli::try_parse_from(["bmc-collector", "run"]).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(args.server.mode, ServerMode::None);
+    }
+
+    #[test]
+    fn endpoint_server_can_be_enabled_on_run() {
+        let cli = Cli::try_parse_from([
+            "bmc-collector",
+            "run",
+            "--server-mode",
+            "unix",
+            "--server-socket",
+            "/tmp/endpoints.sock",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("wrong command")
+        };
+        let config: endpoint_provider::Config = args.server.into();
+        assert_eq!(
+            config.mode,
+            endpoint_provider::ServerMode::Unix("/tmp/endpoints.sock".into())
+        );
+        assert!(Cli::try_parse_from(["bmc-collector", "serve-endpoints"]).is_err());
+    }
 }

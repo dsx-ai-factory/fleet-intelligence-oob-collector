@@ -71,6 +71,28 @@ See [collection settings](configuration.md#collection-settings) to change the li
 
 **URLs in BMC data.** BMCs sometimes include full URLs in their responses. Before inventory or attestation data leaves the collector, whether as an upload, JSON, or a table, the collector strips the host, credentials, and query string from Redfish resource links and from URLs inside error and status messages. Links that can't be parsed are replaced with `[URL_REDACTED]`. Inventory fields that are meant to hold addresses, hostnames, and MACs are kept, and attestation evidence and certificates are not changed. This removes URLs only; it doesn't detect other kinds of secrets in BMC text.
 
+## HTTP endpoint provider
+
+Serve BMC endpoints and shared Redfish session tokens alongside collection:
+
+```bash
+bmc-collector run --config config.toml --backend-url https://api.example.com \
+  --server-mode unix --server-socket /run/fleetint/endpoints.sock
+```
+
+Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Create the socket's parent directory and arrange shared group access for the collector and NICo health. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
+
+| Route | Request and response |
+| --- | --- |
+| `GET /v1/endpoints` | Returns `{"endpoints":[...]}` with canonical BMC MAC IDs, addresses, kinds, placement and labels; excludes credentials. |
+| `POST /v1/endpoints/{id}/token` | Send `{}` to obtain `{"type":"session","token":"..."}`. Cache the token in memory and use it as the BMC's `X-Auth-Token`. |
+
+After a BMC `401`, send `{"rejected_token":"<token you used>"}` to replace it. Concurrent reports for the same token share one replacement, and replacements are limited to one per 60 seconds. A BMC `403` is a permission failure. There is no periodic renewal or background keepalive. Session creation uses the collector's BMC TLS verification setting, including explicit `--insecure-tls` when needed. Keep tokens out of logs and persistent storage.
+
+Discovery and credentials refresh every 30 seconds. Failed refreshes log the reason and preserve the last list for at most its original 120-second deadline; expired lists return `503`. Missing endpoint credentials leave discovery available and return `503` for that endpoint's token route. Invalid or duplicate endpoints are skipped with a warning. With serving enabled, collection also skips unusable targets. Labels preserve cached sessions; account or address changes drop them. A login `401` blocks logins until credentials or the address change, or the process restarts; other failures back off for 60 seconds. Restart after changing the credential-file path. NICo endpoints can be listed, but token issuance requires local BMC credentials; proxy token exchange is outside this API.
+
+See the [two-route API contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/endpoint-provider/openapi.yaml) for endpoint fields and response statuses.
+
 ## Host packages
 
 The experimental `fleetint-oob` host package runs the same three components as
