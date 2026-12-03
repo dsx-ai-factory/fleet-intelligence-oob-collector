@@ -20,7 +20,7 @@ endpointSource:
   apiUrl: "" # NICo HTTPS REST prefix, including /v2.
   org: ""
   siteId: "" # Optional proxy site; unset requires discovered machines to share one site.
-  timeoutSeconds: 30 # Whole-discovery budget (1-3600); raise for large organizations.
+  timeoutSeconds: 30 # Per-HTTP-request timeout (1-3600), including OAuth2 and pagination.
   oauth2:
     tokenUrl: "" # OAuth2 token endpoint.
     credentialsSecretName: "" # Keys: client_id and client_secret.

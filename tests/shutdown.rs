@@ -149,6 +149,65 @@ impl Drop for Runtime {
 }
 
 #[tokio::test]
+async fn sigterm_cancels_pending_nico_discovery_before_enrollment() {
+    let token_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = token_server.local_addr().unwrap().port();
+    let config = std::env::temp_dir().join(format!(
+        "fleetint-discovery-shutdown-{}-{}.toml",
+        std::process::id(),
+        NEXT_CONFIG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let credentials = config.with_extension("secret");
+    std::fs::write(&credentials, "fixture-client-credential").unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+        [endpoint_source]
+        type = "nico"
+        api_url = "https://nico.example.com/v2"
+        org = "example"
+        timeout_seconds = 60
+        [endpoint_source.oauth2]
+        token_url = "https://127.0.0.1:{port}/token"
+        client_id_file = {credentials:?}
+        client_secret_file = {credentials:?}
+        [endpoint_source.bmc_proxy]
+        url = "https://proxy.example.com"
+        ca_cert_file = "unused-ca.pem"
+        client_cert_file = "unused-client.pem"
+        client_key_file = "unused-client.key"
+    "#
+        ),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .args(["--backend-url", "https://api.example.com"])
+        .env("FLEETINT_SERVICE_KEY", "example-service-key")
+        .env("NO_PROXY", "*")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut runtime = Runtime {
+        child,
+        config,
+        credentials,
+    };
+    // Hold the local TLS handshake open so discovery cannot reach NICo or enrollment.
+    let (_pending_token, _) = timeout(Duration::from_secs(5), token_server.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.signal("-TERM").await;
+    runtime.expect_clean_exit().await;
+}
+
+#[tokio::test]
 async fn inventory_reports_nico_overrides_from_each_configuration_snapshot() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
