@@ -20,21 +20,27 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bmc_attestation::collector;
 use bmc_attestation::config as attestation_config;
+use bmc_attestation::mapper::{AttestationMapper, RedfishMapper};
 use bmc_attestation::models::BatchAttestation;
 use bmc_attestation::sink::{
     BackendSink as AttestationBackendSink, BatchUploadOutcome,
     HttpBackendClient as AttestationBackendClient, TargetUploadOutcome,
 };
-use bmc_dispatch::{Dispatcher, DispatcherConfig};
+use bmc_attestation::source::{MeasurementRequest, NonceData, RedfishAttestationSource};
+use bmc_dispatch::{Dispatcher, DispatcherConfig, RequestGate};
 use bmc_error::{SanitizedErrorMessage, bmc_log_address as format_bmc_log_address};
 use bmc_inventory::config;
+use bmc_inventory::diagnostics::{
+    self, AttestationRun, DiagnosticsReport, DiagnosticsSettings, DocumentFuture, DocumentReader,
+    FailureReports, Probes, ReadError, RequestTrace,
+};
 use bmc_inventory::models::NodeInventory;
 use bmc_inventory::sink::{
     BackendBatchOutcome, BackendNodeOutcome, BackendSink as InventoryBackendSink, CollectorConfig,
@@ -79,6 +85,29 @@ pub struct InventoryOptions {
     pub bmc_burst: u64,
     pub timeout_seconds: u64,
     pub latency_probe: bool,
+    /// Where to save a diagnostics report when collecting a BMC fails.
+    pub diagnostics_dir: Option<PathBuf>,
+}
+
+impl InventoryOptions {
+    /// Adds failure reports to `source` when a diagnostics directory is set.
+    fn with_failure_reports(&self, source: RedfishSource, bmc_proxy: bool) -> RedfishSource {
+        let Some(directory) = &self.diagnostics_dir else {
+            return source;
+        };
+        source.with_failure_reports(FailureReports::new(
+            directory.clone(),
+            DiagnosticsSettings {
+                bmc_proxy,
+                insecure_tls: self.insecure_tls,
+                timeout_seconds: self.timeout_seconds,
+                bmc_max_in_flight: self.bmc_max_in_flight,
+                bmc_requests_per_second: self.bmc_requests_per_second,
+                bmc_burst: self.bmc_burst,
+                attestation: false,
+            },
+        ))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -836,6 +865,213 @@ async fn upload_attestation(
     sink.write(batch).await
 }
 
+#[derive(Clone, Debug)]
+pub struct DiagnosticsOptions {
+    pub config: String,
+    pub bmc_macs: Vec<String>,
+    pub insecure_tls: bool,
+    pub bmc_max_in_flight: u32,
+    pub bmc_requests_per_second: u64,
+    pub bmc_burst: u64,
+    pub timeout_seconds: u64,
+    pub skip_attestation: bool,
+    /// Skip the survey of the BMC's main collections.
+    pub skip_survey: bool,
+    /// Redfish paths to read and include as they are.
+    pub paths: Vec<String>,
+    /// Where `run` and `inventory` save reports of failed collections.
+    pub diagnostics_dir: Option<PathBuf>,
+}
+
+/// Reads and attests the requested BMCs one at a time, recording every
+/// request, and returns the diagnostics report as JSON. Nothing is uploaded.
+pub async fn run_diagnostics(options: DiagnosticsOptions) -> Result<String, Box<dyn Error>> {
+    diagnostics::check_paths(&options.paths)?;
+    let collector_config = config::load_config_async(&options.config).await?;
+    let targets = diagnostics::select_targets(&collector_config.targets, &options.bmc_macs)?;
+    let dispatcher = Dispatcher::start(
+        DispatcherConfig {
+            global_max_in_flight: options.bmc_max_in_flight as usize,
+            bmc_max_in_flight: options.bmc_max_in_flight,
+            bmc_requests_per_second: options.bmc_requests_per_second,
+            bmc_burst: options.bmc_burst,
+            workflow_queue_capacity: WORKFLOW_QUEUE_CAPACITY,
+        },
+        targets.iter().map(|target| target.mac.to_string()),
+    )?;
+    let dispatcher = Arc::new(dispatcher);
+    let timeout = Duration::from_secs(options.timeout_seconds);
+    let proxy = collector_config.bmc_proxy.as_ref();
+    let source = RedfishSource::new(options.insecure_tls, timeout, Arc::clone(&dispatcher))?
+        .with_proxy(proxy, timeout)?
+        .with_latency_probe(LatencyProbe::for_run(true, TcpProbeConfig::default()).await);
+    let attestation_source = RedfishAttestationSource::new(
+        attestation_config::defaults::DEFAULT_PORT,
+        options.insecure_tls,
+        timeout,
+        attestation_config::defaults::DEFAULT_TASK_TIMEOUT,
+        attestation_config::defaults::DEFAULT_TASK_POLL_INTERVAL,
+    )?
+    .with_proxy(proxy, timeout)?;
+    let credentials_file = collector_config.credentials_file.as_deref();
+
+    let mut results = Vec::with_capacity(targets.len());
+    for (target, attestation_target) in targets.iter().zip(build_attestation_targets(&targets)) {
+        tracing::info!(bmc_mac = %target.mac, "reading BMC for diagnostics");
+        let gate = || {
+            dispatcher
+                .attestation_gate(&attestation_target.name)
+                .ok_or("no dispatcher endpoint for the target")
+        };
+        let inventory = diagnostics::diagnose_inventory(&source, target).await?;
+        let attestation = if options.skip_attestation {
+            Err("skipped with --skip-attestation")
+        } else {
+            Ok(diagnose_attestation(
+                &attestation_source,
+                &attestation_target,
+                gate()?,
+                credentials_file,
+            )
+            .await?)
+        };
+        // Each part reads through its own trace, so its requests stay apart.
+        let traced_reader = || -> Result<_, Box<dyn Error>> {
+            let trace = Arc::new(RequestTrace::default());
+            let reader = AttestationDocuments {
+                source: attestation_source
+                    .clone()
+                    .with_request_observer(trace.clone()),
+                target: attestation_target.clone(),
+                gate: gate()?,
+            };
+            Ok((reader, trace))
+        };
+        let (reader, trace) = traced_reader()?;
+        let interfaces = diagnostics::probe(&reader, &inventory).await;
+        let probes = Probes {
+            bmc_interface_macs: interfaces.macs,
+            bmc_interface_scan_complete: interfaces.complete,
+            requests: trace.take(),
+        };
+        let mut result = diagnostics::assemble(target, inventory, attestation, probes, timeout);
+        if options.skip_survey {
+            result.survey_skipped = Some("skipped with --skip-survey");
+        } else {
+            let (reader, trace) = traced_reader()?;
+            let mut survey = diagnostics::survey(&reader).await;
+            survey.requests = trace.take();
+            result.add_survey(survey);
+        }
+        let (reader, trace) = traced_reader()?;
+        for path in &options.paths {
+            // The trace keeps the response, whatever it is.
+            let _ = reader.read(path).await;
+        }
+        result.paths = trace.take();
+        if let Some(directory) = &options.diagnostics_dir {
+            result.saved_failure_reports =
+                Some(FailureReports::load(directory, &target.mac.to_string()).await);
+        }
+        results.push(result);
+    }
+    let report = DiagnosticsReport::new(
+        DiagnosticsSettings {
+            bmc_proxy: collector_config.bmc_proxy.is_some(),
+            insecure_tls: options.insecure_tls,
+            timeout_seconds: options.timeout_seconds,
+            bmc_max_in_flight: options.bmc_max_in_flight,
+            bmc_requests_per_second: options.bmc_requests_per_second,
+            bmc_burst: options.bmc_burst,
+            attestation: !options.skip_attestation,
+        },
+        results,
+    );
+    Ok(report.to_json()?)
+}
+
+/// Collects attestation from `target` as the collector does, with a nonce
+/// made for this run, recording every request. Nothing is uploaded.
+async fn diagnose_attestation(
+    source: &RedfishAttestationSource,
+    target: &attestation_config::Target,
+    gate: RequestGate,
+    credentials_file: Option<&Path>,
+) -> Result<AttestationRun, Box<dyn Error>> {
+    let trace = Arc::new(RequestTrace::default());
+    let nonce = diagnostic_nonce();
+    let record = source
+        .clone()
+        .with_request_observer(trace.clone())
+        .collect(
+            target.clone(),
+            NonceData {
+                nonce: nonce.clone(),
+                nonce_refresh_timestamp: None,
+            },
+            MeasurementRequest {
+                measurement_indices: attestation_config::defaults::DEFAULT_MEASUREMENT_INDICES
+                    .to_vec(),
+            },
+            gate,
+            &|target| {
+                config::load_target_credentials(
+                    credentials_file.ok_or("NICo proxy mode has no BMC credentials")?,
+                    &target.bmc_mac,
+                    target.credentials_profile.as_deref(),
+                )
+            },
+        )
+        .await;
+    Ok(AttestationRun::new(
+        nonce,
+        &RedfishMapper.map(record),
+        &trace,
+    )?)
+}
+
+/// 32 random bytes as hex, the form of a backend nonce. The evidence it
+/// signs is never uploaded, so it needs no cryptographic randomness.
+fn diagnostic_nonce() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    (0..4u8)
+        .map(|word| format!("{:016x}", RandomState::new().hash_one(word)))
+        .collect()
+}
+
+/// The status of an attestation read the BMC answered with an error.
+fn http_status(error: &(dyn Error + 'static)) -> Option<u16> {
+    let transport = match error.downcast_ref::<bmc_dispatch::DispatchError<reqwest::Error>>() {
+        Some(bmc_dispatch::DispatchError::Transport(error)) => Some(error),
+        Some(_) => None,
+        None => error.downcast_ref::<reqwest::Error>(),
+    };
+    transport
+        .and_then(reqwest::Error::status)
+        .map(|status| status.as_u16())
+}
+
+/// Reads documents the way attestation does, for the reads diagnostics adds.
+struct AttestationDocuments {
+    source: RedfishAttestationSource,
+    target: attestation_config::Target,
+    gate: RequestGate,
+}
+
+impl DocumentReader for AttestationDocuments {
+    fn read<'a>(&'a self, path: &'a str) -> DocumentFuture<'a> {
+        Box::pin(async move {
+            self.source
+                .read_document(&self.target, path, self.gate.clone())
+                .await
+                .map_err(|error| ReadError {
+                    status: http_status(error.as_ref()),
+                    message: error.to_string(),
+                })
+        })
+    }
+}
+
 pub async fn run_inventory(options: InventoryOptions) -> Result<(), Box<dyn Error>> {
     let collector_config = config::load_config_async(&options.config).await?;
     let dispatcher = Arc::new(start_dispatcher(&options, &collector_config.targets)?);
@@ -873,6 +1109,7 @@ async fn collect_and_upload_inventory(
         .with_latency_probe(
             LatencyProbe::for_run(options.latency_probe, TcpProbeConfig::default()).await,
         );
+    let source = options.with_failure_reports(source, retry.bmc_proxy.is_some());
     let channel_capacity = target_concurrency.saturating_mul(2).max(1);
     let (tx, mut rx) = tokio::sync::mpsc::channel(channel_capacity);
     // JoinSet aborts the producer if an upload error exits this scope early.
@@ -1396,6 +1633,7 @@ async fn collect_inventory_targets(
         .with_latency_probe(
             LatencyProbe::for_run(options.latency_probe, TcpProbeConfig::default()).await,
         );
+    let source = options.with_failure_reports(source, proxy.is_some());
 
     Ok(inventory_collections(
         &source,
@@ -1720,6 +1958,7 @@ mod tests {
                 bmc_burst: 1,
                 timeout_seconds: 1,
                 latency_probe: false,
+                diagnostics_dir: None,
             },
             backend_url: Some("https://private.example.com".to_string()),
             service_key: Some("must-not-be-reported".into()),

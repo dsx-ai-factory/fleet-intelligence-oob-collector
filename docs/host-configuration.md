@@ -273,5 +273,6 @@ For password and service key rotation, follow [rotation and ownership](credentia
 | Gateway fails with `bind: address already in use` | Identify the occupied listener and follow [resolve a port conflict](#resolve-a-port-conflict). |
 | NICo fails before starting | TOML syntax, a readable credentials file, and valid `[nico_health]` settings. |
 | Services run but telemetry is absent | BMC credentials, NICo logs, the OTLP destination, all gateway URLs, and gateway enrollment/export errors. |
+| A BMC can't be read or attested, or its inventory or attestation is missing or wrong | Collect a [diagnostics report](installation.md#collect-diagnostics-for-a-bmc) with `(umask 077; sudo -u fleetint-oob /usr/bin/bmc-collector diagnose --config /etc/fleetint-oob/config.toml --insecure-tls --bmc-mac 'your-bmc-mac' > diagnostics.json)`, which creates the file readable only by you. Remove `--insecure-tls` if you set `FLEETINT_BMC_INSECURE_TLS=false`. |
 
 Optional local health checks are available at `http://127.0.0.1:9009/livez` for NICo and `http://127.0.0.1:13133/` for the gateway. Confirm fresh inventory and telemetry in Fleet Intelligence to verify collection and export.

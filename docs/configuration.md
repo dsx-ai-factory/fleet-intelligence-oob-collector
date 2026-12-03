@@ -308,6 +308,7 @@ Apply with `helm upgrade`, or use flat snake_case fields under `[nico_health]` a
 | `bmcCollector.redfish.timeoutSeconds` | `30` | Redfish request timeout. |
 | `bmcCollector.redfish.insecureTls` | `true` | Skip BMC certificate verification. See [TLS](#proxy-and-tls). |
 | `bmcCollector.latencyProbe.enabled` | `true` | Measure network latency to each BMC. |
+| `bmcCollector.failureReports.enabled` | `true` | Save a diagnostics report in the collector pod each time collecting a BMC fails. See [failure reports](installation.md#failure-reports). |
 | `nicoHardwareHealth.resourceStatus.enabled` | `true` | Emit periodic System, Manager, Chassis, and FirmwareInventory status OTLP logs. |
 | `nicoHardwareHealth.resourceStatus.firmwarePollIntervalSeconds` | `1800` | Seconds between NICo FirmwareInventory status polls. |
 

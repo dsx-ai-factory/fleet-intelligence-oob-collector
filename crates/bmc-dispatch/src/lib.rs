@@ -36,8 +36,8 @@ use nv_redfish::bmc_http::{
     RejectedUriReferenceError, RequestError,
 };
 use nv_redfish::core::{
-    BmcError, BmcErrorClass, BoxTryStream, DecodeError, ModificationResponse, ODataETag, Repair,
-    SessionCreateResponse, UploadReader,
+    AdditionalProperties as Json, BmcError, BmcErrorClass, BoxTryStream, DecodeError,
+    ModificationResponse, ODataETag, Repair, SessionCreateResponse, UploadReader,
 };
 use nv_redfish_dispatcher::{
     BoundedConcurrency, ClockConfig, Completion, CostUnits, FixedCost, FutureWork, Readiness,
@@ -712,6 +712,90 @@ pub struct DispatchingHttpClient<C> {
     inner: C,
     gate: RequestGate,
     proxy_url: Option<Url>,
+    observer: Option<Arc<dyn RequestObserver>>,
+}
+
+/// Sees the requests a BMC client sends through the dispatcher, for
+/// diagnostics. [`DispatchingHttpClient`] reports its reads; attestation
+/// reports every request it sends.
+pub trait RequestObserver: Send + Sync {
+    /// Called once per attempt, after the BMC answered or the request failed.
+    fn observe(&self, request: ObservedRequest);
+}
+
+/// One attempt at a BMC request.
+#[derive(Clone, Debug)]
+pub struct ObservedRequest {
+    pub method: String,
+    /// Path and query; see [`path_and_query`]. Never the BMC or proxy host.
+    pub path: String,
+    /// The JSON body the request sent, if any.
+    pub request_document: Option<Json>,
+    /// Time from sending the request to reading its response, excluding time
+    /// spent waiting for admission.
+    pub elapsed: Duration,
+    pub outcome: RequestOutcome,
+    /// The response status, when the client exposes it. nv-redfish exposes
+    /// it only for responses it treats as errors.
+    pub status: Option<u16>,
+    /// The response body as JSON, before any repair.
+    pub document: Option<Json>,
+    /// The response body when it was not JSON.
+    pub text: Option<String>,
+    /// Why the attempt failed. It can carry BMC addresses.
+    pub error: Option<String>,
+}
+
+/// How one request attempt ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestOutcome {
+    Ok,
+    /// The BMC answered with a status the client treats as an error.
+    HttpError,
+    /// The response did not decode into the expected document.
+    DecodeError,
+    /// No usable response arrived: a connection, TLS, or timeout failure.
+    TransportError,
+    Error,
+}
+
+impl RequestOutcome {
+    /// The outcome of a request that failed with `class`.
+    #[must_use]
+    pub fn of_failure(class: BmcErrorClass) -> Self {
+        match class {
+            BmcErrorClass::HttpResponse { .. } => Self::HttpError,
+            BmcErrorClass::ResponseParse => Self::DecodeError,
+            BmcErrorClass::Transport => Self::TransportError,
+            _ => Self::Error,
+        }
+    }
+}
+
+/// The path and query of `url`, without its scheme, credentials, or host.
+#[must_use]
+pub fn path_and_query(url: &Url) -> String {
+    match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    }
+}
+
+/// Keeps a copy of the document a read receives before repairing it.
+struct CapturingRepair<'a, R> {
+    repair: &'a R,
+    document: Mutex<Option<Json>>,
+}
+
+impl<R: Repair> Repair for CapturingRepair<'_, R> {
+    fn repair(&self, document: &mut Json) {
+        *self
+            .document
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(document.clone());
+        self.repair.repair(document);
+    }
 }
 
 impl<C> DispatchingHttpClient<C> {
@@ -722,7 +806,15 @@ impl<C> DispatchingHttpClient<C> {
             inner,
             gate,
             proxy_url: None,
+            observer: None,
         }
+    }
+
+    /// Report every read attempt to `observer`.
+    #[must_use]
+    pub fn with_request_observer(mut self, observer: Option<Arc<dyn RequestObserver>>) -> Self {
+        self.observer = observer;
+        self
     }
 
     /// Route HTTP traffic through this proxy while keeping the logical BMC
@@ -814,14 +906,68 @@ where
         T: DeserializeOwned + Send + Sync,
     {
         let url = self.transport_url(url);
-        self.dispatch_read(credentials, || {
-            self.inner.get(
-                url.clone(),
-                credentials,
-                etag.clone(),
-                custom_headers,
+        let Some(observer) = self.observer.as_deref() else {
+            return self
+                .dispatch_read(credentials, || {
+                    self.inner.get(
+                        url.clone(),
+                        credentials,
+                        etag.clone(),
+                        custom_headers,
+                        repair,
+                    )
+                })
+                .await;
+        };
+        let (url, etag) = (&url, &etag);
+        self.dispatch_read(credentials, || async move {
+            let capture = CapturingRepair {
                 repair,
-            )
+                document: Mutex::new(None),
+            };
+            let started = Instant::now();
+            let result = self
+                .inner
+                .get(
+                    url.clone(),
+                    credentials,
+                    etag.clone(),
+                    custom_headers,
+                    &capture,
+                )
+                .await;
+            let elapsed = started.elapsed();
+            let (outcome, status, text, error) = match &result {
+                Ok(_) => (RequestOutcome::Ok, None, None, None),
+                Err(error) => {
+                    let class = error.error_class();
+                    let status = match class {
+                        BmcErrorClass::HttpResponse { status } => Some(status),
+                        _ => None,
+                    };
+                    (
+                        RequestOutcome::of_failure(class),
+                        status,
+                        error.response_body().map(str::to_string),
+                        Some(error.to_string()),
+                    )
+                }
+            };
+            observer.observe(ObservedRequest {
+                method: "GET".into(),
+                path: path_and_query(url),
+                request_document: None,
+                elapsed,
+                outcome,
+                status,
+                document: capture
+                    .document
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                text,
+                error,
+            });
+            result
         })
         .await
     }

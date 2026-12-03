@@ -219,6 +219,56 @@ helm template fleet-intelligence-oob-collector fleet-intelligence-oob-collector 
   --values values.yaml --debug
 ```
 
+### Collect diagnostics for a BMC
+
+If the collector can't read or attest a BMC, or the BMC's inventory or attestation in Fleet Intelligence is missing or wrong, collect a diagnostics report for that BMC and share it with NVIDIA support. The report records every request the collector sent to the BMC and what came back, and lists the problems it found, which is usually enough to find the cause without access to the BMC.
+
+Set `BMC_MAC` to the BMC's MAC address, then run the `diagnose` command in the collector pod. It saves the report as `diagnostics.json` in your working directory, readable only by you:
+
+```bash
+BMC_MAC='00:11:22:33:44:55'
+(umask 077; kubectl -n "$NAMESPACE" exec deployment/fleet-intelligence-oob-collector --container collector -- \
+  /bmc-collector diagnose --config /etc/fleet-intelligence/config.toml \
+  --insecure-tls --bmc-mac "$BMC_MAC" > diagnostics.json)
+```
+
+Remove `--insecure-tls` if you set `bmcCollector.redfish.insecureTls` to `false`. To include more BMCs, repeat `--bmc-mac`.
+
+The command uploads nothing. For each BMC you name, one at a time, it:
+
+1. Collects inventory as the collector does, including the network latency measurement.
+2. If that collection read a collection together with its members in one request (`$expand`), collects inventory again reading each member on its own, to show whether `$expand` changes the inventory.
+3. Collects attestation as the collector does, which asks each GPU for signed measurements. It uses a nonce generated for the report instead of one from Fleet Intelligence, so the evidence can't be verified. Add `--skip-attestation` to leave this out.
+4. Reads the BMC's own network interfaces, to check that the configured MAC belongs to this BMC.
+5. Surveys the BMC's Systems, Chassis, Managers, and firmware collections: it reads every page and every member on its own, and keeps going when one fails, so one broken resource can't hide others. It reports members it can't read, resources that lack the properties every Redfish resource has, counts that don't match, resources the BMC reports as not ready, and each manager's model, firmware version, and clock. The survey reads at most 1000 resources. Add `--skip-survey` to leave this out.
+
+To also read specific Redfish paths and include their responses, add `--path` once for each path, for example `--path '/redfish/v1/Chassis?$skip=50'`. Paths must start with `/redfish/`.
+
+The command uses the default per-BMC request limits, which don't count the running collector's own requests to the same BMC.
+
+#### Failure reports
+
+A BMC can fail during a scheduled collection and then work when you run `diagnose`. So you don't lose what went wrong, the collector saves a failure report by default each time it can't collect a BMC's inventory, in full or in part. `diagnose` adds the saved reports for each BMC you name under `savedFailureReports`, newest first, so the same command collects them.
+
+A failure report lists every request that collection sent, the service root, the responses of the requests that failed, and the problems found. A report that can't be saved doesn't change the collection result. The collector keeps:
+
+- The newest three reports for each BMC.
+- At most 64 MiB of reports in all, removing the oldest first.
+
+Reports are kept in a volume of the collector pod, so they're lost when the pod is replaced. To stop saving them, set `bmcCollector.failureReports.enabled` to `false`.
+
+#### What the report contains
+
+The report, including any failure reports in it, contains the BMC's responses, the inventory and attestation the collector would upload, the target's name and credentials profile name, and which proxy settings are set.
+
+Before anything is written, the collector removes:
+
+- Passwords, tokens, keys, SNMP community strings, and request headers.
+- Network details: IP addresses, gateways, DNS and NTP servers, host names, domain names, and email addresses. This includes the BMC's own address and the proxy hosts.
+- The host part of every URL.
+
+It keeps hardware identifiers, such as serial numbers, part numbers, UUIDs, and MAC addresses, which the collector already uploads to Fleet Intelligence, and attestation evidence and certificates. Removed values read `[REDACTED]`. Review the file before you share it.
+
 ## Update an installation
 
 Run these steps from `~/fleetint-oob` with the release's context and namespace selected, as in [Set up your shell](#set-up-your-shell).

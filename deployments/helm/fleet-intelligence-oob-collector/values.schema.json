@@ -164,7 +164,8 @@
         "intervalSeconds",
         "targetConcurrency",
         "redfish",
-        "latencyProbe"
+        "latencyProbe",
+        "failureReports"
       ],
       "properties": {
         "enabled": {"type": "boolean"},
@@ -188,7 +189,8 @@
             "insecureTls": {"type": "boolean"}
           }
         },
-        "latencyProbe": {"$ref": "#/definitions/enabled"}
+        "latencyProbe": {"$ref": "#/definitions/enabled"},
+        "failureReports": {"$ref": "#/definitions/enabled"}
       }
     },
     "nicoHardwareHealth": {

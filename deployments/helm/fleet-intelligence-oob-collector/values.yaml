@@ -82,6 +82,9 @@ bmcCollector:
     insecureTls: true
   latencyProbe:
     enabled: true
+  # Saves a diagnostics report in the pod each time collecting a BMC fails, for `diagnose` to include.
+  failureReports:
+    enabled: true
 
 nicoHardwareHealth:
   enabled: true
