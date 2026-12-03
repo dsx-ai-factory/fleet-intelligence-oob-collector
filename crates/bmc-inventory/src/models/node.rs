@@ -17,24 +17,15 @@
 use std::fmt;
 
 use bmc_error::{SanitizedErrorMessage, SanitizedUriReference};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use uuid::Uuid;
+
+use super::TargetKind;
 
 use super::{
     ChassisInventory, FabricInventory, FirmwareInventory, InventorySourceInfo, LatencyMeasurement,
     ManagerInventory, SystemInventory,
 };
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetKind {
-    #[default]
-    Unknown,
-    Compute,
-    #[serde(rename = "nvswitch")]
-    NvSwitch,
-    PowerShelf,
-}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -24,10 +24,12 @@ use mac_address::MacAddress;
 use serde::Deserialize;
 
 use super::{NicoHealthSettings, TargetKind};
-use crate::endpoint::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
-use crate::endpoint::nico::{NicoRestConfig, NicoRestEndpointSource};
-use crate::endpoint::normalize_value as normalize_config_value;
-use crate::endpoint::{Endpoint, EndpointSource, StaticEndpointSource};
+use endpoint_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
+use endpoint_provider::credentials::{CredentialStore, CredentialsConfig};
+use endpoint_provider::nico_source::{NicoRestConfig, NicoRestEndpointSource};
+use endpoint_provider::normalize_value as normalize_config_value;
+use endpoint_provider::static_source::StaticEndpointConfig;
+use endpoint_provider::{Endpoint, EndpointSource, StaticEndpointSource};
 
 const MAX_NICO_LABELS: usize = 32;
 const OOB_LABEL_NAME: &str = "oob";
@@ -167,9 +169,12 @@ impl EndpointDefaults {
     ) -> Result<EffectivePlacement, Box<dyn Error>> {
         let (compute_zone, node_group) = self.placement(endpoint);
         Ok((
-            normalize_config_value(&format!("{context}.name"), endpoint.name.clone())?,
-            normalize_config_value(&format!("{context}.compute_zone"), compute_zone)?,
-            normalize_config_value(&format!("{context}.node_group"), node_group)?,
+            normalize_config_value(&format!("{context}.name"), endpoint.name.clone())
+                .map_err(|error| error as Box<dyn Error>)?,
+            normalize_config_value(&format!("{context}.compute_zone"), compute_zone)
+                .map_err(|error| error as Box<dyn Error>)?,
+            normalize_config_value(&format!("{context}.node_group"), node_group)
+                .map_err(|error| error as Box<dyn Error>)?,
         ))
     }
 }
@@ -187,7 +192,11 @@ impl EndpointConfig {
             .map_err(|error| error as Box<dyn Error>)?;
         require_endpoints(&endpoints)?;
         let credentials = match &self.credentials_file {
-            Some(file) => Some(SharedCredentials::load_async(file).await?),
+            Some(file) => Some(
+                CredentialStore::load_async(file)
+                    .await
+                    .map_err(|error| error as Box<dyn Error>)?,
+            ),
             None => None,
         };
         self.resolve_endpoints(&endpoints, credentials.as_ref())
@@ -196,7 +205,7 @@ impl EndpointConfig {
     fn resolve_endpoints(
         &self,
         endpoints: &[Endpoint],
-        credentials: Option<&SharedCredentials>,
+        credentials: Option<&CredentialStore>,
     ) -> Result<CollectorConfig, Box<dyn Error>> {
         Ok(CollectorConfig {
             targets: resolve_endpoints(endpoints, credentials, &self.defaults)?,
@@ -254,7 +263,7 @@ struct Config {
     #[serde(default)]
     credentials: Option<CredentialsConfig>,
     #[serde(default)]
-    targets: Vec<RawTargetConfig>,
+    targets: Vec<StaticEndpointConfig>,
     #[serde(default)]
     endpoint_source: SourceSelection,
 }
@@ -264,35 +273,15 @@ struct Config {
 enum SourceSelection {
     #[default]
     Static,
-    Nico(Box<NicoRestConfig>),
+    Nico(Box<NicoSourceConfig>),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CredentialsConfig {
-    file: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawTargetConfig {
-    #[serde(default)]
-    kind: Option<TargetKind>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    compute_zone: Option<String>,
-    #[serde(default)]
-    node_group: Option<String>,
-    ip: IpAddr,
-    #[serde(default)]
-    port: Option<u16>,
-    #[serde(default)]
-    mac: Option<String>,
-    #[serde(default)]
-    credentials_profile: Option<String>,
-    #[serde(default)]
-    labels: BTreeMap<String, String>,
+struct NicoSourceConfig {
+    #[serde(flatten)]
+    discovery: NicoRestConfig,
+    bmc_proxy: bmc_dispatch::proxy::BmcProxyConfig,
 }
 
 /// Load the selected source without resolving BMC credentials or contacting it.
@@ -314,8 +303,10 @@ pub fn load_target_credentials(
     mac: &str,
     profile: Option<&str>,
 ) -> Result<(String, String), Box<dyn Error>> {
-    let credentials = SharedCredentials::load(file, Path::new("."))?;
-    let resolved = credentials.resolve(mac.parse()?, profile)?;
+    let credentials = CredentialStore::load(file).map_err(|error| error as Box<dyn Error>)?;
+    let resolved = credentials
+        .resolve(mac.parse()?, profile)
+        .map_err(|error| error as Box<dyn Error>)?;
     Ok((resolved.username, resolved.password))
 }
 
@@ -333,14 +324,15 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
     }
     require_static_targets(&raw, path)?;
     let parsed = prepare_config(raw, path)?;
-    let credentials = SharedCredentials::load_async(
+    let credentials = CredentialStore::load_async(
         parsed
             .settings
             .credentials_file
             .as_deref()
             .ok_or("static targets require [credentials].file")?,
     )
-    .await?;
+    .await
+    .map_err(|error| error as Box<dyn Error>)?;
     let config = parsed.into_static()?;
     let endpoints = config
         .source
@@ -354,14 +346,14 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
 
 pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
     let parsed = parse_static_parts(contents, path)?;
-    let credentials = SharedCredentials::load(
+    let credentials = CredentialStore::load(
         parsed
             .settings
             .credentials_file
             .as_deref()
             .ok_or("static targets require [credentials].file")?,
-        Path::new("."),
-    )?;
+    )
+    .map_err(|error| error as Box<dyn Error>)?;
     let config = parsed.into_static()?;
     config
         .settings
@@ -369,7 +361,7 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
 }
 
 struct ParsedConfig {
-    targets: Vec<RawTargetConfig>,
+    targets: Vec<StaticEndpointConfig>,
     settings: EndpointConfig,
     source: SourceSelection,
 }
@@ -395,7 +387,7 @@ impl ParsedConfig {
         match self.source {
             SourceSelection::Nico(config) => Ok(SourceConfig {
                 source: Box::new(
-                    NicoRestEndpointSource::new(*config)
+                    NicoRestEndpointSource::new(config.discovery)
                         .map_err(|error| error as Box<dyn Error>)?,
                 ),
                 settings: self.settings,
@@ -414,14 +406,9 @@ impl ParsedConfig {
     }
 
     fn into_static(self) -> Result<StaticConfig, Box<dyn Error>> {
-        let endpoints = self
-            .targets
-            .into_iter()
-            .enumerate()
-            .map(|(index, target)| target.into_endpoint(&format!("targets[{index}]")))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(StaticConfig {
-            source: StaticEndpointSource::new(endpoints),
+            source: StaticEndpointSource::from_config(self.targets, "targets")
+                .map_err(|error| error as Box<dyn Error>)?,
             settings: self.settings,
         })
     }
@@ -433,9 +420,19 @@ fn parse_config_parts(contents: &str, path: &str) -> Result<ParsedConfig, Box<dy
 
 fn parse_raw_config(contents: &str, path: &str) -> Result<Config, Box<dyn Error>> {
     toml::from_str(contents).map_err(|error: toml::de::Error| {
-        // Invalid input may contain secrets; never echo TOML input.
-        let offset = error.span().map(|span| span.start).unwrap_or_default();
-        format!("invalid TOML config {path} at byte {offset}; expected static targets with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
+        // Invalid input may contain secrets; never echo TOML input or value-bearing messages.
+        let location = error
+            .span()
+            .and_then(|span| contents.get(..span.start))
+            .map(|before| format!(" at line {}", before.matches('\n').count() + 1))
+            .unwrap_or_default();
+        // serde's missing-field message names only the field, never a value.
+        let detail = error
+            .message()
+            .strip_prefix("missing field ")
+            .map(|field| format!(": missing field {field}"))
+            .unwrap_or_default();
+        format!("invalid TOML config {path}{location}{detail}; expected static targets with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
     })
 }
 
@@ -472,15 +469,17 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     nico_health.validate()?;
     validate_nico_labels("labels", &config.labels)?;
     let defaults = EndpointDefaults {
-        compute_zone: normalize_config_value("compute_zone", config.compute_zone)?,
-        node_group: normalize_config_value("node_group", config.node_group)?,
+        compute_zone: normalize_config_value("compute_zone", config.compute_zone)
+            .map_err(|error| error as Box<dyn Error>)?,
+        node_group: normalize_config_value("node_group", config.node_group)
+            .map_err(|error| error as Box<dyn Error>)?,
         labels: config.labels,
     };
     let config_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
     let bmc_proxy = if let SourceSelection::Nico(source) = &mut config.endpoint_source {
         for path in [
-            &mut source.oauth2.client_id_file,
-            &mut source.oauth2.client_secret_file,
+            &mut source.discovery.oauth2.client_id_file,
+            &mut source.discovery.oauth2.client_secret_file,
         ] {
             if path.as_os_str().is_empty() {
                 return Err("OAuth2 client credential paths must not be empty".into());
@@ -495,7 +494,7 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     // Keep symlinks intact so atomic credential-file replacement still works.
     let credentials_file = config
         .credentials
-        .map(|credentials| std::path::absolute(config_dir.join(credentials.file)))
+        .map(|credentials| credentials.resolve_path(config_dir))
         .transpose()?;
     Ok(ParsedConfig {
         targets: config.targets,
@@ -520,7 +519,7 @@ fn require_endpoints(endpoints: &[Endpoint]) -> Result<(), Box<dyn Error>> {
 // only raw/user labels; normalized fields and derived labels exist on Target.
 fn resolve_endpoints(
     endpoints: &[Endpoint],
-    credentials: Option<&SharedCredentials>,
+    credentials: Option<&CredentialStore>,
     defaults: &EndpointDefaults,
 ) -> Result<Vec<Target>, Box<dyn Error>> {
     require_endpoints(endpoints)?;
@@ -613,129 +612,6 @@ fn validate_nico_labels(
         }
     }
     Ok(())
-}
-
-impl RawTargetConfig {
-    fn into_endpoint(self, context: &str) -> Result<Endpoint, Box<dyn Error>> {
-        let mac = self
-            .mac
-            .as_deref()
-            .ok_or_else(|| format!("{context}.mac is required"))?;
-        if mac.trim().is_empty() {
-            return Err(format!("{context}.mac cannot be blank").into());
-        }
-        let mac = mac
-            .trim()
-            .parse::<MacAddress>()
-            .map_err(|error| format!("{context}.mac is invalid: {error}"))?;
-        Ok(Endpoint {
-            kind: self.kind.unwrap_or_default(),
-            name: self.name,
-            compute_zone: self.compute_zone,
-            node_group: self.node_group,
-            ip: self.ip,
-            port: self.port,
-            mac,
-            credentials_profile: self.credentials_profile,
-            labels: self.labels,
-        })
-    }
-}
-
-// Same JSON schema and field precedence as NICo health's static endpoint credentials.
-// No Debug implementation: credential values must never appear in diagnostics.
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct CredentialFields {
-    username: Option<String>,
-    password: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct SharedCredentials {
-    profiles: BTreeMap<String, CredentialFields>,
-    overrides: BTreeMap<String, CredentialFields>,
-}
-
-impl SharedCredentials {
-    fn load(path: &Path, config_dir: &Path) -> Result<Self, Box<dyn Error>> {
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            config_dir.join(path)
-        };
-        let content = std::fs::read_to_string(&path).map_err(|error| {
-            format!(
-                "failed to read credentials.file {}: {error}",
-                path.display()
-            )
-        })?;
-        Self::parse(&content, &path)
-    }
-
-    async fn load_async(path: &Path) -> Result<Self, Box<dyn Error>> {
-        let content = tokio::fs::read_to_string(path).await.map_err(|error| {
-            format!(
-                "failed to read credentials.file {}: {error}",
-                path.display()
-            )
-        })?;
-        Self::parse(&content, path)
-    }
-
-    fn parse(content: &str, path: &Path) -> Result<Self, Box<dyn Error>> {
-        let mut credentials: Self = serde_json::from_str(content).map_err(|error| {
-            // serde errors can contain secrets (for example, an invalid field type).
-            format!(
-                "invalid credentials JSON {} at line {}, column {}",
-                path.display(),
-                error.line(),
-                error.column()
-            )
-        })?;
-        let mut normalized = BTreeMap::new();
-        for (key, fields) in credentials.overrides {
-            let mac = key
-                .parse::<MacAddress>()
-                .map_err(|_| "invalid MAC key in credentials.file overrides")?;
-            if normalized.insert(mac.to_string(), fields).is_some() {
-                return Err("duplicate MAC key in credentials.file overrides".into());
-            }
-        }
-        credentials.overrides = normalized;
-        Ok(credentials)
-    }
-
-    fn resolve(
-        &self,
-        mac: MacAddress,
-        profile: Option<&str>,
-    ) -> Result<ResolvedCredentials, Box<dyn Error>> {
-        let profile = profile
-            .map(|name| {
-                self.profiles
-                    .get(name)
-                    .ok_or_else(|| format!("unknown credentials_profile {name:?}"))
-            })
-            .transpose()?;
-        let entry = self.overrides.get(&mac.to_string());
-        let username = entry
-            .and_then(|fields| fields.username.clone())
-            .or_else(|| profile.and_then(|fields| fields.username.clone()))
-            .ok_or_else(|| format!("no username configured for BMC {mac}"))?;
-        let password = entry
-            .and_then(|fields| fields.password.clone())
-            .or_else(|| profile.and_then(|fields| fields.password.clone()))
-            .unwrap_or_default();
-        Ok(ResolvedCredentials { username, password })
-    }
-}
-
-/// BMC credentials resolved from the shared JSON secret file.
-struct ResolvedCredentials {
-    username: String,
-    password: String,
 }
 
 #[cfg(test)]
@@ -893,17 +769,28 @@ mod tests {
     }
 
     #[test]
-    fn requires_mac_for_targets() {
-        for ip in ["10.0.0.10", "2001:db8::102:304"] {
-            let input = format!(
-                r#"
-                [[targets]]
-                ip = "{ip}"
-                credentials_profile = "bmc"
-                "#
-            );
-            let error = parse_test_config(&input, "test.toml").expect_err("MAC is required");
-            assert!(error.to_string().contains("mac is required"));
+    fn reports_missing_target_fields_by_name_and_line() {
+        for (field, entry) in [
+            ("mac", r#"ip = "10.0.0.10""#),
+            ("mac", r#"ip = "2001:db8::102:304""#),
+            ("ip", r#"mac = "00:11:22:33:44:55""#),
+        ] {
+            for prefix in [
+                "",
+                "[[targets]]\nip = \"192.0.2.1\"\nmac = \"00:11:22:33:44:66\"\n\n",
+            ] {
+                let input =
+                    format!("{prefix}[[targets]]\n{entry}\ncredentials_profile = \"bmc\"\n");
+                let error = parse_test_config(&input, "test.toml")
+                    .expect_err("required field")
+                    .to_string();
+                assert!(
+                    error.contains(&format!("missing field `{field}`")),
+                    "{error}"
+                );
+                let line = prefix.matches('\n').count() + 1;
+                assert!(error.contains(&format!(" at line {line}:")), "{error}");
+            }
         }
     }
 
@@ -1321,7 +1208,7 @@ mod tests {
             r#"{"unexpected":"sensitive-value"}"#,
         ] {
             std::fs::write(&path, input).unwrap();
-            let error = SharedCredentials::load(&path, Path::new("."))
+            let error = CredentialStore::load(&path)
                 .err()
                 .expect("invalid snapshot");
             assert!(!error.to_string().contains("sensitive-value"));
@@ -1479,7 +1366,7 @@ mod tests {
         impl EndpointSource for FailedSource {
             async fn discover(
                 &self,
-            ) -> Result<crate::endpoint::EndpointSnapshot, crate::endpoint::EndpointSourceError>
+            ) -> Result<endpoint_provider::EndpointSnapshot, endpoint_provider::EndpointSourceError>
             {
                 Err("discovery unavailable".into())
             }
@@ -1545,13 +1432,13 @@ mod tests {
 
     // This intentionally implements the interface independently of the static
     // adapter so provider tests exercise the shared boundary, not TOML mapping.
-    struct ProviderSource(crate::endpoint::EndpointSnapshot);
+    struct ProviderSource(endpoint_provider::EndpointSnapshot);
 
     #[async_trait::async_trait]
     impl EndpointSource for ProviderSource {
         async fn discover(
             &self,
-        ) -> Result<crate::endpoint::EndpointSnapshot, crate::endpoint::EndpointSourceError>
+        ) -> Result<endpoint_provider::EndpointSnapshot, endpoint_provider::EndpointSourceError>
         {
             Ok(self.0.clone())
         }
@@ -1919,9 +1806,12 @@ mod tests {
         let SourceSelection::Nico(config) = parsed.source else {
             panic!("NICo source not selected")
         };
-        assert_eq!(config.oauth2.client_id_file, directory.join("client_id"));
         assert_eq!(
-            config.oauth2.client_secret_file,
+            config.discovery.oauth2.client_id_file,
+            directory.join("client_id")
+        );
+        assert_eq!(
+            config.discovery.oauth2.client_secret_file,
             directory.join("client_secret")
         );
         let selected = load_source_config(path).await.unwrap();

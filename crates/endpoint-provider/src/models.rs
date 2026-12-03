@@ -9,15 +9,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mac_address::MacAddress;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::models::TargetKind;
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointKind {
+    #[default]
+    Unknown,
+    Compute,
+    #[serde(rename = "nvswitch")]
+    NvSwitch,
+    PowerShelf,
+}
 
 /// Credential-free BMC connection and placement information. The BMC MAC remains
 /// the Fleet Intelligence identity, regardless of where the endpoint came from.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
-    pub kind: TargetKind,
+    pub kind: EndpointKind,
     pub name: Option<String>,
     pub compute_zone: Option<String>,
     pub node_group: Option<String>,
