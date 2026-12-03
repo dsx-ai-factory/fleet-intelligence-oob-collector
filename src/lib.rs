@@ -15,6 +15,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod backend;
+mod endpoint_server;
 
 use std::error::Error;
 use std::fmt;
@@ -83,6 +84,7 @@ pub struct InventoryOptions {
 
 #[derive(Clone, Debug)]
 pub struct RuntimeOptions {
+    pub endpoint_server: endpoint_provider::Config,
     pub inventory: InventoryOptions,
     pub backend_url: Option<String>,
     pub service_key: Option<String>,
@@ -206,7 +208,7 @@ fn backend_http_status(error: &(dyn Error + 'static)) -> Option<u16> {
         .map(|error| error.status())
 }
 
-/// Wait for SIGINT or SIGTERM; reusable by standalone service commands.
+/// Wait for SIGINT or SIGTERM.
 pub async fn shutdown_signal() -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -223,17 +225,35 @@ pub async fn shutdown_signal() -> io::Result<()> {
 
 pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> {
     let (sender, receiver) = watch::channel(false);
+    let server = endpoint_server::run(
+        options.inventory.config.clone(),
+        options.endpoint_server.clone(),
+        Shutdown(receiver.clone()),
+    );
     let runtime = run_runtime_until_shutdown(options, Shutdown(receiver));
-    tokio::pin!(runtime);
+    tokio::pin!(runtime, server);
     tokio::select! {
         biased;
         signal = shutdown_signal() => {
-            signal?;
-            tracing::info!("shutdown requested; stopping collection and draining inventory uploads");
             sender.send_replace(true);
-            runtime.await
+            tracing::info!("shutdown requested; stopping endpoint server and draining inventory uploads");
+            let (runtime_result, server_result) = tokio::join!(runtime, server);
+            signal?;
+            runtime_result?;
+            server_result
         }
-        result = &mut runtime => result,
+        result = &mut runtime => {
+            sender.send_replace(true);
+            let server_result = server.await;
+            result?;
+            server_result
+        }
+        result = &mut server => {
+            sender.send_replace(true);
+            let runtime_result = runtime.await;
+            result?;
+            runtime_result
+        }
     }
 }
 
@@ -1710,6 +1730,7 @@ mod tests {
 
     fn reporting_options() -> RuntimeOptions {
         RuntimeOptions {
+            endpoint_server: endpoint_provider::Config::default(),
             inventory: InventoryOptions {
                 config: "unused-targets.toml".to_string(),
                 insecure_tls: false,
