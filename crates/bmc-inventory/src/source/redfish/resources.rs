@@ -167,8 +167,8 @@ async fn collect_systems<B: Bmc>(
             status: status_data(raw.status.as_ref()),
             processor_summary: raw.processor_summary.as_ref().map(processor_summary_data),
             memory_summary: raw.memory_summary.as_ref().map(memory_summary_data),
-            secure_boot_enabled: collect_secure_boot_enabled(&system, &system_id, errors).await,
-            processors: collect_processors(&system, &system_id, errors).await,
+            secure_boot_enabled: collect_secure_boot_enabled(&system, errors).await,
+            processors: collect_processors(&system, errors).await,
             memory: collect_memory(&system, &system_id, errors).await,
             storage: collect_storage(&system, &system_id, errors).await,
             links: system_links(raw.links.as_ref()),
@@ -205,8 +205,8 @@ async fn collect_chassis<B: Bmc>(
 /// Reads each chassis on its own after the collection read failed, so one
 /// unreadable chassis does not hide the others. The collection is read again
 /// without `$expand`, and each member that cannot be read is recorded as a
-/// `chassis` domain error scoped to its ID. When no member can be read, the
-/// original collection error is returned instead.
+/// `chassis` domain error scoped to its sanitized resource path. When no member
+/// can be read, the original collection error is returned instead.
 async fn collect_chassis_by_link<B: Bmc>(
     root: &ServiceRoot<B>,
     bmc: &B,
@@ -233,7 +233,7 @@ async fn collect_chassis_by_link<B: Bmc>(
                 push_inventory_error(
                     errors,
                     inventory_domain::CHASSIS,
-                    link.odata_id().last_segment().map(ToString::to_string),
+                    Some(link.odata_id().to_string()),
                     err,
                 );
                 continue;
@@ -273,7 +273,7 @@ async fn chassis_inventory<B: Bmc>(
         power_state: raw.power_state.flatten().and_then(redfish_enum_string),
         status: status_data(raw.status.as_ref()),
         location: location_data(raw.location.as_ref()),
-        pcie_devices: collect_pcie_devices(chassis, &chassis_id, errors).await,
+        pcie_devices: collect_pcie_devices(chassis, errors).await,
         power_supplies: collect_power_supplies(chassis, bmc, &chassis_id, errors).await,
         links: chassis_links(raw.links.as_ref()),
     }
@@ -281,7 +281,6 @@ async fn chassis_inventory<B: Bmc>(
 
 async fn collect_secure_boot_enabled<B: Bmc>(
     system: &nv_redfish::computer_system::ComputerSystem<B>,
-    system_id: &str,
     errors: &mut Vec<DomainError>,
 ) -> Option<bool> {
     let secure_boot = match system.secure_boot().await {
@@ -290,7 +289,7 @@ async fn collect_secure_boot_enabled<B: Bmc>(
             push_inventory_error(
                 errors,
                 inventory_domain::SYSTEMS_SECURE_BOOT,
-                Some(system_id.to_string()),
+                Some(system.raw().odata_id.to_string()),
                 err,
             );
             return None;
@@ -301,7 +300,6 @@ async fn collect_secure_boot_enabled<B: Bmc>(
 
 async fn collect_processors<B: Bmc>(
     system: &nv_redfish::computer_system::ComputerSystem<B>,
-    system_id: &str,
     errors: &mut Vec<DomainError>,
 ) -> Vec<ProcessorInventory> {
     let processors = match system.processors().await {
@@ -311,7 +309,7 @@ async fn collect_processors<B: Bmc>(
             push_inventory_error(
                 errors,
                 inventory_domain::SYSTEMS_PROCESSORS,
-                Some(system_id.to_string()),
+                Some(system.raw().odata_id.to_string()),
                 err,
             );
             return Vec::new();
@@ -332,7 +330,7 @@ async fn collect_processors<B: Bmc>(
                     push_inventory_error(
                         errors,
                         inventory_domain::SYSTEMS_PROCESSORS,
-                        Some(raw.id.to_string()),
+                        Some(system.raw().odata_id.to_string()),
                         format!("NVIDIA GPU OEM data: {error}"),
                     );
                     None
@@ -410,7 +408,6 @@ fn nvidia_gpu_inventory(gpu: &NvidiaGpu) -> NvidiaGpuInventory {
 
 async fn collect_pcie_devices<B: Bmc>(
     chassis: &nv_redfish::chassis::Chassis<B>,
-    chassis_id: &str,
     errors: &mut Vec<DomainError>,
 ) -> Vec<PcieDeviceInventory> {
     let devices = match chassis.pcie_devices().await {
@@ -424,7 +421,7 @@ async fn collect_pcie_devices<B: Bmc>(
             push_inventory_error(
                 errors,
                 inventory_domain::CHASSIS_PCIE_DEVICES,
-                Some(chassis_id.to_string()),
+                Some(chassis.raw().odata_id.to_string()),
                 err,
             );
             return Vec::new();
@@ -538,7 +535,7 @@ async fn collect_fabrics<B: Bmc>(
                 push_inventory_error(
                     errors,
                     inventory_domain::FABRICS,
-                    link.odata_id().last_segment().map(ToString::to_string),
+                    Some(link.odata_id().to_string()),
                     err,
                 );
                 continue;
@@ -554,7 +551,7 @@ async fn collect_fabrics<B: Bmc>(
             uuid: raw.uuid.flatten().map(|uuid| uuid.to_string()),
             fabric_type: raw.fabric_type.flatten().and_then(redfish_enum_string),
             status: status_data(raw.status.as_ref()),
-            switches: collect_switches(&fabric, &fabric_id, errors).await,
+            switches: collect_switches(&fabric, errors).await,
             links: fabric_links(raw.links.as_ref()),
         });
     }
@@ -563,7 +560,6 @@ async fn collect_fabrics<B: Bmc>(
 
 async fn collect_switches<B: Bmc>(
     fabric: &Fabric<B>,
-    fabric_id: &str,
     errors: &mut Vec<DomainError>,
 ) -> Vec<SwitchInventory> {
     let collection = match fabric.switches().await {
@@ -573,7 +569,7 @@ async fn collect_switches<B: Bmc>(
             push_inventory_error(
                 errors,
                 inventory_domain::FABRICS_SWITCHES,
-                Some(fabric_id.to_string()),
+                Some(fabric.raw().odata_id.to_string()),
                 err,
             );
             return Vec::new();
@@ -589,7 +585,7 @@ async fn collect_switches<B: Bmc>(
                 push_inventory_error(
                     errors,
                     inventory_domain::FABRICS_SWITCHES,
-                    link.odata_id().last_segment().map(ToString::to_string),
+                    Some(link.odata_id().to_string()),
                     err,
                 );
                 continue;
@@ -602,7 +598,7 @@ async fn collect_switches<B: Bmc>(
                 push_inventory_error(
                     errors,
                     inventory_domain::FABRICS_SWITCHES,
-                    Some(raw.id.to_string()),
+                    Some(raw.odata_id.to_string()),
                     format!("NVIDIA switch OEM data: {err}"),
                 );
                 None
@@ -667,7 +663,7 @@ async fn collect_memory<B: Bmc>(
             push_inventory_error(
                 errors,
                 inventory_domain::SYSTEMS_MEMORY,
-                Some(system_id.to_string()),
+                Some(system.raw().odata_id.to_string()),
                 err,
             );
             return Vec::new();
@@ -708,7 +704,7 @@ async fn collect_storage<B: Bmc>(
             push_inventory_error(
                 errors,
                 inventory_domain::SYSTEMS_STORAGE,
-                Some(system_id.to_string()),
+                Some(system.raw().odata_id.to_string()),
                 err,
             );
             return Vec::new();
@@ -726,7 +722,7 @@ async fn collect_storage<B: Bmc>(
                 push_inventory_error(
                     errors,
                     inventory_domain::SYSTEMS_STORAGE,
-                    Some(system_id.to_string()),
+                    Some(system.raw().odata_id.to_string()),
                     err,
                 );
                 Vec::new()
@@ -773,7 +769,7 @@ async fn collect_power_supplies<B: Bmc>(
             push_inventory_error(
                 errors,
                 inventory_domain::CHASSIS_POWER_SUPPLIES,
-                Some(chassis_id.to_string()),
+                Some(chassis.raw().odata_id.to_string()),
                 err,
             );
             return Vec::new();
@@ -787,7 +783,7 @@ async fn collect_power_supplies<B: Bmc>(
                 push_inventory_error(
                     errors,
                     inventory_domain::CHASSIS_POWER_SUPPLIES,
-                    Some(chassis_id.to_string()),
+                    Some(chassis.raw().odata_id.to_string()),
                     err,
                 );
                 return Vec::new();
@@ -802,7 +798,7 @@ async fn collect_power_supplies<B: Bmc>(
                     push_inventory_error(
                         errors,
                         inventory_domain::CHASSIS_POWER_SUPPLIES,
-                        Some(chassis_id.to_string()),
+                        Some(chassis.raw().odata_id.to_string()),
                         err,
                     );
                     continue;
@@ -1027,7 +1023,10 @@ mod tests {
             report.errors[0].domain,
             inventory_domain::SYSTEMS_PROCESSORS
         );
-        assert_eq!(report.errors[0].resource.as_deref(), Some("CPU1"));
+        assert_eq!(
+            report.errors[0].resource.as_deref(),
+            report.systems[0].odata_id.as_deref()
+        );
         assert!(report.errors[0].message.contains("NVIDIA GPU OEM data"));
     }
 
@@ -1351,7 +1350,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secure_boot_collection_failure_records_system_id_resource() {
+    async fn secure_boot_collection_failure_records_system_path_resource() {
         let report = collect_mock_inventory(MockBmcResponses {
             system: SYSTEM_WITH_SECURE_BOOT,
             secure_boot: Some(MALFORMED_SECURE_BOOT),
@@ -1367,12 +1366,15 @@ mod tests {
             report.errors[0].domain,
             inventory_domain::SYSTEMS_SECURE_BOOT
         );
-        assert_eq!(report.errors[0].resource.as_deref(), Some("DGX"));
+        assert_eq!(
+            report.errors[0].resource.as_deref(),
+            report.systems[0].odata_id.as_deref()
+        );
         assert!(!report.errors[0].message.is_empty());
     }
 
     #[tokio::test]
-    async fn pcie_devices_collection_failure_records_chassis_id_resource() {
+    async fn pcie_devices_collection_failure_records_chassis_path_resource() {
         let report = collect_mock_inventory(MockBmcResponses {
             pcie_collection: MALFORMED_PCIE_DEVICES_COLLECTION,
             pcie_device: None,
@@ -1388,7 +1390,10 @@ mod tests {
             report.errors[0].domain,
             inventory_domain::CHASSIS_PCIE_DEVICES
         );
-        assert_eq!(report.errors[0].resource.as_deref(), Some("HGX_GPU_SXM_0"));
+        assert_eq!(
+            report.errors[0].resource.as_deref(),
+            report.chassis[0].odata_id.as_deref()
+        );
         assert!(!report.errors[0].message.is_empty());
     }
 
@@ -1534,11 +1539,11 @@ mod tests {
             NVLINK_FABRIC,
             (
                 "/redfish/v1/Fabrics/NVLink/Switches",
-                r##"{"@odata.id":"/redfish/v1/Fabrics/NVLink/Switches","@odata.type":"#SwitchCollection.SwitchCollection","Name":"Switches","Members":[{"@odata.id":"/redfish/v1/Fabrics/NVLink/Switches/bad"},{"@odata.id":"/redfish/v1/Fabrics/NVLink/Switches/NVSwitch_1"}]}"##,
+                r##"{"@odata.id":"/redfish/v1/Fabrics/NVLink/Switches","@odata.type":"#SwitchCollection.SwitchCollection","Name":"Switches","Members":[{"@odata.id":"/redfish/v1/Fabrics/NVLink/Switches/Switch:1"},{"@odata.id":"/redfish/v1/Fabrics/NVLink/Switches/NVSwitch_1"}]}"##,
             ),
             (
-                "/redfish/v1/Fabrics/NVLink/Switches/bad",
-                r##"{"@odata.id":"/redfish/v1/Fabrics/NVLink/Switches/bad","@odata.type":"#Switch.v1_9_0.Switch","Name":"missing id"}"##,
+                "/redfish/v1/Fabrics/NVLink/Switches/Switch:1",
+                r##"{"@odata.id":"/redfish/v1/Fabrics/NVLink/Switches/Switch:1","@odata.type":"#Switch.v1_9_0.Switch","Name":"missing id"}"##,
             ),
             (
                 "/redfish/v1/Fabrics/NVLink/Switches/NVSwitch_1",
@@ -1552,7 +1557,10 @@ mod tests {
         assert_eq!(fabrics[0].switches[0].id, "NVSwitch_1");
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].domain, inventory_domain::FABRICS_SWITCHES);
-        assert_eq!(errors[0].resource.as_deref(), Some("bad"));
+        assert_eq!(
+            errors[0].resource.as_deref(),
+            Some("/redfish/v1/Fabrics/NVLink/Switches/Switch:1")
+        );
     }
 
     #[tokio::test]
@@ -1560,11 +1568,11 @@ mod tests {
         let (fabrics, errors) = collect_mock_fabrics(&[
             (
                 "/redfish/v1/Fabrics",
-                r##"{"@odata.id":"/redfish/v1/Fabrics","@odata.type":"#FabricCollection.FabricCollection","Name":"Fabrics","Members":[{"@odata.id":"/redfish/v1/Fabrics/Bad"},{"@odata.id":"/redfish/v1/Fabrics/NVLink"}]}"##,
+                r##"{"@odata.id":"/redfish/v1/Fabrics","@odata.type":"#FabricCollection.FabricCollection","Name":"Fabrics","Members":[{"@odata.id":"/redfish/v1/Fabrics/Fabric:1"},{"@odata.id":"/redfish/v1/Fabrics/NVLink"}]}"##,
             ),
             (
-                "/redfish/v1/Fabrics/Bad",
-                r##"{"@odata.id":"/redfish/v1/Fabrics/Bad","@odata.type":"#Fabric.v1_3_0.Fabric","Id":"Bad","Name":"Bad Fabric","FabricType":42}"##,
+                "/redfish/v1/Fabrics/Fabric:1",
+                r##"{"@odata.id":"/redfish/v1/Fabrics/Fabric:1","@odata.type":"#Fabric.v1_3_0.Fabric","Id":"Fabric:1","Name":"Bad Fabric","FabricType":42}"##,
             ),
             (
                 "/redfish/v1/Fabrics/NVLink",
@@ -1577,7 +1585,10 @@ mod tests {
         assert_eq!(fabrics[0].id, "NVLink");
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].domain, inventory_domain::FABRICS);
-        assert_eq!(errors[0].resource.as_deref(), Some("Bad"));
+        assert_eq!(
+            errors[0].resource.as_deref(),
+            Some("/redfish/v1/Fabrics/Fabric:1")
+        );
     }
 
     #[tokio::test]
@@ -1597,7 +1608,10 @@ mod tests {
         assert!(fabrics[0].switches.is_empty());
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].domain, inventory_domain::FABRICS_SWITCHES);
-        assert_eq!(errors[0].resource.as_deref(), Some("NVSwitch_0"));
+        assert_eq!(
+            errors[0].resource.as_deref(),
+            Some("/redfish/v1/Fabrics/NVLink/Switches/NVSwitch_0")
+        );
     }
 
     #[tokio::test]
@@ -1634,7 +1648,10 @@ mod tests {
         assert!(switch.nvidia_switch.is_none());
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].domain, inventory_domain::FABRICS_SWITCHES);
-        assert_eq!(errors[0].resource.as_deref(), Some("NVSwitch_0"));
+        assert_eq!(
+            errors[0].resource.as_deref(),
+            Some("/redfish/v1/Fabrics/NVLink/Switches/NVSwitch_0")
+        );
         assert!(errors[0].message.starts_with("NVIDIA switch OEM data:"));
     }
 
