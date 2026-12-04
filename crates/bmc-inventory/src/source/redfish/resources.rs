@@ -15,6 +15,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use bmc_error::{SanitizedErrorMessage, SanitizedUriReference};
+use nv_redfish::chassis::Chassis;
 use nv_redfish::fabric::{Fabric, Switch};
 use nv_redfish::oem::nvidia::NvidiaProcessor;
 use nv_redfish::oem::nvidia::schema::nvidia_processor::NvidiaGpu;
@@ -181,43 +182,101 @@ async fn collect_chassis<B: Bmc>(
     bmc: &B,
     errors: &mut Vec<DomainError>,
 ) -> Result<Vec<ChassisInventory>, String> {
-    let Some(collection) = root
-        .chassis()
-        .await
-        .map_err(|err| format!("chassis collection: {err}"))?
-    else {
-        return Ok(Vec::new());
+    let members = match root.chassis().await {
+        Ok(None) => return Ok(Vec::new()),
+        Ok(Some(collection)) => collection
+            .members()
+            .await
+            .map_err(|err| format!("chassis members: {err}")),
+        Err(err) => Err(format!("chassis collection: {err}")),
+    };
+    let chassis = match members {
+        Ok(chassis) => chassis,
+        Err(error) => return collect_chassis_by_link(root, bmc, errors, error).await,
     };
 
-    let chassis = collection
-        .members()
-        .await
-        .map_err(|err| format!("chassis members: {err}"))?;
     let mut out = Vec::with_capacity(chassis.len());
     for chassis in chassis {
-        let raw = chassis.raw();
-        let chassis_id = raw.id.to_string();
-        out.push(ChassisInventory {
-            name: raw.name.to_string(),
-            description: description(raw.description.as_ref()),
-            id: chassis_id.clone(),
-            odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
-            chassis_type: redfish_enum_string(raw.chassis_type),
-            manufacturer: raw.manufacturer.clone().flatten(),
-            model: raw.model.clone().flatten(),
-            sku: raw.sku.clone().flatten(),
-            serial_number: raw.serial_number.clone().flatten(),
-            part_number: raw.part_number.clone().flatten(),
-            asset_tag: raw.asset_tag.clone().flatten(),
-            power_state: raw.power_state.flatten().and_then(redfish_enum_string),
-            status: status_data(raw.status.as_ref()),
-            location: location_data(raw.location.as_ref()),
-            pcie_devices: collect_pcie_devices(&chassis, &chassis_id, errors).await,
-            power_supplies: collect_power_supplies(&chassis, bmc, &chassis_id, errors).await,
-            links: chassis_links(raw.links.as_ref()),
-        });
+        out.push(chassis_inventory(&chassis, bmc, errors).await);
     }
     Ok(out)
+}
+
+/// Reads each chassis on its own after the collection read failed, so one
+/// unreadable chassis does not hide the others. The collection is read again
+/// without `$expand`, and each member that cannot be read is recorded as a
+/// `chassis` domain error scoped to its ID. When no member can be read, the
+/// original collection error is returned instead.
+async fn collect_chassis_by_link<B: Bmc>(
+    root: &ServiceRoot<B>,
+    bmc: &B,
+    errors: &mut Vec<DomainError>,
+    collection_error: String,
+) -> Result<Vec<ChassisInventory>, String> {
+    let links = match root.chassis_links().await {
+        Ok(Some(links)) => links,
+        Ok(None) => return Err(collection_error),
+        Err(err) => return Err(format!("{collection_error}; chassis links: {err}")),
+    };
+    tracing::warn!(
+        error = %SanitizedErrorMessage::new(collection_error.clone()),
+        members = links.len(),
+        "chassis collection read failed; reading each chassis on its own"
+    );
+
+    let first_error = errors.len();
+    let mut out = Vec::with_capacity(links.len());
+    for link in &links {
+        let chassis: Chassis<B> = match link.upgrade().await {
+            Ok(chassis) => chassis,
+            Err(err) => {
+                push_inventory_error(
+                    errors,
+                    inventory_domain::CHASSIS,
+                    link.odata_id().last_segment().map(ToString::to_string),
+                    err,
+                );
+                continue;
+            }
+        };
+        out.push(chassis_inventory(&chassis, bmc, errors).await);
+    }
+
+    if out.is_empty() && !links.is_empty() {
+        // Nothing was readable: report the section failure, not one error per
+        // member.
+        errors.truncate(first_error);
+        return Err(collection_error);
+    }
+    Ok(out)
+}
+
+async fn chassis_inventory<B: Bmc>(
+    chassis: &Chassis<B>,
+    bmc: &B,
+    errors: &mut Vec<DomainError>,
+) -> ChassisInventory {
+    let raw = chassis.raw();
+    let chassis_id = raw.id.to_string();
+    ChassisInventory {
+        name: raw.name.to_string(),
+        description: description(raw.description.as_ref()),
+        id: chassis_id.clone(),
+        odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
+        chassis_type: redfish_enum_string(raw.chassis_type),
+        manufacturer: raw.manufacturer.clone().flatten(),
+        model: raw.model.clone().flatten(),
+        sku: raw.sku.clone().flatten(),
+        serial_number: raw.serial_number.clone().flatten(),
+        part_number: raw.part_number.clone().flatten(),
+        asset_tag: raw.asset_tag.clone().flatten(),
+        power_state: raw.power_state.flatten().and_then(redfish_enum_string),
+        status: status_data(raw.status.as_ref()),
+        location: location_data(raw.location.as_ref()),
+        pcie_devices: collect_pcie_devices(chassis, &chassis_id, errors).await,
+        power_supplies: collect_power_supplies(chassis, bmc, &chassis_id, errors).await,
+        links: chassis_links(raw.links.as_ref()),
+    }
 }
 
 async fn collect_secure_boot_enabled<B: Bmc>(
