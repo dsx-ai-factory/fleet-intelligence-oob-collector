@@ -250,31 +250,86 @@ fn chassis_ids(inventory: &NodeInventory) -> Vec<&str> {
 /// own, and the other chassis are still collected. Seen on a Gigabyte HGX
 /// B300 host BMC whose collection lists `HGX_GPU_0` while
 /// `GET /redfish/v1/Chassis/HGX_GPU_0` returns 404.
+/// `Shelf:1` covers an ID that would be redacted as a URI scheme on its own.
 #[tokio::test]
 async fn unreadable_chassis_is_reported_and_others_are_kept() {
-    let fixture = Fixture::new(
-        root("Contoso"),
-        chassis(),
-        BTreeMap::from([
-            chassis_collection(&["1", "HGX_GPU_0", "2"]),
-            chassis_with_id("2"),
-        ]),
-    )
-    .await;
+    for failed_id in ["Shelf:1", "HGX_GPU_0"] {
+        let fixture = Fixture::new(
+            root("Contoso"),
+            chassis(),
+            BTreeMap::from([
+                chassis_collection(&["1", failed_id, "2"]),
+                chassis_with_id("2"),
+            ]),
+        )
+        .await;
+        let inventory = fixture.collect().await;
+
+        assert!(inventory.target_error.is_none());
+        assert_eq!(chassis_ids(&inventory), ["1", "2"]);
+        assert_eq!(
+            inventory.domain_errors.len(),
+            1,
+            "{:?}",
+            inventory.domain_errors
+        );
+        let error = &inventory.domain_errors[0];
+        assert_eq!(error.domain, "chassis");
+        let failed_path = format!("/redfish/v1/Chassis/{failed_id}");
+        assert_eq!(error.resource.as_deref(), Some(failed_path.as_str()));
+        assert!(error.message.contains("404"), "{}", error.message);
+    }
+}
+
+/// Nested failures identify the parent resource whose collection must be
+/// preserved, including parents with colon-containing IDs.
+#[tokio::test]
+async fn nested_failures_use_parent_resource_paths() {
+    let system_path = "/redfish/v1/Systems/System:1";
+    let chassis_path = "/redfish/v1/Chassis/Shelf:1";
+    let mut service_root = root("Contoso");
+    service_root["Systems"] = json!({"@odata.id": "/redfish/v1/Systems"});
+    let mut system = json!({
+        "@odata.id": system_path, "@odata.type": "#ComputerSystem.v1_25_0.ComputerSystem",
+        "Id": "System:1", "Name": "Fixture system"
+    });
+    for field in ["SecureBoot", "Processors", "Memory", "Storage"] {
+        system[field] = json!({"@odata.id": format!("{system_path}/{field}")});
+    }
+    let (chassis_route, mut shelf) = chassis_with_id("Shelf:1");
+    for field in ["PCIeDevices", "PowerSubsystem"] {
+        shelf[field] = json!({"@odata.id": format!("{chassis_path}/{field}")});
+    }
+    let fixture = Fixture::new(service_root, chassis(), BTreeMap::from([
+        ("/redfish/v1/Systems".into(), json!({
+            "@odata.id": "/redfish/v1/Systems", "@odata.type": "#ComputerSystemCollection.ComputerSystemCollection",
+            "Name": "Systems", "Members": [{"@odata.id": system_path}]
+        })),
+        (system_path.into(), system),
+        chassis_collection(&["Shelf:1"]),
+        (chassis_route, shelf),
+    ])).await;
     let inventory = fixture.collect().await;
 
     assert!(inventory.target_error.is_none());
-    assert_eq!(chassis_ids(&inventory), ["1", "2"]);
-    assert_eq!(
-        inventory.domain_errors.len(),
-        1,
-        "{:?}",
-        inventory.domain_errors
-    );
-    let error = &inventory.domain_errors[0];
-    assert_eq!(error.domain, "chassis");
-    assert_eq!(error.resource.as_deref(), Some("HGX_GPU_0"));
-    assert!(error.message.contains("404"), "{}", error.message);
+    assert_eq!(inventory.systems.len(), 1);
+    assert_eq!(inventory.chassis.len(), 1);
+    let mut actual: Vec<_> = inventory
+        .domain_errors
+        .iter()
+        .map(|error| (error.domain.as_str(), error.resource.as_deref()))
+        .collect();
+    actual.sort_unstable();
+    let mut expected = vec![
+        ("systems.secureBoot", Some(system_path)),
+        ("systems.processors", Some(system_path)),
+        ("systems.memory", Some(system_path)),
+        ("systems.storage", Some(system_path)),
+        ("chassis.pcieDevices", Some(chassis_path)),
+        ("chassis.powerSupplies", Some(chassis_path)),
+    ];
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
 /// A collection whose `$expand` response drops required member fields is
