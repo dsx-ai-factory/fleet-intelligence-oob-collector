@@ -46,8 +46,8 @@ Backend consumers use `domainErrors[].domain` and optional `resource` to decide 
 | `systems.storage` | system ID | Keep the system's stored storage and drives if any controller/drive read fails. |
 | `chassis.powerSupplies` | chassis ID | Update chassis data while keeping stored power supplies. |
 | `systems.secureBoot` | system ID | Update system data while keeping stored secure boot state. |
-| `chassis` | `null` | Keep stored chassis data, including PCIe devices. |
-| `chassis` | chassis ID | Keep stored chassis data, including PCIe devices. |
+| `chassis` | `null` | Keep the entire stored chassis section, including PCIe devices. |
+| `chassis` | chassis ID | Update reported chassis, preserve stored entries for failed chassis IDs, and remove unreported chassis that have no corresponding error. |
 | `chassis.pcieDevices` | chassis ID | Update chassis data while keeping stored PCIe devices. |
 | `firmware` | `null` | Keep stored firmware data. |
 | `fabrics` or `fabrics.switches` | any | Keep the entire stored fabrics section. |
