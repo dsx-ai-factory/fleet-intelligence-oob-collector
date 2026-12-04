@@ -205,8 +205,8 @@ async fn collect_chassis<B: Bmc>(
 /// Reads each chassis on its own after the collection read failed, so one
 /// unreadable chassis does not hide the others. The collection is read again
 /// without `$expand`, and each member that cannot be read is recorded as a
-/// `chassis` domain error scoped to its ID. When no member can be read, the
-/// original collection error is returned instead.
+/// `chassis` domain error scoped to its sanitized resource path. When no member
+/// can be read, the original collection error is returned instead.
 async fn collect_chassis_by_link<B: Bmc>(
     root: &ServiceRoot<B>,
     bmc: &B,
@@ -233,7 +233,7 @@ async fn collect_chassis_by_link<B: Bmc>(
                 push_inventory_error(
                     errors,
                     inventory_domain::CHASSIS,
-                    link.odata_id().last_segment().map(ToString::to_string),
+                    Some(link.odata_id().to_string()),
                     err,
                 );
                 continue;
