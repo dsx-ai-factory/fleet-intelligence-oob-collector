@@ -31,7 +31,7 @@ A domain failure is recorded in `domainErrors` while successfully collected data
 
 Fabrics and switches are fetched independently. An unreadable member or malformed switch OEM data produces a scoped domain error. Missing collection `Members` is an error rather than an empty result.
 
-Chassis are read as one collection. If that read fails, for example because a chassis listed in the collection returns 404 or an expanded collection omits required fields, each listed chassis is read on its own. A chassis that cannot be read produces a `chassis` domain error scoped to its ID, and the other chassis are kept. If no listed chassis can be read, the collection error is reported once, without a resource.
+Chassis are read as one collection. If that read fails, for example because a chassis listed in the collection returns 404 or an expanded collection omits required fields, each listed chassis is read on its own. A chassis that cannot be read produces a `chassis` domain error scoped to its ID, and the other chassis are kept. If the fallback reads no chassis, including when its collection has no members, the original collection error is reported once, without a resource. A successful empty initial collection is reported as empty without an error.
 
 ## Domain Error Contract
 

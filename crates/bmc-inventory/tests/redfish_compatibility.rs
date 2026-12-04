@@ -346,6 +346,80 @@ async fn no_readable_chassis_is_one_section_error() {
     assert!(inventory.domain_errors[0].resource.is_none());
 }
 
+/// An empty fallback cannot turn a failed expanded collection into a healthy
+/// empty section, because that would allow stored chassis to be removed.
+#[tokio::test]
+async fn empty_chassis_fallback_preserves_collection_error() {
+    let mut root = root("AMI");
+    root["Oem"] = json!({"Ami": {"RtpVersion": "13.06"}});
+    root["ProtocolFeaturesSupported"] = json!({
+        "ExpandQuery": {"ExpandAll": true, "Levels": true, "NoLinks": true, "MaxLevels": 5}
+    });
+    let expanded = json!({
+        "@odata.id": "/redfish/v1/Chassis",
+        "@odata.type": "#ChassisCollection.ChassisCollection",
+        "Members": []
+    });
+    let fixture = Fixture::new(
+        root,
+        chassis(),
+        BTreeMap::from([
+            chassis_collection(&[]),
+            ("/redfish/v1/Chassis?$expand=.".into(), expanded.clone()),
+            ("/redfish/v1/Chassis?%24expand=.".into(), expanded),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+
+    assert!(inventory.target_error.is_none());
+    assert!(inventory.chassis.is_empty());
+    assert_eq!(
+        inventory.domain_errors.len(),
+        1,
+        "{:?}",
+        inventory.domain_errors
+    );
+    let error = &inventory.domain_errors[0];
+    assert_eq!(error.domain, "chassis");
+    assert!(error.resource.is_none());
+    assert!(
+        error.message.contains("chassis collection"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("Name"), "{}", error.message);
+    let requests = fixture.requests.lock().unwrap();
+    assert!(
+        requests.iter().any(|path| path.contains("expand")),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().any(|path| path == "/redfish/v1/Chassis"),
+        "{requests:?}"
+    );
+}
+
+/// A successful empty initial collection remains a healthy empty section.
+#[tokio::test]
+async fn empty_initial_chassis_collection_succeeds() {
+    let fixture = Fixture::new(
+        root("Contoso"),
+        chassis(),
+        BTreeMap::from([chassis_collection(&[])]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+
+    assert!(inventory.target_error.is_none());
+    assert!(inventory.chassis.is_empty());
+    assert!(
+        inventory.domain_errors.is_empty(),
+        "{:?}",
+        inventory.domain_errors
+    );
+}
+
 #[tokio::test]
 async fn liteon_power_supply_repairs_preserve_state_and_inventory() {
     for (state, expected) in [("Standby", "StandbySpare"), ("Sleep", "StandbyOffline")] {

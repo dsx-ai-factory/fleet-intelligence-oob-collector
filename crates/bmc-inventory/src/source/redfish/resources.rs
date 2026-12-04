@@ -242,9 +242,9 @@ async fn collect_chassis_by_link<B: Bmc>(
         out.push(chassis_inventory(&chassis, bmc, errors).await);
     }
 
-    if out.is_empty() && !links.is_empty() {
-        // Nothing was readable: report the section failure, not one error per
-        // member.
+    if out.is_empty() {
+        // Nothing was readable, including an empty fallback listing: retain
+        // the original section failure rather than reporting a healthy empty section.
         errors.truncate(first_error);
         return Err(collection_error);
     }
