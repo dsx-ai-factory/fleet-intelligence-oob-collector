@@ -31,6 +31,8 @@ A domain failure is recorded in `domainErrors` while successfully collected data
 
 Fabrics and switches are fetched independently. An unreadable member or malformed switch OEM data produces a scoped domain error. Missing collection `Members` is an error rather than an empty result.
 
+Chassis are read as one collection. If that read fails, for example because a chassis listed in the collection returns 404 or an expanded collection omits required fields, each listed chassis is read on its own. A chassis that cannot be read produces a `chassis` domain error scoped to its ID, and the other chassis are kept. If the fallback reads no chassis, including when its collection has no members, the original collection error is reported once, without a resource. A successful empty initial collection is reported as empty without an error.
+
 ## Domain Error Contract
 
 Backend consumers use `domainErrors[].domain` and optional `resource` to decide which data can be updated. Error messages are descriptive and are not parsed for control flow.
@@ -44,7 +46,8 @@ Backend consumers use `domainErrors[].domain` and optional `resource` to decide 
 | `systems.storage` | system ID | Keep the system's stored storage and drives if any controller/drive read fails. |
 | `chassis.powerSupplies` | chassis ID | Update chassis data while keeping stored power supplies. |
 | `systems.secureBoot` | system ID | Update system data while keeping stored secure boot state. |
-| `chassis` | `null` | Keep stored chassis data, including PCIe devices. |
+| `chassis` | `null` | Keep the entire stored chassis section, including PCIe devices. |
+| `chassis` | chassis ID | Update reported chassis, preserve stored entries for failed chassis IDs, and remove unreported chassis that have no corresponding error. |
 | `chassis.pcieDevices` | chassis ID | Update chassis data while keeping stored PCIe devices. |
 | `firmware` | `null` | Keep stored firmware data. |
 | `fabrics` or `fabrics.switches` | any | Keep the entire stored fabrics section. |
