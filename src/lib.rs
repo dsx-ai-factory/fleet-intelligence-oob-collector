@@ -28,6 +28,7 @@ use std::time::Duration;
 use bmc_attestation::collector;
 use bmc_attestation::config as attestation_config;
 use bmc_attestation::models::BatchAttestation;
+use bmc_attestation::retry::{MAX_BACKEND_RETRIES, backend_retry_delay};
 use bmc_attestation::sink::{
     BackendSink as AttestationBackendSink, BatchUploadOutcome,
     HttpBackendClient as AttestationBackendClient, TargetUploadOutcome,
@@ -44,7 +45,10 @@ use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource, TcpPro
 use futures::stream::{self, Stream, StreamExt};
 use tokio::sync::watch;
 
-use backend::{BackendEndpoints, BackendSession, is_auth_failure, required_backend_option};
+use backend::{
+    BackendEndpoints, BackendSession, is_auth_failure, is_retryable_error,
+    required_backend_option,
+};
 
 pub const DEFAULT_REDFISH_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_TARGET_CONCURRENCY: usize = 64;
@@ -826,14 +830,40 @@ async fn upload_attestation(
     batch: &BatchAttestation,
     timeout: std::time::Duration,
 ) -> Result<BatchUploadOutcome, Box<dyn Error>> {
-    let sink = AttestationBackendSink::new(
-        &endpoints.base_url,
-        &endpoints.nonce_path,
-        &endpoints.attestation_path,
-        jwt,
-        timeout,
-    )?;
-    sink.write(batch).await
+    let mut retries = 0;
+    loop {
+        let result = async {
+            let sink = AttestationBackendSink::new(
+                &endpoints.base_url,
+                &endpoints.nonce_path,
+                &endpoints.attestation_path,
+                jwt,
+                timeout,
+            )?;
+            sink.write(batch).await
+        }
+        .await;
+
+        match result {
+            Ok(outcome) => return Ok(outcome),
+            Err(error)
+                if !is_auth_failure(error.as_ref())
+                    && is_retryable_error(error.as_ref())
+                    && retries < MAX_BACKEND_RETRIES =>
+            {
+                retries += 1;
+                let delay = backend_retry_delay(retries);
+                tracing::warn!(
+                    retry = retries,
+                    delay_seconds = delay.as_secs(),
+                    error = %error,
+                    "transient Fleet Intelligence attestation upload failed; retrying"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub async fn run_inventory(options: InventoryOptions) -> Result<(), Box<dyn Error>> {
@@ -1310,13 +1340,30 @@ async fn upload_inventory(
     sink: &InventoryBackendSink,
     inventories: &[NodeInventory],
 ) -> Result<BackendBatchOutcome, UploadError> {
-    sink.write_batch(inventories).await.map_err(|err| {
-        if is_auth_failure(err.as_ref()) {
-            UploadError::AuthFailure(err.to_string())
-        } else {
-            UploadError::Other(err.to_string())
+    let mut retries = 0;
+    loop {
+        match sink.write_batch(inventories).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) if is_auth_failure(error.as_ref()) => {
+                return Err(UploadError::AuthFailure(error.to_string()));
+            }
+            Err(error)
+                if is_retryable_error(error.as_ref()) && retries < MAX_BACKEND_RETRIES =>
+            {
+                retries += 1;
+                let delay = backend_retry_delay(retries);
+                tracing::warn!(
+                    retry = retries,
+                    delay_seconds = delay.as_secs(),
+                    inventory_count = inventories.len(),
+                    error = %error,
+                    "transient Fleet Intelligence inventory upload failed; retrying"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(UploadError::Other(error.to_string())),
         }
-    })
+    }
 }
 
 async fn receive_inventory_batch(

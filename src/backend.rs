@@ -25,6 +25,7 @@
 use std::error::Error;
 use std::time::Duration;
 
+pub use bmc_attestation::retry::is_retryable_error;
 pub use backend_client::is_auth_failure;
 use backend_client::{BackendUrl, DEFAULT_BACKEND_TIMEOUT_SECONDS, http_client_builder};
 use bmc_attestation::config as attestation_config;
