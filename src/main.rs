@@ -26,7 +26,7 @@ use fleet_intelligence_oob::{
     DEFAULT_BMC_BURST, DEFAULT_BMC_MAX_IN_FLIGHT, DEFAULT_BMC_REQUESTS_PER_SECOND,
     DEFAULT_INVENTORY_INTERVAL_SECONDS, DEFAULT_REDFISH_TIMEOUT_SECONDS,
     DEFAULT_TARGET_CONCURRENCY, DEFAULT_TARGET_RETRY_DELAY_SECONDS, InventoryFormat,
-    InventoryOptions, RuntimeOptions, run_inventory, run_runtime,
+    InventoryOptions, RuntimeOptions, run_diagnose, run_inventory, run_runtime,
 };
 
 #[derive(Debug, Parser)]
@@ -47,6 +47,11 @@ enum Command {
     Run(RuntimeArgs),
     #[command(about = "Generate NICo static configuration from the collector config")]
     RenderNicoConfig(RenderNicoConfigArgs),
+    #[command(
+        about = "Read BMCs without uploading and print a JSON diagnostics report",
+        long_about = "Read BMCs once without uploading, and print a JSON report of their inventory and every Redfish request, with its outcome and, when available, its status and response body.\n\nThe report is cleaned on a best-effort basis: credentials, IP addresses, host names, and URL hosts are hidden where the collector recognizes them. Review the report before you share it."
+    )]
+    Diagnose(DiagnoseArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -77,6 +82,35 @@ struct CollectorArgs {
 
     #[arg(long, default_value_t = DEFAULT_TARGET_CONCURRENCY)]
     target_concurrency: usize,
+
+    #[arg(long, default_value_t = DEFAULT_BMC_MAX_IN_FLIGHT)]
+    bmc_max_in_flight: u32,
+
+    #[arg(long, default_value_t = DEFAULT_BMC_REQUESTS_PER_SECOND)]
+    bmc_requests_per_second: u64,
+
+    #[arg(long, default_value_t = DEFAULT_BMC_BURST)]
+    bmc_burst: u64,
+
+    #[arg(long, default_value_t = DEFAULT_REDFISH_TIMEOUT_SECONDS)]
+    timeout_seconds: u64,
+
+    /// Skip the per-BMC TCP connect latency probe.
+    #[arg(long, env = "FLEETINT_DISABLE_LATENCY_PROBE")]
+    disable_latency_probe: bool,
+}
+
+#[derive(Debug, Parser)]
+struct DiagnoseArgs {
+    #[arg(short, long, default_value = "config.toml")]
+    config: String,
+
+    /// BMC MAC of a configured target to read. Repeat it to read more BMCs.
+    #[arg(long = "bmc-mac", value_name = "MAC", required = true)]
+    bmc_macs: Vec<String>,
+
+    #[arg(long)]
+    insecure_tls: bool,
 
     #[arg(long, default_value_t = DEFAULT_BMC_MAX_IN_FLIGHT)]
     bmc_max_in_flight: u32,
@@ -233,6 +267,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 },
             )?;
             write_private_file(&args.output, &rendered)?;
+        }
+        Command::Diagnose(args) => {
+            let options = InventoryOptions {
+                config: args.config,
+                insecure_tls: args.insecure_tls,
+                detail: false,
+                format: InventoryFormat::Json,
+                // The BMCs are read one at a time.
+                target_concurrency: 1,
+                bmc_max_in_flight: args.bmc_max_in_flight,
+                bmc_requests_per_second: args.bmc_requests_per_second,
+                bmc_burst: args.bmc_burst,
+                timeout_seconds: args.timeout_seconds,
+                latency_probe: !args.disable_latency_probe,
+            };
+            run_diagnose(options, &args.bmc_macs).await?
         }
     }
     Ok(())
