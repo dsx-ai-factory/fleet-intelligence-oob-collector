@@ -2,7 +2,7 @@
 
 Unit tests live next to the code they test, under `src/` and `crates/*/src/`. This directory holds workspace-level integration tests: tests that go through the public crate API, run the CLI, or walk fixture-backed Redfish trees.
 
-All tests use local HTTP fixtures. They never contact real BMCs or Fleet Intelligence backends.
+All tests use local HTTP or HTTPS fixtures. They never contact real BMCs or Fleet Intelligence backends.
 
 Run the package you changed first, then the whole workspace:
 
@@ -19,6 +19,9 @@ Where to look:
 | Attestation uploads and response matching | `crates/bmc-attestation/src/sink/backend_tests.rs` |
 | BMC credential reload and retry | Attestation source unit tests in `crates/bmc-attestation/src/source/` |
 | Backend URL validation, endpoint paths, enrollment, HTTP errors | `crates/backend-client/src/lib.rs` |
+| Direct Redfish TLS trust, hostname checks, and redirect restrictions | `tests/test_redfish_tls.py`, which runs the built CLI against temporary HTTPS fixtures |
+
+Run the direct Redfish TLS tests after `cargo build --locked --bin bmc-collector` with `python3 -m unittest discover -s tests -p 'test_redfish_tls.py' -v`. They require Python 3 and OpenSSL. CI runs them on Linux, where subprocess-local `SSL_CERT_FILE` and `SSL_CERT_DIR` settings select temporary native trust roots without modifying the host trust store. On other platforms, the native-root acceptance and hostname tests are skipped; untrusted-certificate, explicit-insecure, and redirect checks still run. Set `BMC_COLLECTOR_BIN` to test a binary in another build directory.
 
 Run `make debian-test` for a real three-component Debian package installation, non-root daemon startup, authenticated telemetry export to loopback fixtures, upgrade/reinstall behavior, removal, and purge. These checks use shell scripts in Docker.
 
