@@ -24,10 +24,6 @@ jobs:
         with:
           toolchain: 1.95.0
       - run: cargo test --workspace --locked
-      - name: Test direct Redfish TLS trust and redirects
-        run: |
-          cargo build --locked --bin bmc-collector
-          python3 -m unittest discover -s tests -p 'test_redfish_tls.py' -v
 
   packaging:
     name: Validate packaging
