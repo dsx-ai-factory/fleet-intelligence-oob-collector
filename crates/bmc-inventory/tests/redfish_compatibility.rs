@@ -52,14 +52,16 @@ impl Fixture {
                 json!([{"@odata.id": "/redfish/v1/Chassis/1"}]),
             ),
         ] {
-            routes.insert(
-                format!("/redfish/v1/{path}"),
-                json!({
-                    "@odata.id": format!("/redfish/v1/{path}"),
-                    "@odata.type": format!("#{schema}.{schema}"),
-                    "Name": path, "Members": members
-                }),
-            );
+            // A test can replace a collection through `extra`.
+            routes
+                .entry(format!("/redfish/v1/{path}"))
+                .or_insert_with(|| {
+                    json!({
+                        "@odata.id": format!("/redfish/v1/{path}"),
+                        "@odata.type": format!("#{schema}.{schema}"),
+                        "Name": path, "Members": members
+                    })
+                });
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -218,6 +220,206 @@ async fn gb300_inventory_avoids_advertised_but_broken_expand() {
     }
 }
 
+fn chassis_collection(ids: &[&str]) -> (String, Value) {
+    let members: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"@odata.id": format!("/redfish/v1/Chassis/{id}")}))
+        .collect();
+    (
+        "/redfish/v1/Chassis".into(),
+        json!({
+            "@odata.id": "/redfish/v1/Chassis",
+            "@odata.type": "#ChassisCollection.ChassisCollection",
+            "Name": "Chassis", "Members@odata.count": members.len(), "Members": members
+        }),
+    )
+}
+
+fn chassis_with_id(id: &str) -> (String, Value) {
+    let mut chassis = chassis();
+    chassis["@odata.id"] = json!(format!("/redfish/v1/Chassis/{id}"));
+    chassis["Id"] = json!(id);
+    (format!("/redfish/v1/Chassis/{id}"), chassis)
+}
+
+fn chassis_ids(inventory: &NodeInventory) -> Vec<&str> {
+    inventory.chassis.iter().map(|c| c.id.as_str()).collect()
+}
+
+/// A chassis listed in the collection that returns 404 is reported on its
+/// own, and the other chassis are still collected. Seen on a Gigabyte HGX
+/// B300 host BMC whose collection lists `HGX_GPU_0` while
+/// `GET /redfish/v1/Chassis/HGX_GPU_0` returns 404.
+#[tokio::test]
+async fn unreadable_chassis_is_reported_and_others_are_kept() {
+    let fixture = Fixture::new(
+        root("Contoso"),
+        chassis(),
+        BTreeMap::from([
+            chassis_collection(&["1", "HGX_GPU_0", "2"]),
+            chassis_with_id("2"),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+
+    assert!(inventory.target_error.is_none());
+    assert_eq!(chassis_ids(&inventory), ["1", "2"]);
+    assert_eq!(
+        inventory.domain_errors.len(),
+        1,
+        "{:?}",
+        inventory.domain_errors
+    );
+    let error = &inventory.domain_errors[0];
+    assert_eq!(error.domain, "chassis");
+    assert_eq!(error.resource.as_deref(), Some("HGX_GPU_0"));
+    assert!(error.message.contains("404"), "{}", error.message);
+}
+
+/// A collection whose `$expand` response drops required member fields is
+/// read again without `$expand`, on firmware no platform quirk covers.
+#[tokio::test]
+async fn incomplete_expanded_chassis_are_read_one_at_a_time() {
+    // AMI's quirk disables expansion; use an unaffected vendor to test fallback.
+    let mut root = root("Contoso");
+    root["ProtocolFeaturesSupported"] = json!({
+        "ExpandQuery": {"ExpandAll": true, "Levels": true, "NoLinks": true, "MaxLevels": 5}
+    });
+    // The expanded member keeps only a few keys, as the captured response did.
+    let stub = json!({
+        "@odata.id": "/redfish/v1/Chassis/1", "@odata.type": "#Chassis.v1_25_0.Chassis",
+        "Id": "1", "ChassisType": "RackMount"
+    });
+    let expanded = json!({
+        "@odata.id": "/redfish/v1/Chassis",
+        "@odata.type": "#ChassisCollection.ChassisCollection",
+        "Name": "Chassis", "Members@odata.count": 1, "Members": [stub]
+    });
+    let fixture = Fixture::new(
+        root,
+        chassis(),
+        BTreeMap::from([
+            ("/redfish/v1/Chassis?$expand=.".into(), expanded.clone()),
+            ("/redfish/v1/Chassis?%24expand=.".into(), expanded),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+
+    assert!(inventory.target_error.is_none());
+    assert!(
+        inventory.domain_errors.is_empty(),
+        "{:?}",
+        inventory.domain_errors
+    );
+    assert_eq!(chassis_ids(&inventory), ["1"]);
+    assert_eq!(inventory.chassis[0].name, "Fixture chassis");
+    let requests = fixture.requests.lock().unwrap();
+    assert!(
+        requests.iter().any(|path| path.contains("expand")),
+        "{requests:?}"
+    );
+    assert!(requests.iter().any(|path| path == "/redfish/v1/Chassis/1"));
+}
+
+/// When no listed chassis can be read, the section fails once rather than
+/// once per member, so the backend keeps the stored chassis.
+#[tokio::test]
+async fn no_readable_chassis_is_one_section_error() {
+    let fixture = Fixture::new(
+        root("Contoso"),
+        chassis(),
+        BTreeMap::from([chassis_collection(&["Missing_0", "Missing_1"])]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+
+    assert!(inventory.chassis.is_empty());
+    assert_eq!(
+        inventory.domain_errors.len(),
+        1,
+        "{:?}",
+        inventory.domain_errors
+    );
+    assert_eq!(inventory.domain_errors[0].domain, "chassis");
+    assert!(inventory.domain_errors[0].resource.is_none());
+}
+
+/// An empty fallback cannot turn a failed expanded collection into a healthy
+/// empty section, because that would allow stored chassis to be removed.
+#[tokio::test]
+async fn empty_chassis_fallback_preserves_collection_error() {
+    // Keep expansion enabled so the malformed collection triggers fallback.
+    let mut root = root("Contoso");
+    root["ProtocolFeaturesSupported"] = json!({
+        "ExpandQuery": {"ExpandAll": true, "Levels": true, "NoLinks": true, "MaxLevels": 5}
+    });
+    let expanded = json!({
+        "@odata.id": "/redfish/v1/Chassis",
+        "@odata.type": "#ChassisCollection.ChassisCollection",
+        "Members": []
+    });
+    let fixture = Fixture::new(
+        root,
+        chassis(),
+        BTreeMap::from([
+            chassis_collection(&[]),
+            ("/redfish/v1/Chassis?$expand=.".into(), expanded.clone()),
+            ("/redfish/v1/Chassis?%24expand=.".into(), expanded),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+
+    assert!(inventory.target_error.is_none());
+    assert!(inventory.chassis.is_empty());
+    assert_eq!(
+        inventory.domain_errors.len(),
+        1,
+        "{:?}",
+        inventory.domain_errors
+    );
+    let error = &inventory.domain_errors[0];
+    assert_eq!(error.domain, "chassis");
+    assert!(error.resource.is_none());
+    assert!(
+        error.message.contains("chassis collection"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("Name"), "{}", error.message);
+    let requests = fixture.requests.lock().unwrap();
+    assert!(
+        requests.iter().any(|path| path.contains("expand")),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().any(|path| path == "/redfish/v1/Chassis"),
+        "{requests:?}"
+    );
+}
+
+/// A successful empty initial collection remains a healthy empty section.
+#[tokio::test]
+async fn empty_initial_chassis_collection_succeeds() {
+    let fixture = Fixture::new(
+        root("Contoso"),
+        chassis(),
+        BTreeMap::from([chassis_collection(&[])]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+
+    assert!(inventory.target_error.is_none());
+    assert!(inventory.chassis.is_empty());
+    assert!(
+        inventory.domain_errors.is_empty(),
+        "{:?}",
+        inventory.domain_errors
+    );
+}
+
 #[tokio::test]
 async fn liteon_power_supply_repairs_preserve_state_and_inventory() {
     for (state, expected) in [("Standby", "StandbySpare"), ("Sleep", "StandbyOffline")] {
@@ -308,4 +510,209 @@ async fn dispatched_errors_preserve_decode_failures_and_response_bodies() {
             .contains("fixture route unavailable")
     );
     assert!(error.into_decode_error().is_err());
+}
+
+fn system_collection(ids: &[&str]) -> (String, Value) {
+    (
+        "/redfish/v1/Systems".into(),
+        json!({
+            "@odata.id": "/redfish/v1/Systems",
+            "@odata.type": "#ComputerSystemCollection.ComputerSystemCollection",
+            "Name": "Systems", "Members": ids.iter().map(|id| json!({
+                "@odata.id": format!("/redfish/v1/Systems/{id}")
+            })).collect::<Vec<_>>()
+        }),
+    )
+}
+
+fn system_with_id(id: &str) -> (String, Value) {
+    let path = format!("/redfish/v1/Systems/{id}");
+    (
+        path.clone(),
+        json!({
+            "@odata.id": path, "@odata.type": "#ComputerSystem.v1_25_0.ComputerSystem",
+            "Id": id, "Name": "Fixture system", "SystemType": "Physical",
+            "UUID": "09013c33-7545-418a-a6c4-6d9143ea9118"
+        }),
+    )
+}
+
+fn root_with_systems(expand: bool) -> Value {
+    let mut root = root("Contoso");
+    root["Systems"] = json!({"@odata.id": "/redfish/v1/Systems"});
+    if expand {
+        root["ProtocolFeaturesSupported"] = json!({
+            "ExpandQuery": {"ExpandAll": true, "NoLinks": true}
+        });
+    }
+    root
+}
+
+#[tokio::test]
+async fn unreadable_system_is_reported_and_others_keep_nested_inventory() {
+    let mut system = system_with_id("1");
+    system.1["SecureBoot"] = json!({"@odata.id": "/redfish/v1/Systems/1/SecureBoot"});
+    let fixture = Fixture::new(
+        root_with_systems(false),
+        chassis(),
+        BTreeMap::from([
+            system_collection(&["1", "Missing", "2"]),
+            system,
+            system_with_id("2"),
+            (
+                "/redfish/v1/Systems/1/SecureBoot".into(),
+                json!({
+                    "@odata.id": "/redfish/v1/Systems/1/SecureBoot",
+                    "@odata.type": "#SecureBoot.v1_1_0.SecureBoot",
+                    "Id": "SecureBoot", "Name": "Secure boot", "SecureBootEnable": true
+                }),
+            ),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert!(inventory.target_error.is_none());
+    assert_eq!(
+        inventory
+            .systems
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        ["1", "2"]
+    );
+    assert_eq!(inventory.systems[0].secure_boot_enabled, Some(true));
+    assert_eq!(
+        inventory.domain_errors.len(),
+        1,
+        "{:?}",
+        inventory.domain_errors
+    );
+    assert_eq!(inventory.domain_errors[0].domain, "systems");
+    assert_eq!(
+        inventory.domain_errors[0].resource.as_deref(),
+        Some("Missing")
+    );
+    assert!(inventory.domain_errors[0].message.contains("404"));
+}
+
+#[tokio::test]
+async fn invalid_system_uuid_does_not_hide_readable_systems() {
+    let mut invalid = system_with_id("invalid");
+    invalid.1["UUID"] = json!("NA");
+    let fixture = Fixture::new(
+        root_with_systems(false),
+        chassis(),
+        BTreeMap::from([
+            system_collection(&["invalid", "1"]),
+            invalid,
+            system_with_id("1"),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert_eq!(inventory.systems.len(), 1);
+    assert_eq!(inventory.systems[0].id, "1");
+    assert_eq!(inventory.domain_errors.len(), 1);
+    assert_eq!(inventory.domain_errors[0].domain, "systems");
+    assert_eq!(
+        inventory.domain_errors[0].resource.as_deref(),
+        Some("invalid")
+    );
+    assert!(inventory.domain_errors[0].message.contains("UUID"));
+}
+
+#[tokio::test]
+async fn incomplete_expanded_systems_fall_back_to_individual_reads() {
+    let expanded = json!({
+        "@odata.id": "/redfish/v1/Systems",
+        "@odata.type": "#ComputerSystemCollection.ComputerSystemCollection",
+        "Name": "Systems", "Members": [{"@odata.id": "/redfish/v1/Systems/1", "Id": "1"}]
+    });
+    let fixture = Fixture::new(
+        root_with_systems(true),
+        chassis(),
+        BTreeMap::from([
+            system_collection(&["1"]),
+            system_with_id("1"),
+            ("/redfish/v1/Systems?$expand=.".into(), expanded.clone()),
+            ("/redfish/v1/Systems?%24expand=.".into(), expanded),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert_eq!(inventory.systems.len(), 1);
+    assert!(
+        inventory.domain_errors.is_empty(),
+        "{:?}",
+        inventory.domain_errors
+    );
+    let requests = fixture.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|p| p.starts_with("/redfish/v1/Systems?") && p.contains("expand")),
+        "{requests:?}"
+    );
+    assert!(requests.iter().any(|p| p == "/redfish/v1/Systems/1"));
+}
+
+#[tokio::test]
+async fn no_readable_systems_preserves_one_section_error() {
+    for ids in [vec!["Missing"], vec!["Missing", "AlsoMissing"]] {
+        let fixture = Fixture::new(
+            root_with_systems(false),
+            chassis(),
+            BTreeMap::from([system_collection(&ids)]),
+        )
+        .await;
+        let inventory = fixture.collect().await;
+        assert!(inventory.systems.is_empty());
+        assert_eq!(inventory.domain_errors.len(), 1);
+        assert_eq!(inventory.domain_errors[0].domain, "systems");
+        assert!(inventory.domain_errors[0].resource.is_none());
+    }
+}
+
+#[tokio::test]
+async fn empty_system_fallback_preserves_original_collection_error() {
+    let expanded = json!({
+        "@odata.id": "/redfish/v1/Systems",
+        "@odata.type": "#ComputerSystemCollection.ComputerSystemCollection",
+        "Members": []
+    });
+    let fixture = Fixture::new(
+        root_with_systems(true),
+        chassis(),
+        BTreeMap::from([
+            system_collection(&[]),
+            ("/redfish/v1/Systems?$expand=.".into(), expanded.clone()),
+            ("/redfish/v1/Systems?%24expand=.".into(), expanded),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert!(inventory.systems.is_empty());
+    assert_eq!(inventory.domain_errors.len(), 1);
+    let error = &inventory.domain_errors[0];
+    assert_eq!(error.domain, "systems");
+    assert!(error.resource.is_none());
+    assert!(error.message.contains("systems collection"));
+    assert!(error.message.contains("Name"));
+}
+
+#[tokio::test]
+async fn empty_initial_system_collection_succeeds() {
+    let fixture = Fixture::new(
+        root_with_systems(false),
+        chassis(),
+        BTreeMap::from([system_collection(&[])]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert!(inventory.systems.is_empty());
+    assert!(
+        inventory.domain_errors.is_empty(),
+        "{:?}",
+        inventory.domain_errors
+    );
 }
