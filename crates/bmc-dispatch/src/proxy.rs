@@ -80,18 +80,15 @@ impl BmcProxyConfig {
                 error_chain(&error)
             )
         })?;
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
-            .tls_built_in_root_certs(false)
+            .tls_certs_only(certificates)
             .identity(identity)
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(10)))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("fleet-intelligence-oob-collector");
-        for certificate in certificates {
-            builder = builder.add_root_certificate(certificate);
-        }
         builder.build().map_err(|error| {
             format!(
                 "failed to build bmc_proxy TLS client: {}",

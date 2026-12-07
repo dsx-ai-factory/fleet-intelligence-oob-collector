@@ -281,8 +281,8 @@ async fn unreadable_chassis_is_reported_and_others_are_kept() {
 /// read again without `$expand`, on firmware no platform quirk covers.
 #[tokio::test]
 async fn incomplete_expanded_chassis_are_read_one_at_a_time() {
-    let mut root = root("AMI");
-    root["Oem"] = json!({"Ami": {"RtpVersion": "13.06"}});
+    // AMI's quirk disables expansion; use an unaffected vendor to test fallback.
+    let mut root = root("Contoso");
     root["ProtocolFeaturesSupported"] = json!({
         "ExpandQuery": {"ExpandAll": true, "Levels": true, "NoLinks": true, "MaxLevels": 5}
     });
@@ -350,8 +350,8 @@ async fn no_readable_chassis_is_one_section_error() {
 /// empty section, because that would allow stored chassis to be removed.
 #[tokio::test]
 async fn empty_chassis_fallback_preserves_collection_error() {
-    let mut root = root("AMI");
-    root["Oem"] = json!({"Ami": {"RtpVersion": "13.06"}});
+    // Keep expansion enabled so the malformed collection triggers fallback.
+    let mut root = root("Contoso");
     root["ProtocolFeaturesSupported"] = json!({
         "ExpandQuery": {"ExpandAll": true, "Levels": true, "NoLinks": true, "MaxLevels": 5}
     });
