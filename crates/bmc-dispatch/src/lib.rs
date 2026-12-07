@@ -25,7 +25,7 @@ use std::fmt;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use http::HeaderMap;
@@ -36,8 +36,8 @@ use nv_redfish::bmc_http::{
     RejectedUriReferenceError, RequestError,
 };
 use nv_redfish::core::{
-    BmcError, BmcErrorClass, BoxTryStream, DecodeError, ModificationResponse, ODataETag, Repair,
-    SessionCreateResponse, UploadReader,
+    AdditionalProperties as Json, BmcError, BmcErrorClass, BoxTryStream, DecodeError,
+    ModificationResponse, ODataETag, Repair, SessionCreateResponse, UploadReader,
 };
 use nv_redfish_dispatcher::{
     BoundedConcurrency, ClockConfig, Completion, CostUnits, FixedCost, FutureWork, Readiness,
@@ -712,6 +712,111 @@ pub struct DispatchingHttpClient<C> {
     inner: C,
     gate: RequestGate,
     proxy_url: Option<Url>,
+    observer: Option<Arc<dyn RequestObserver>>,
+}
+
+/// Sees every GET attempt a [`DispatchingHttpClient`] sends, for diagnostics.
+/// Each retry is a separate attempt. A read refused before it was sent, for
+/// example by the credential latch, is not an attempt.
+pub trait RequestObserver: Send + Sync {
+    fn observe(&self, request: ObservedRequest);
+}
+
+/// One GET attempt and how it ended.
+#[derive(Debug)]
+pub struct ObservedRequest {
+    /// The path and query of the request, without the BMC or proxy host.
+    pub path: String,
+    /// From sending the request to reading its response, without the time
+    /// spent waiting for admission.
+    pub elapsed: Duration,
+    /// nv-redfish reports the status only of a response it treats as an error.
+    pub status: Option<u16>,
+    pub outcome: RequestOutcome,
+    /// Why the attempt failed, unless the BMC answered with an error status.
+    pub error: Option<String>,
+    pub body: Option<ObservedBody>,
+}
+
+/// A response body.
+#[derive(Debug)]
+pub enum ObservedBody {
+    /// The JSON document of a successful response, before nv-redfish repairs
+    /// it. A successful response that isn't JSON fails to decode before the
+    /// client can see it, so it has no body.
+    Json(Json),
+    /// The body of an error response.
+    Text(String),
+}
+
+/// How a request attempt ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestOutcome {
+    Ok,
+    HttpError,
+    TransportError,
+    DecodeError,
+    /// An error nv-redfish doesn't classify.
+    OtherError,
+}
+
+fn observe_read<T, E: BmcError>(
+    path: String,
+    elapsed: Duration,
+    result: &Result<T, E>,
+    document: Option<Json>,
+) -> ObservedRequest {
+    let (outcome, status, error) = match result {
+        Ok(_) => (RequestOutcome::Ok, None, None),
+        Err(error) => match error.error_class() {
+            // The answer to a conditional read; nv-redfish returns its cached
+            // copy.
+            BmcErrorClass::HttpResponse { status: 304 } => (RequestOutcome::Ok, Some(304), None),
+            // The error text only repeats the body, with the BMC's address.
+            BmcErrorClass::HttpResponse { status } => {
+                (RequestOutcome::HttpError, Some(status), None)
+            }
+            BmcErrorClass::ResponseParse => {
+                (RequestOutcome::DecodeError, None, Some(error.to_string()))
+            }
+            BmcErrorClass::Transport => (
+                RequestOutcome::TransportError,
+                None,
+                Some(error.to_string()),
+            ),
+            _ => (RequestOutcome::OtherError, None, Some(error.to_string())),
+        },
+    };
+    let body = match result
+        .as_ref()
+        .err()
+        .and_then(|error| error.response_body())
+    {
+        Some(text) if !text.is_empty() => Some(ObservedBody::Text(text.to_owned())),
+        _ => document.map(ObservedBody::Json),
+    };
+    ObservedRequest {
+        path,
+        elapsed,
+        status,
+        outcome,
+        error,
+        body,
+    }
+}
+
+/// Keeps a copy of the document a read receives, before `repair` changes it.
+struct CapturingRepair<'a, R> {
+    repair: &'a R,
+    document: OnceLock<Json>,
+}
+
+impl<R: Repair> Repair for CapturingRepair<'_, R> {
+    fn repair(&self, document: &mut Json) {
+        self.document.get_or_init(|| document.clone());
+        self.repair.repair(document);
+    }
 }
 
 impl<C> DispatchingHttpClient<C> {
@@ -722,7 +827,15 @@ impl<C> DispatchingHttpClient<C> {
             inner,
             gate,
             proxy_url: None,
+            observer: None,
         }
+    }
+
+    /// Report every GET attempt to `observer`, with its response body.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Option<Arc<dyn RequestObserver>>) -> Self {
+        self.observer = observer;
+        self
     }
 
     /// Route HTTP traffic through this proxy while keeping the logical BMC
@@ -813,15 +926,50 @@ where
     where
         T: DeserializeOwned + Send + Sync,
     {
+        let Some(observer) = self.observer.as_deref() else {
+            let url = self.transport_url(url);
+            return self
+                .dispatch_read(credentials, || {
+                    self.inner.get(
+                        url.clone(),
+                        credentials,
+                        etag.clone(),
+                        custom_headers,
+                        repair,
+                    )
+                })
+                .await;
+        };
+        let path = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        };
         let url = self.transport_url(url);
-        self.dispatch_read(credentials, || {
-            self.inner.get(
-                url.clone(),
-                credentials,
-                etag.clone(),
-                custom_headers,
+        let (url, etag, path) = (&url, &etag, &path);
+        self.dispatch_read(credentials, || async move {
+            let capture = CapturingRepair {
                 repair,
-            )
+                document: OnceLock::new(),
+            };
+            let started = Instant::now();
+            let result = self
+                .inner
+                .get(
+                    url.clone(),
+                    credentials,
+                    etag.clone(),
+                    custom_headers,
+                    &capture,
+                )
+                .await;
+            let document = capture.document.into_inner();
+            observer.observe(observe_read(
+                path.clone(),
+                started.elapsed(),
+                &result,
+                document,
+            ));
+            result
         })
         .await
     }

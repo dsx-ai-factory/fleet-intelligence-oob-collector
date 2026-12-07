@@ -5,8 +5,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bmc_dispatch::{Dispatcher, DispatcherConfig, DispatchingHttpClient};
+use bmc_dispatch::{
+    Dispatcher, DispatcherConfig, DispatchingHttpClient, ObservedBody, ObservedRequest,
+    RequestObserver, RequestOutcome,
+};
 use bmc_inventory::config::Target;
+use bmc_inventory::diagnostics::Recorder;
 use bmc_inventory::models::{NodeInventory, TargetKind};
 use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource};
 use nv_redfish::bmc_http::{BmcCredentials, HttpClient};
@@ -715,4 +719,83 @@ async fn empty_initial_system_collection_succeeds() {
         "{:?}",
         inventory.domain_errors
     );
+}
+
+#[derive(Default)]
+struct Observed(Mutex<Vec<ObservedRequest>>);
+
+impl RequestObserver for Observed {
+    fn observe(&self, request: ObservedRequest) {
+        self.0.lock().unwrap().push(request);
+    }
+}
+
+#[tokio::test]
+async fn observer_sees_failed_reads_with_their_bodies() {
+    let fixture = Fixture::new(root("Fixture"), chassis(), BTreeMap::new()).await;
+    let observed = Arc::new(Observed::default());
+    let client = DispatchingHttpClient::new(
+        nv_redfish::bmc_http::reqwest::Client::new().unwrap(),
+        fixture.dispatcher().inventory_gate(MAC).unwrap(),
+    )
+    .with_observer(Some(observed.clone()));
+    let credentials = BmcCredentials::new("fixture".into(), "fixture".into());
+    let url = |path| format!("{}{path}", fixture.target.address).parse().unwrap();
+    let headers = Default::default();
+    let root_as_number =
+        client.get::<u32>(url("/redfish/v1"), &credentials, None, &headers, &NoRepair);
+    assert!(root_as_number.await.is_err());
+    let missing = client.get::<Value>(url("/unavailable"), &credentials, None, &headers, &NoRepair);
+    assert!(missing.await.is_err());
+
+    let observed = observed.0.lock().unwrap();
+    assert_eq!(observed.len(), 2);
+    let decode = &observed[0];
+    assert_eq!(decode.path, "/redfish/v1");
+    assert_eq!(decode.outcome, RequestOutcome::DecodeError);
+    assert!(decode.error.is_some());
+    assert!(
+        matches!(&decode.body, Some(ObservedBody::Json(document)) if document["RedfishVersion"] == "1.15.1"),
+        "{decode:?}"
+    );
+    let http = &observed[1];
+    assert_eq!(http.path, "/unavailable");
+    assert_eq!(http.outcome, RequestOutcome::HttpError);
+    assert_eq!(http.status, Some(404));
+    assert!(
+        matches!(&http.body, Some(ObservedBody::Text(text)) if text.contains("fixture route unavailable")),
+        "{http:?}"
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_report_every_request_with_its_body_and_the_inventory() {
+    let fixture = Fixture::new(root("Fixture"), chassis(), BTreeMap::new()).await;
+    let recorder = Arc::new(Recorder::default());
+    let inventory = RedfishSource::new(false, Duration::from_secs(5), fixture.dispatcher())
+        .unwrap()
+        .with_latency_probe(LatencyProbe::Disabled)
+        .with_request_observer(recorder.clone())
+        .collect(fixture.target.clone())
+        .await;
+
+    let report = serde_json::to_value(recorder.report(&inventory).unwrap()).unwrap();
+    let requests = report["requests"].as_array().unwrap();
+    let paths: Vec<&str> = requests
+        .iter()
+        .map(|request| request["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, *fixture.requests.lock().unwrap());
+    let chassis = requests
+        .iter()
+        .find(|request| request["path"] == "/redfish/v1/Chassis/1")
+        .unwrap();
+    assert_eq!(chassis["outcome"], "ok");
+    assert_eq!(chassis["body"]["SerialNumber"], "SYNTHETIC-1");
+    assert_eq!(report["bmcMac"], MAC);
+    assert_eq!(
+        report["inventory"]["chassis"][0]["serialNumber"],
+        "SYNTHETIC-1"
+    );
+    assert!(!report.to_string().contains("127.0.0.1"), "{report}");
 }
