@@ -16,6 +16,7 @@
 
 use bmc_error::{SanitizedErrorMessage, SanitizedUriReference};
 use nv_redfish::chassis::Chassis;
+use nv_redfish::computer_system::ComputerSystem;
 use nv_redfish::fabric::{Fabric, Switch};
 use nv_redfish::oem::nvidia::NvidiaProcessor;
 use nv_redfish::oem::nvidia::schema::nvidia_processor::NvidiaGpu;
@@ -131,50 +132,98 @@ async fn collect_systems<B: Bmc>(
     root: &ServiceRoot<B>,
     errors: &mut Vec<DomainError>,
 ) -> Result<Vec<SystemInventory>, String> {
-    let Some(collection) = root
-        .systems()
-        .await
-        .map_err(|err| format!("systems collection: {err}"))?
-    else {
-        return Ok(Vec::new());
+    let members = match root.systems().await {
+        Ok(None) => return Ok(Vec::new()),
+        Ok(Some(collection)) => collection
+            .members()
+            .await
+            .map_err(|err| format!("system members: {err}")),
+        Err(err) => Err(format!("systems collection: {err}")),
     };
-
-    let systems = collection
-        .members()
-        .await
-        .map_err(|err| format!("system members: {err}"))?;
+    let systems = match members {
+        Ok(systems) => systems,
+        Err(error) => return collect_systems_by_link(root, errors, error).await,
+    };
     let mut out = Vec::with_capacity(systems.len());
     for system in systems {
-        let raw = system.raw();
-        let system_id = raw.id.to_string();
-        out.push(SystemInventory {
-            name: raw.name.to_string(),
-            description: description(raw.description.as_ref()),
-            id: system_id.clone(),
-            odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
-            uuid: raw
-                .uuid
-                .flatten()
-                .and_then(|uuid| InventoryUuid::parse(&uuid.to_string())),
-            manufacturer: raw.manufacturer.clone().flatten(),
-            model: raw.model.clone().flatten(),
-            sku: raw.sku.clone().flatten(),
-            serial_number: raw.serial_number.clone().flatten(),
-            bios_version: raw.bios_version.clone().flatten(),
-            host_name: raw.host_name.clone().flatten(),
-            asset_tag: raw.asset_tag.clone().flatten(),
-            power_state: raw.power_state.flatten().and_then(redfish_enum_string),
-            status: status_data(raw.status.as_ref()),
-            processor_summary: raw.processor_summary.as_ref().map(processor_summary_data),
-            memory_summary: raw.memory_summary.as_ref().map(memory_summary_data),
-            secure_boot_enabled: collect_secure_boot_enabled(&system, &system_id, errors).await,
-            processors: collect_processors(&system, &system_id, errors).await,
-            memory: collect_memory(&system, &system_id, errors).await,
-            storage: collect_storage(&system, &system_id, errors).await,
-            links: system_links(raw.links.as_ref()),
-        });
+        out.push(system_inventory(&system, errors).await);
     }
     Ok(out)
+}
+
+/// Retain readable systems after a collection failure and scope failed members
+/// by ID. If none can be read, preserve the original section-level failure.
+async fn collect_systems_by_link<B: Bmc>(
+    root: &ServiceRoot<B>,
+    errors: &mut Vec<DomainError>,
+    collection_error: String,
+) -> Result<Vec<SystemInventory>, String> {
+    let links = match root.system_links().await {
+        Ok(Some(links)) => links,
+        Ok(None) => return Err(collection_error),
+        Err(err) => return Err(format!("{collection_error}; system links: {err}")),
+    };
+    tracing::warn!(
+        error = %SanitizedErrorMessage::new(collection_error.clone()),
+        members = links.len(),
+        "systems collection read failed; reading each system on its own"
+    );
+    let first_error = errors.len();
+    let mut out = Vec::with_capacity(links.len());
+    for link in &links {
+        let system: ComputerSystem<B> = match link.upgrade().await {
+            Ok(system) => system,
+            Err(err) => {
+                push_inventory_error(
+                    errors,
+                    inventory_domain::SYSTEMS,
+                    link.odata_id().last_segment().map(ToString::to_string),
+                    err,
+                );
+                continue;
+            }
+        };
+        out.push(system_inventory(&system, errors).await);
+    }
+    if out.is_empty() {
+        errors.truncate(first_error);
+        return Err(collection_error);
+    }
+    Ok(out)
+}
+
+async fn system_inventory<B: Bmc>(
+    system: &ComputerSystem<B>,
+    errors: &mut Vec<DomainError>,
+) -> SystemInventory {
+    let raw = system.raw();
+    let system_id = raw.id.to_string();
+    SystemInventory {
+        name: raw.name.to_string(),
+        description: description(raw.description.as_ref()),
+        id: system_id.clone(),
+        odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
+        uuid: raw
+            .uuid
+            .flatten()
+            .and_then(|uuid| InventoryUuid::parse(&uuid.to_string())),
+        manufacturer: raw.manufacturer.clone().flatten(),
+        model: raw.model.clone().flatten(),
+        sku: raw.sku.clone().flatten(),
+        serial_number: raw.serial_number.clone().flatten(),
+        bios_version: raw.bios_version.clone().flatten(),
+        host_name: raw.host_name.clone().flatten(),
+        asset_tag: raw.asset_tag.clone().flatten(),
+        power_state: raw.power_state.flatten().and_then(redfish_enum_string),
+        status: status_data(raw.status.as_ref()),
+        processor_summary: raw.processor_summary.as_ref().map(processor_summary_data),
+        memory_summary: raw.memory_summary.as_ref().map(memory_summary_data),
+        secure_boot_enabled: collect_secure_boot_enabled(system, &system_id, errors).await,
+        processors: collect_processors(system, &system_id, errors).await,
+        memory: collect_memory(system, &system_id, errors).await,
+        storage: collect_storage(system, &system_id, errors).await,
+        links: system_links(raw.links.as_ref()),
+    }
 }
 
 async fn collect_chassis<B: Bmc>(

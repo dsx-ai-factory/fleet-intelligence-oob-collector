@@ -511,3 +511,208 @@ async fn dispatched_errors_preserve_decode_failures_and_response_bodies() {
     );
     assert!(error.into_decode_error().is_err());
 }
+
+fn system_collection(ids: &[&str]) -> (String, Value) {
+    (
+        "/redfish/v1/Systems".into(),
+        json!({
+            "@odata.id": "/redfish/v1/Systems",
+            "@odata.type": "#ComputerSystemCollection.ComputerSystemCollection",
+            "Name": "Systems", "Members": ids.iter().map(|id| json!({
+                "@odata.id": format!("/redfish/v1/Systems/{id}")
+            })).collect::<Vec<_>>()
+        }),
+    )
+}
+
+fn system_with_id(id: &str) -> (String, Value) {
+    let path = format!("/redfish/v1/Systems/{id}");
+    (
+        path.clone(),
+        json!({
+            "@odata.id": path, "@odata.type": "#ComputerSystem.v1_25_0.ComputerSystem",
+            "Id": id, "Name": "Fixture system", "SystemType": "Physical",
+            "UUID": "09013c33-7545-418a-a6c4-6d9143ea9118"
+        }),
+    )
+}
+
+fn root_with_systems(expand: bool) -> Value {
+    let mut root = root("Contoso");
+    root["Systems"] = json!({"@odata.id": "/redfish/v1/Systems"});
+    if expand {
+        root["ProtocolFeaturesSupported"] = json!({
+            "ExpandQuery": {"ExpandAll": true, "NoLinks": true}
+        });
+    }
+    root
+}
+
+#[tokio::test]
+async fn unreadable_system_is_reported_and_others_keep_nested_inventory() {
+    let mut system = system_with_id("1");
+    system.1["SecureBoot"] = json!({"@odata.id": "/redfish/v1/Systems/1/SecureBoot"});
+    let fixture = Fixture::new(
+        root_with_systems(false),
+        chassis(),
+        BTreeMap::from([
+            system_collection(&["1", "Missing", "2"]),
+            system,
+            system_with_id("2"),
+            (
+                "/redfish/v1/Systems/1/SecureBoot".into(),
+                json!({
+                    "@odata.id": "/redfish/v1/Systems/1/SecureBoot",
+                    "@odata.type": "#SecureBoot.v1_1_0.SecureBoot",
+                    "Id": "SecureBoot", "Name": "Secure boot", "SecureBootEnable": true
+                }),
+            ),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert!(inventory.target_error.is_none());
+    assert_eq!(
+        inventory
+            .systems
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        ["1", "2"]
+    );
+    assert_eq!(inventory.systems[0].secure_boot_enabled, Some(true));
+    assert_eq!(
+        inventory.domain_errors.len(),
+        1,
+        "{:?}",
+        inventory.domain_errors
+    );
+    assert_eq!(inventory.domain_errors[0].domain, "systems");
+    assert_eq!(
+        inventory.domain_errors[0].resource.as_deref(),
+        Some("Missing")
+    );
+    assert!(inventory.domain_errors[0].message.contains("404"));
+}
+
+#[tokio::test]
+async fn invalid_system_uuid_does_not_hide_readable_systems() {
+    let mut invalid = system_with_id("invalid");
+    invalid.1["UUID"] = json!("NA");
+    let fixture = Fixture::new(
+        root_with_systems(false),
+        chassis(),
+        BTreeMap::from([
+            system_collection(&["invalid", "1"]),
+            invalid,
+            system_with_id("1"),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert_eq!(inventory.systems.len(), 1);
+    assert_eq!(inventory.systems[0].id, "1");
+    assert_eq!(inventory.domain_errors.len(), 1);
+    assert_eq!(inventory.domain_errors[0].domain, "systems");
+    assert_eq!(
+        inventory.domain_errors[0].resource.as_deref(),
+        Some("invalid")
+    );
+    assert!(inventory.domain_errors[0].message.contains("UUID"));
+}
+
+#[tokio::test]
+async fn incomplete_expanded_systems_fall_back_to_individual_reads() {
+    let expanded = json!({
+        "@odata.id": "/redfish/v1/Systems",
+        "@odata.type": "#ComputerSystemCollection.ComputerSystemCollection",
+        "Name": "Systems", "Members": [{"@odata.id": "/redfish/v1/Systems/1", "Id": "1"}]
+    });
+    let fixture = Fixture::new(
+        root_with_systems(true),
+        chassis(),
+        BTreeMap::from([
+            system_collection(&["1"]),
+            system_with_id("1"),
+            ("/redfish/v1/Systems?$expand=.".into(), expanded.clone()),
+            ("/redfish/v1/Systems?%24expand=.".into(), expanded),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert_eq!(inventory.systems.len(), 1);
+    assert!(
+        inventory.domain_errors.is_empty(),
+        "{:?}",
+        inventory.domain_errors
+    );
+    let requests = fixture.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|p| p.starts_with("/redfish/v1/Systems?") && p.contains("expand")),
+        "{requests:?}"
+    );
+    assert!(requests.iter().any(|p| p == "/redfish/v1/Systems/1"));
+}
+
+#[tokio::test]
+async fn no_readable_systems_preserves_one_section_error() {
+    for ids in [vec!["Missing"], vec!["Missing", "AlsoMissing"]] {
+        let fixture = Fixture::new(
+            root_with_systems(false),
+            chassis(),
+            BTreeMap::from([system_collection(&ids)]),
+        )
+        .await;
+        let inventory = fixture.collect().await;
+        assert!(inventory.systems.is_empty());
+        assert_eq!(inventory.domain_errors.len(), 1);
+        assert_eq!(inventory.domain_errors[0].domain, "systems");
+        assert!(inventory.domain_errors[0].resource.is_none());
+    }
+}
+
+#[tokio::test]
+async fn empty_system_fallback_preserves_original_collection_error() {
+    let expanded = json!({
+        "@odata.id": "/redfish/v1/Systems",
+        "@odata.type": "#ComputerSystemCollection.ComputerSystemCollection",
+        "Members": []
+    });
+    let fixture = Fixture::new(
+        root_with_systems(true),
+        chassis(),
+        BTreeMap::from([
+            system_collection(&[]),
+            ("/redfish/v1/Systems?$expand=.".into(), expanded.clone()),
+            ("/redfish/v1/Systems?%24expand=.".into(), expanded),
+        ]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert!(inventory.systems.is_empty());
+    assert_eq!(inventory.domain_errors.len(), 1);
+    let error = &inventory.domain_errors[0];
+    assert_eq!(error.domain, "systems");
+    assert!(error.resource.is_none());
+    assert!(error.message.contains("systems collection"));
+    assert!(error.message.contains("Name"));
+}
+
+#[tokio::test]
+async fn empty_initial_system_collection_succeeds() {
+    let fixture = Fixture::new(
+        root_with_systems(false),
+        chassis(),
+        BTreeMap::from([system_collection(&[])]),
+    )
+    .await;
+    let inventory = fixture.collect().await;
+    assert!(inventory.systems.is_empty());
+    assert!(
+        inventory.domain_errors.is_empty(),
+        "{:?}",
+        inventory.domain_errors
+    );
+}

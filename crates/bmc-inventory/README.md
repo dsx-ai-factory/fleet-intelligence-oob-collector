@@ -31,6 +31,8 @@ A domain failure is recorded in `domainErrors` while successfully collected data
 
 Fabrics and switches are fetched independently. An unreadable member or malformed switch OEM data produces a scoped domain error. Missing collection `Members` is an error rather than an empty result.
 
+Systems and chassis are read as collections. If a systems collection read fails, each listed system is read on its own. Unreadable systems produce `systems` domain errors scoped to their IDs; readable systems retain their processors, memory, storage, and secure boot collection. If no systems can be read, the original error is reported once without a resource. A successful empty initial systems collection has no error.
+
 Chassis are read as one collection. If that read fails, for example because a chassis listed in the collection returns 404 or an expanded collection omits required fields, each listed chassis is read on its own. A chassis that cannot be read produces a `chassis` domain error scoped to its ID, and the other chassis are kept. If the fallback reads no chassis, including when its collection has no members, the original collection error is reported once, without a resource. A successful empty initial collection is reported as empty without an error.
 
 ## Domain Error Contract
@@ -41,6 +43,7 @@ Backend consumers use `domainErrors[].domain` and optional `resource` to decide 
 |--------|----------|------------------------|
 | `managers` | `null` | Keep stored manager data. |
 | `systems` | `null` | Keep stored system data, including secure boot. |
+| `systems` | system ID | Update reported systems, preserve stored entries and nested inventory for failed system IDs, and remove unreported systems that have no corresponding error. |
 | `systems.processors` | system ID | Update system data while keeping stored processors. |
 | `systems.memory` | system ID | Update system data while keeping stored memory modules. |
 | `systems.storage` | system ID | Keep the system's stored storage and drives if any controller/drive read fails. |
