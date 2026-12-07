@@ -55,17 +55,30 @@ impl RedfishSource {
             return Err("request timeout must be greater than zero".into());
         }
         let connect_timeout = request_timeout.min(Duration::from_secs(10));
-        let client = nv_redfish::bmc_http::reqwest::Client::with_params(
-            nv_redfish::bmc_http::reqwest::ClientParams::new()
-                .timeout(request_timeout)
-                .connect_timeout(connect_timeout)
-                .accept_invalid_certs(insecure_tls)
-                .user_agent(USER_AGENT)
-                // Some BMCs canonicalize the service root (for example,
-                // /redfish/v1 -> /redfish/v1/). Keep redirects bounded while
-                // allowing those standards-compatible endpoints to work.
-                .max_redirects(MAX_REDIRECTS),
-        )?;
+        let redirect_limit = reqwest::redirect::Policy::limited(MAX_REDIRECTS);
+        let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+            let Some(original) = attempt.previous().first() else {
+                return attempt.error("redirect attempt is missing the original URL");
+            };
+            if attempt.url().origin() != original.origin() {
+                return attempt.error("cross-origin redirects are not allowed");
+            }
+            redirect_limit.redirect(attempt)
+        });
+        // reqwest's rustls backend uses platform trust by default. The
+        // nv-redfish with_params constructor selects Mozilla-only roots,
+        // excluding private CAs installed in the collector's trust store.
+        let http_client = reqwest::Client::builder()
+            .tls_backend_rustls()
+            .timeout(request_timeout)
+            .connect_timeout(connect_timeout)
+            .tls_danger_accept_invalid_certs(insecure_tls)
+            .user_agent(USER_AGENT)
+            // Allow BMC root-path canonicalization while bounding redirects
+            // and preventing credentials from reaching another origin.
+            .redirect(redirects)
+            .build()?;
+        let client = nv_redfish::bmc_http::reqwest::Client::with_client(http_client);
         Ok(Self {
             client,
             dispatcher,
