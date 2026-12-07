@@ -204,7 +204,7 @@ impl RedfishAttestationSource {
             .user_agent(USER_AGENT)
             .timeout(request_timeout)
             .connect_timeout(request_timeout.min(Duration::from_secs(10)))
-            .danger_accept_invalid_certs(insecure_tls)
+            .tls_danger_accept_invalid_certs(insecure_tls)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
