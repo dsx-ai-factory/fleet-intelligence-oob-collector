@@ -12,7 +12,7 @@ use bmc_error::SanitizedErrorMessage;
 use reqwest::{Client, Method, RequestBuilder, Response};
 use url::Url;
 
-pub mod proxy;
+pub use http_proxy as proxy;
 
 pub const DEFAULT_BACKEND_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_BACKEND_CONNECT_TIMEOUT_SECONDS: u64 = 10;

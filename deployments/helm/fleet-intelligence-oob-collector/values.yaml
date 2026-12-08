@@ -21,6 +21,13 @@ endpointSource:
   org: ""
   siteId: "" # Optional proxy site; unset requires discovered machines to share one site.
   timeoutSeconds: 30 # Per-HTTP-request timeout (1-3600), including OAuth2 and pagination.
+  # Forward proxy for NICo REST/OAuth2; renders scoped env vars, not a TOML field.
+  proxy:
+    enabled: false
+    httpProxy: ""
+    httpsProxy: ""
+    allProxy: ""
+    noProxy: ""
   oauth2:
     tokenUrl: "" # OAuth2 token endpoint.
     credentialsSecretName: "" # Keys: client_id and client_secret.

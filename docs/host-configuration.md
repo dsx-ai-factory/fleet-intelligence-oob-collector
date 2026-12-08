@@ -268,6 +268,8 @@ If BMC access also requires a forward proxy, add `FLEETINT_BMC_HTTPS_PROXY=http:
 
 Backend and Redfish clients use only their prefixed variables, ignoring unprefixed `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. The package launchers translate backend variables into standard variables only for the gateway process, and BMC variables only for the NICo health process. When running `bmc-collector` directly, export the prefixed variables in its environment.
 
+For CLI tests with the NICo endpoint source, configure discovery and OAuth2 forwarding with the separate `FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY`, `FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY`, and `FLEETINT_ENDPOINT_SOURCE_NO_PROXY` variables. Discovery ignores backend, BMC, and unprefixed proxy settings. See [endpoint source configuration](configuration.md#endpoint-source); NICo-source production deployments use Helm rather than the Linux packages.
+
 The packaged collector uses HTTPS and skips BMC certificate verification by default, matching Helm and allowing collection from BMCs with self-signed certificates. To verify BMC certificates, set `FLEETINT_BMC_INSECURE_TLS=false` in `service.conf` and ensure the host trusts the BMC certificates. Restart the collector after changing this setting.
 
 When running the collector CLI directly, certificate verification is enabled unless you pass `--insecure-tls`. NICo's BMC certificate handling is separate and does not verify BMC certificates. Backend TLS verification remains enabled for the collector and gateway.

@@ -179,8 +179,9 @@ These notes describe how the collector works internally. Read them before changi
 | --- | --- |
 | `src/` | Runtime orchestration, enrollment, and backend session lifecycle |
 | `crates/backend-client` | Backend URL validation, HTTP policy, enrollment transport, and typed HTTP errors |
+| `crates/http-proxy` | Independent backend, BMC, and endpoint-source proxy environment settings; no workspace crate dependencies |
 | `crates/bmc-dispatch` | Shared per-BMC concurrency, rate limiting, and fair scheduling |
-| `crates/endpoint-provider` | Endpoint discovery, source configuration, credential-file loading and Basic Auth resolution; no workspace crate dependencies |
+| `crates/endpoint-provider` | Endpoint discovery, source configuration, credential-file loading and Basic Auth resolution; shares only the HTTP proxy policy with other workspace crates |
 | `crates/bmc-inventory` | Collector configuration, provider integration, NICo health rendering, Redfish inventory collection, mapping, and output |
 | `crates/bmc-attestation` | Nonce retrieval, GPU evidence collection, and upload |
 

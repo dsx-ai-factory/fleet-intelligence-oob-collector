@@ -8,6 +8,8 @@ For DEB/RPM installations, use the [Linux package guide](host-configuration.md).
 
 ## Endpoint source
 
+NICo REST discovery and its OAuth2 token requests share the optional forward-proxy settings under `endpointSource.proxy`. This route is separate from backend egress, static BMC forward proxies, and the NICo mTLS BMC proxy. Leave it disabled for direct discovery access. When running the CLI directly, export `FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY`, `FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY`, and optional `FLEETINT_ENDPOINT_SOURCE_NO_PROXY`; unset proxy URLs mean direct access. See [proxy and TLS](#proxy-and-tls) for a complete values example.
+
 Static targets are the default and connect directly to BMCs. The BMC proxy is specific to the NICo endpoint source. To discover compute-host BMCs through NICo, omit `inventory.targets` and configure:
 
 ```yaml
@@ -345,9 +347,14 @@ bmcCollector:
     enabled: false # Direct BMC access. Enable only when BMCs need a forward proxy.
     httpsProxy: http://bmc-proxy.example.com:3128
     noProxy: localhost,127.0.0.1,.svc,.cluster.local
+endpointSource:
+  proxy:
+    enabled: false # Optional NICo REST and OAuth2 egress proxy.
+    httpsProxy: http://discovery-proxy.example.com:3128
+    noProxy: ""
 ```
 
-Both blocks accept `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. `allProxy` supplies the fallback for an unset protocol-specific proxy URL. Proxy URLs must not contain credentials. An HTTP CONNECT proxy for HTTPS destinations uses an `http://` URL in `httpsProxy`. An unset or disabled block means direct access for that route. Backend egress and BMC collection use separate settings:
+All three forward-proxy blocks accept `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. `allProxy` supplies the fallback for an unset protocol-specific proxy URL. Proxy URLs must not contain credentials. An HTTP CONNECT proxy for HTTPS destinations uses an `http://` URL in `httpsProxy`. An unset or disabled block means direct access for that route. Backend egress, BMC collection, and endpoint discovery use separate settings:
 
 | Traffic | Route |
 | --- | --- |
@@ -355,7 +362,8 @@ Both blocks accept `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. `allPro
 | OTel gateway enrollment, metrics, and logs | The chart translates `proxy` into standard proxy variables only in the gateway container. |
 | Redfish requests for static targets | `bmcCollector.proxy` supplies `FLEETINT_BMC_HTTP_PROXY`, `FLEETINT_BMC_HTTPS_PROXY`, and `FLEETINT_BMC_NO_PROXY`. |
 | Bundled NICo hardware-health collection | The chart translates `bmcCollector.proxy` into standard proxy variables only in the NICo health container. |
-| Redfish requests for NICo targets | The authenticated mTLS proxy in `endpointSource.bmcProxy`, independently of both forward-proxy blocks. |
+| NICo REST discovery and OAuth2 token requests | `endpointSource.proxy` supplies `FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY`, `FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY`, and `FLEETINT_ENDPOINT_SOURCE_NO_PROXY` only to the collector. |
+| Redfish requests for NICo targets | The authenticated mTLS proxy in `endpointSource.bmcProxy`, independently of all forward-proxy blocks. |
 
 With direct BMC access, leave `bmcCollector.proxy.enabled` false; BMC addresses need no backend `noProxy` entries. Each block's `noProxy` affects only that route. Keep the BMC block's local and in-cluster exclusions when using bundled NICo health, so its telemetry reaches the gateway directly. The collector's backend and Redfish clients ignore unprefixed proxy variables. For native packages or a directly run CLI, see the [prefixed environment variables](host-configuration.md#proxy-and-tls).
 

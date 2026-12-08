@@ -451,6 +451,8 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
             "proxy.httpsProxy": "http://backend.example.com:3129", "proxy.noProxy": "backend.internal",
             "bmcCollector.proxy.enabled": "true", "bmcCollector.proxy.httpProxy": "http://bmc.example.com:4128",
             "bmcCollector.proxy.httpsProxy": "http://bmc.example.com:4129", "bmcCollector.proxy.noProxy": "bmc.internal",
+            "endpointSource.proxy.enabled": "true", "endpointSource.proxy.httpProxy": "http://source.example.com:5128",
+            "endpointSource.proxy.httpsProxy": "http://source.example.com:5129", "endpointSource.proxy.noProxy": "source.internal",
         }
         def variables(template, overrides=None):
             rendered = self.helm(settings | (overrides or {}), template)
@@ -461,9 +463,15 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
         for scope, native in (("BACKEND", gateway), ("BMC", nico)):
             for suffix in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
                 self.assertEqual(collector[f"FLEETINT_{scope}_{suffix}"], native[suffix])
+        for suffix, expected in (("HTTP_PROXY", "http://source.example.com:5128"),
+                                 ("HTTPS_PROXY", "http://source.example.com:5129"),
+                                 ("NO_PROXY", "source.internal")):
+            self.assertEqual(collector[f"FLEETINT_ENDPOINT_SOURCE_{suffix}"], expected)
         self.assertNotIn("HTTP_PROXY", collector)
         self.assertNotIn("bmc.example.com", str(gateway))
         self.assertNotIn("backend.example.com", str(nico))
+        self.assertNotIn("source.example.com", str(gateway))
+        self.assertNotIn("source.example.com", str(nico))
         for native in (gateway, nico):
             for key in ("ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
                 self.assertEqual(native[key], "")
@@ -472,6 +480,9 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
         disabled_collector = variables("bmc-collector-deployment.yaml", {"proxy.enabled": "false"})
         self.assertEqual(disabled_collector["FLEETINT_BACKEND_HTTPS_PROXY"], "")
         self.assertEqual(disabled_collector["FLEETINT_BMC_HTTPS_PROXY"], "http://bmc.example.com:4129")
+        disabled_source = variables("bmc-collector-deployment.yaml", {"endpointSource.proxy.enabled": "false"})
+        self.assertEqual(disabled_source["FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY"], "")
+        self.assertEqual(disabled_source["FLEETINT_BACKEND_HTTPS_PROXY"], "http://backend.example.com:3129")
         fallback = variables("bmc-collector-deployment.yaml", {
             "proxy.httpProxy": "", "proxy.httpsProxy": "", "proxy.allProxy": "socks5://fallback.example.com:1080"})
         self.assertEqual(fallback["FLEETINT_BACKEND_HTTP_PROXY"], "socks5://fallback.example.com:1080")

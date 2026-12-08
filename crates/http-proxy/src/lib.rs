@@ -1,7 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Explicit environment proxy selection shared by backend and Redfish clients.
+//! Independent environment proxy selection for backend, BMC, and discovery traffic.
 
 use std::error::Error;
 
@@ -12,6 +12,7 @@ use url::Url;
 pub enum ProxyScope {
     Backend,
     Bmc,
+    EndpointProvider,
 }
 
 impl ProxyScope {
@@ -27,19 +28,39 @@ impl ProxyScope {
                 "FLEETINT_BMC_HTTPS_PROXY",
                 "FLEETINT_BMC_NO_PROXY",
             ],
+            Self::EndpointProvider => [
+                "FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY",
+                "FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY",
+                "FLEETINT_ENDPOINT_SOURCE_NO_PROXY",
+            ],
         }
     }
 }
 
+#[derive(Debug)]
+pub struct ProxyConfigError(&'static str);
+
+impl std::fmt::Display for ProxyConfigError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "invalid {}: expected an absolute HTTP, HTTPS, or SOCKS proxy URL",
+            self.0
+        )
+    }
+}
+
+impl Error for ProxyConfigError {}
+
 /// Ignore ambient proxy discovery and use only the selected scope's variables.
-pub fn client_builder(scope: ProxyScope) -> Result<ClientBuilder, Box<dyn Error>> {
+pub fn client_builder(scope: ProxyScope) -> Result<ClientBuilder, ProxyConfigError> {
     builder_from(scope, |name| std::env::var(name).ok())
 }
 
 fn builder_from(
     scope: ProxyScope,
     get: impl Fn(&str) -> Option<String>,
-) -> Result<ClientBuilder, Box<dyn Error>> {
+) -> Result<ClientBuilder, ProxyConfigError> {
     let [http, https, no_proxy] = scope.variables();
     let bypass = get(no_proxy).and_then(|value| NoProxy::from_string(value.trim()));
     let mut builder = Client::builder().no_proxy();
@@ -47,8 +68,7 @@ fn builder_from(
         let Some(value) = get(variable).filter(|value| !value.trim().is_empty()) else {
             continue;
         };
-        let invalid =
-            || format!("invalid {variable}: expected an absolute HTTP, HTTPS, or SOCKS proxy URL");
+        let invalid = || ProxyConfigError(variable);
         let url = Url::parse(value.trim()).map_err(|_| invalid())?;
         if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
             || url.host_str().is_none()
@@ -56,7 +76,7 @@ fn builder_from(
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return Err(invalid().into());
+            return Err(invalid());
         }
         let proxy = if https_only {
             Proxy::https(url)
@@ -74,9 +94,15 @@ fn builder_from(
 mod tests {
     use super::*;
 
+    const SCOPES: [ProxyScope; 3] = [
+        ProxyScope::Backend,
+        ProxyScope::Bmc,
+        ProxyScope::EndpointProvider,
+    ];
+
     #[test]
     fn only_the_selected_scope_is_read() {
-        for scope in [ProxyScope::Backend, ProxyScope::Bmc] {
+        for scope in SCOPES {
             let variables = scope.variables();
             builder_from(scope, |name| {
                 assert!(variables.contains(&name));
@@ -90,7 +116,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_proxies_without_echoing_credentials() {
-        for scope in [ProxyScope::Backend, ProxyScope::Bmc] {
+        for scope in SCOPES {
             for variable in &scope.variables()[..2] {
                 for value in [
                     "secret",
@@ -110,7 +136,7 @@ mod tests {
 
     #[test]
     fn supports_empty_values_and_independent_http_and_https_settings() {
-        for scope in [ProxyScope::Backend, ProxyScope::Bmc] {
+        for scope in SCOPES {
             let [http, https, bypass] = scope.variables();
             for value in [
                 "",
