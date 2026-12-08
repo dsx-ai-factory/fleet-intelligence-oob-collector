@@ -12,6 +12,8 @@ use bmc_error::SanitizedErrorMessage;
 use reqwest::{Client, Method, RequestBuilder, Response};
 use url::Url;
 
+pub mod proxy;
+
 pub const DEFAULT_BACKEND_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_BACKEND_CONNECT_TIMEOUT_SECONDS: u64 = 10;
 pub const BACKEND_USER_AGENT: &str = "fleet-intelligence-oob-collector";
@@ -64,7 +66,7 @@ pub fn http_client_builder(
     if timeout.is_zero() {
         return Err("backend request timeout must be greater than zero".into());
     }
-    Ok(Client::builder()
+    Ok(proxy::client_builder(proxy::ProxyScope::Backend)?
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(DEFAULT_BACKEND_CONNECT_TIMEOUT_SECONDS)))
         .redirect(redirects))

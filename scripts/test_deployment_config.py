@@ -347,6 +347,11 @@ class HostConfigTests(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.mock = self.directory / "daemon"
         self.mock.write_text('''#!/bin/sh
+if [ -n "${TEST_PROXY_ENV_FILE-}" ]; then
+  printf 'http=%s\\nhttps=%s\\nno=%s\\nall=%s\\nlower=%s\\n' \\
+    "${HTTP_PROXY-}" "${HTTPS_PROXY-}" "${NO_PROXY-}" "${ALL_PROXY-unset}" \\
+    "${http_proxy-unset},${https_proxy-unset},${all_proxy-unset},${no_proxy-unset}" > "$TEST_PROXY_ENV_FILE"
+fi
 printf '%s\\n' "$@"
 printf 'rust_log=%s\\n' "${RUST_LOG-}"
 printf 'gateway_log=%s\\n' "${FLEETINT_OTEL_GATEWAY_LOG_LEVEL-}"
@@ -410,6 +415,67 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
                                ("FLEETINT_NICO_LOG_LEVEL", self.defaults["FLEETINT_NICO_LOG_LEVEL"]),
                                ("FLEETINT_OTEL_GATEWAY_LOG_LEVEL", self.defaults["FLEETINT_OTEL_GATEWAY_LOG_LEVEL"])):
             self.assertRegex(rendered, rf'- name: {name}\s+value: "{expected}"')
+
+    def test_host_proxy_settings_are_scoped_and_replace_ambient_variables(self):
+        output = self.directory / "proxy-env"
+        ambient = {key: "http://wrong.example.com:9999" for key in (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+        scoped = {
+            "FLEETINT_BACKEND_HTTP_PROXY": "http://backend.example.com:3128",
+            "FLEETINT_BACKEND_HTTPS_PROXY": "http://backend.example.com:3129",
+            "FLEETINT_BACKEND_NO_PROXY": "backend.internal",
+            "FLEETINT_BMC_HTTP_PROXY": "http://bmc.example.com:4128",
+            "FLEETINT_BMC_HTTPS_PROXY": "http://bmc.example.com:4129",
+            "FLEETINT_BMC_NO_PROXY": "localhost,127.0.0.1,10.0.0.0/8",
+        }
+        for shell in ("sh", "bash"):
+            for nico, prefix in ((False, "BACKEND"), (True, "BMC")):
+                for enabled in (False, True):
+                    with self.subTest(shell=shell, nico=nico, enabled=enabled):
+                        settings = ambient | {"TEST_PROXY_ENV_FILE": str(output)}
+                        if enabled:
+                            settings |= scoped
+                        self.arguments(self.launch(settings, shell=shell, service="gateway", nico=nico))
+                        actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                        self.assertEqual(actual["http"], scoped[f"FLEETINT_{prefix}_HTTP_PROXY"] if enabled else "")
+                        self.assertEqual(actual["https"], scoped[f"FLEETINT_{prefix}_HTTPS_PROXY"] if enabled else "")
+                        self.assertEqual(actual["no"], scoped[f"FLEETINT_{prefix}_NO_PROXY"] if enabled
+                                         else "localhost,127.0.0.1" if nico else "")
+                        self.assertEqual(actual["all"], "unset")
+                        self.assertEqual(actual["lower"], "unset,unset,unset,unset")
+
+    def test_helm_routes_each_proxy_only_to_its_consumers(self):
+        settings = {
+            "proxy.enabled": "true", "proxy.httpProxy": "http://backend.example.com:3128",
+            "proxy.httpsProxy": "http://backend.example.com:3129", "proxy.noProxy": "backend.internal",
+            "bmcCollector.proxy.enabled": "true", "bmcCollector.proxy.httpProxy": "http://bmc.example.com:4128",
+            "bmcCollector.proxy.httpsProxy": "http://bmc.example.com:4129", "bmcCollector.proxy.noProxy": "bmc.internal",
+        }
+        def variables(template, overrides=None):
+            rendered = self.helm(settings | (overrides or {}), template)
+            return dict(re.findall(r'- name: ([A-Za-z_][A-Za-z_0-9]*)\s+value: "([^"\n]*)"', rendered))
+        collector = variables("bmc-collector-deployment.yaml")
+        gateway = variables("otel-gateway-deployment.yaml")
+        nico = variables("nico-hardware-health-deployment.yaml")
+        for scope, native in (("BACKEND", gateway), ("BMC", nico)):
+            for suffix in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+                self.assertEqual(collector[f"FLEETINT_{scope}_{suffix}"], native[suffix])
+        self.assertNotIn("HTTP_PROXY", collector)
+        self.assertNotIn("bmc.example.com", str(gateway))
+        self.assertNotIn("backend.example.com", str(nico))
+        for native in (gateway, nico):
+            for key in ("ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+                self.assertEqual(native[key], "")
+        disabled = variables("otel-gateway-deployment.yaml", {"proxy.enabled": "false"})
+        self.assertEqual(disabled["HTTPS_PROXY"], "")
+        disabled_collector = variables("bmc-collector-deployment.yaml", {"proxy.enabled": "false"})
+        self.assertEqual(disabled_collector["FLEETINT_BACKEND_HTTPS_PROXY"], "")
+        self.assertEqual(disabled_collector["FLEETINT_BMC_HTTPS_PROXY"], "http://bmc.example.com:4129")
+        fallback = variables("bmc-collector-deployment.yaml", {
+            "proxy.httpProxy": "", "proxy.httpsProxy": "", "proxy.allProxy": "socks5://fallback.example.com:1080"})
+        self.assertEqual(fallback["FLEETINT_BACKEND_HTTP_PROXY"], "socks5://fallback.example.com:1080")
+        self.assertEqual(fallback["FLEETINT_BACKEND_HTTPS_PROXY"], "socks5://fallback.example.com:1080")
 
     def test_all_collector_overrides_match_helm(self):
         self.compare_collector({

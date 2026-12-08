@@ -168,6 +168,7 @@
       ],
       "properties": {
         "enabled": {"type": "boolean"},
+        "proxy": {"$ref": "#/properties/proxy"},
         "image": {"$ref": "#/definitions/image"},
         "resources": {"$ref": "#/definitions/resources"},
         "nodeSelector": {"$ref": "#/definitions/nodeSelector"},

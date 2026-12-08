@@ -327,26 +327,90 @@ async fn reply_status(stream: &mut TcpStream, status: u16, body: &str) {
 
 #[tokio::test]
 async fn backend_uses_proxy_while_inventory_and_attestation_connect_directly() {
+    check_proxy_routes(true, false, false, false).await;
+}
+
+#[tokio::test]
+async fn backend_and_bmc_use_different_proxies() {
+    check_proxy_routes(true, true, false, false).await;
+}
+
+#[tokio::test]
+async fn bmc_proxy_does_not_proxy_backend_requests() {
+    check_proxy_routes(false, true, false, false).await;
+}
+
+#[tokio::test]
+async fn backend_no_proxy_does_not_bypass_bmc_proxy() {
+    check_proxy_routes(true, true, true, false).await;
+}
+
+#[tokio::test]
+async fn bmc_no_proxy_does_not_bypass_backend_proxy() {
+    check_proxy_routes(true, true, false, true).await;
+}
+
+#[tokio::test]
+async fn unprefixed_proxies_are_ignored_by_collector_clients() {
+    check_proxy_routes(false, false, false, false).await;
+}
+
+async fn count_bmc_tls_connections(
+    listener: TcpListener,
+    counter: std::sync::Arc<AtomicU64>,
+    connect_proxy: bool,
+) {
+    while let Ok((mut stream, _)) = listener.accept().await {
+        if connect_proxy {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("CONNECT 127.0.0.1:"), "{line}");
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        // Observe the direct or tunneled TLS handshake, then fail collection.
+        // Backend uploads still exercise the complete runtime workflow.
+        let mut first_byte = [0];
+        stream.read_exact(&mut first_byte).await.unwrap();
+        assert_eq!(first_byte[0], 22, "BMC connection starts with TLS");
+        counter.fetch_add(1, Ordering::SeqCst);
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_proxy_routes(
+    backend_proxy: bool,
+    bmc_proxy: bool,
+    backend_bypass: bool,
+    bmc_bypass: bool,
+) {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = proxy.local_addr().unwrap().port();
     let bmc = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bmc_port = bmc.local_addr().unwrap().port();
-    let connections = std::sync::Arc::new(AtomicU64::new(0));
-    let counter = std::sync::Arc::clone(&connections);
-    // Reject the TLS handshake after observing a direct BMC connection. These
-    // fixtures test transport routing; no real BMC or backend is contacted.
-    let bmc_task = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = bmc.accept().await {
-            let mut first_byte = [0];
-            stream.read_exact(&mut first_byte).await.unwrap();
-            assert_eq!(first_byte[0], 22, "BMC connection starts with TLS");
-            counter.fetch_add(1, Ordering::SeqCst);
-            stream
-                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                .await
-                .unwrap();
-        }
-    });
+    let forward_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forward_url = format!("http://{}", forward_proxy.local_addr().unwrap());
+    let direct = std::sync::Arc::new(AtomicU64::new(0));
+    let forwarded = std::sync::Arc::new(AtomicU64::new(0));
+    let bmc_task = tokio::spawn(count_bmc_tls_connections(bmc, direct.clone(), false));
+    let proxy_task = tokio::spawn(count_bmc_tls_connections(
+        forward_proxy,
+        forwarded.clone(),
+        true,
+    ));
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
     let mut environment = [
         "HTTP_PROXY",
@@ -356,48 +420,109 @@ async fn backend_uses_proxy_while_inventory_and_attestation_connect_directly() {
         "https_proxy",
         "all_proxy",
     ]
-    .map(|key| (key, proxy_url.clone()))
+    .map(|key| (key, "http://127.0.0.1:9".into()))
     .to_vec();
+    let backend_url = if backend_proxy && !backend_bypass {
+        "http://backend.example.test".to_string()
+    } else {
+        format!("http://127.0.0.1:{proxy_port}")
+    };
+    let routed_base = if backend_proxy && !backend_bypass {
+        backend_url.as_str()
+    } else {
+        ""
+    };
     environment.extend([
-        ("NO_PROXY", String::new()),
-        ("no_proxy", String::new()),
-        ("FLEETINT_BACKEND_URL", "http://backend.example.test".into()),
+        ("NO_PROXY", "*".into()),
+        ("no_proxy", "*".into()),
+        ("FLEETINT_BACKEND_URL", backend_url.clone()),
+        (
+            "FLEETINT_BACKEND_HTTP_PROXY",
+            if backend_proxy {
+                proxy_url.clone()
+            } else {
+                String::new()
+            },
+        ),
+        ("FLEETINT_BACKEND_HTTPS_PROXY", String::new()),
+        (
+            "FLEETINT_BACKEND_NO_PROXY",
+            if backend_bypass {
+                "127.0.0.1".into()
+            } else {
+                String::new()
+            },
+        ),
+        ("FLEETINT_BMC_HTTP_PROXY", String::new()),
+        (
+            "FLEETINT_BMC_HTTPS_PROXY",
+            if bmc_proxy {
+                forward_url
+            } else {
+                String::new()
+            },
+        ),
+        (
+            "FLEETINT_BMC_NO_PROXY",
+            if bmc_bypass {
+                "127.0.0.0/8".into()
+            } else {
+                String::new()
+            },
+        ),
     ]);
     let mut runtime = Runtime::launch_with_env(proxy_port, bmc_port, 86400, 1, 1, 0, &environment);
 
     let (mut enrollment, request) = accept_request(&proxy).await;
     assert!(
-        request.starts_with("POST http://backend.example.test/v1/agent/enroll "),
+        request.starts_with(&format!("POST {routed_base}/v1/agent/enroll ")),
         "{request}"
     );
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
     let (mut inventory, request) = accept_request_within(&proxy, Duration::from_secs(15)).await;
     assert!(
-        request.starts_with("PUT http://backend.example.test/v1/agent/oob_nodes "),
+        request.starts_with(&format!("PUT {routed_base}/v1/agent/oob_nodes ")),
         "{request}"
     );
+    let connections = if bmc_proxy && !bmc_bypass {
+        &forwarded
+    } else {
+        &direct
+    };
+    let other = if bmc_proxy && !bmc_bypass {
+        &direct
+    } else {
+        &forwarded
+    };
     let inventory_connections = connections.load(Ordering::SeqCst);
     assert!(
         inventory_connections > 0,
-        "inventory must connect directly to the BMC"
+        "inventory must use the selected BMC transport"
     );
     reply(&mut inventory, r#"{"results":[{"status":"OK"}]}"#).await;
     let (mut nonce, request) = accept_request(&proxy).await;
     assert!(
-        request.starts_with(
-            "POST http://backend.example.test/v1/agent/oob_nodes/02:00:00:00:00:01/nonce "
-        ),
+        request.starts_with(&format!(
+            "POST {routed_base}/v1/agent/oob_nodes/02:00:00:00:00:01/nonce "
+        )),
         "{request}"
     );
     reply(&mut nonce, r#"{"nonce":"example-nonce"}"#).await;
     let (mut attestation, request) = accept_request_within(&proxy, Duration::from_secs(15)).await;
     assert!(
-        request.starts_with("POST http://backend.example.test/v1/agent/oob_nodes/attestation "),
+        request.starts_with(&format!(
+            "POST {routed_base}/v1/agent/oob_nodes/attestation "
+        )),
         "{request}"
     );
     assert!(
         connections.load(Ordering::SeqCst) > inventory_connections,
-        "attestation must also connect directly to the BMC"
+        "attestation must also use the selected BMC transport"
+    );
+    assert_eq!(
+        other.load(Ordering::SeqCst),
+        0,
+        "BMC transport must not cross over or fall back"
     );
     reply(
         &mut attestation,
@@ -407,6 +532,7 @@ async fn backend_uses_proxy_while_inventory_and_attestation_connect_directly() {
     runtime.signal("-TERM").await;
     runtime.expect_clean_exit().await;
     bmc_task.abort();
+    proxy_task.abort();
 }
 
 #[tokio::test]

@@ -17,6 +17,7 @@
 use std::error::Error;
 use std::time::Duration;
 
+use backend_client::proxy::{ProxyScope, client_builder};
 use base64::Engine;
 use bmc_dispatch::{DispatchError, FailureKind, RequestGate};
 use serde::{Deserialize, Serialize};
@@ -214,9 +215,7 @@ impl RedfishAttestationSource {
         if task_poll_interval.is_zero() {
             return Err("task poll interval must be greater than zero".into());
         }
-        let client = reqwest::Client::builder()
-            // Backend egress proxies do not apply to direct BMC connections.
-            .no_proxy()
+        let client = client_builder(ProxyScope::Bmc)?
             .user_agent(USER_AGENT)
             .timeout(request_timeout)
             .connect_timeout(request_timeout.min(Duration::from_secs(10)))

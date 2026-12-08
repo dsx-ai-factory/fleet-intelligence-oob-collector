@@ -338,20 +338,28 @@ To send Fleet Intelligence backend requests through an HTTP proxy, enable `proxy
 ```yaml
 proxy:
   enabled: true
-  httpsProxy: http://proxy.example.com:3128
+  httpsProxy: http://egress-proxy.example.com:3128
   noProxy: localhost,127.0.0.1,.svc,.cluster.local
+bmcCollector:
+  proxy:
+    enabled: false # Direct BMC access. Enable only when BMCs need a forward proxy.
+    httpsProxy: http://bmc-proxy.example.com:3128
+    noProxy: localhost,127.0.0.1,.svc,.cluster.local
 ```
 
-`proxy` also accepts `httpProxy` and `allProxy`. Backend egress and BMC collection use separate proxy settings:
+Both blocks accept `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. `allProxy` supplies the fallback for an unset protocol-specific proxy URL. Proxy URLs must not contain credentials. An HTTP CONNECT proxy for HTTPS destinations uses an `http://` URL in `httpsProxy`. An unset or disabled block means direct access for that route. Backend egress and BMC collection use separate settings:
 
 | Traffic | Route |
 | --- | --- |
-| Collector enrollment, inventory uploads, nonce requests, and attestation uploads | Environment proxy settings supplied by `proxy`. |
-| OTel gateway enrollment, metrics, and logs | Environment proxy settings supplied by `proxy`. |
-| Redfish requests for static targets | Direct BMC connections; environment proxy settings are ignored. |
-| Redfish requests for NICo targets | The authenticated proxy in `endpointSource.bmcProxy`; environment proxy settings are ignored. |
+| Collector enrollment, inventory uploads, nonce requests, and attestation uploads | `proxy` supplies `FLEETINT_BACKEND_HTTP_PROXY`, `FLEETINT_BACKEND_HTTPS_PROXY`, and `FLEETINT_BACKEND_NO_PROXY`. |
+| OTel gateway enrollment, metrics, and logs | The chart translates `proxy` into standard proxy variables only in the gateway container. |
+| Redfish requests for static targets | `bmcCollector.proxy` supplies `FLEETINT_BMC_HTTP_PROXY`, `FLEETINT_BMC_HTTPS_PROXY`, and `FLEETINT_BMC_NO_PROXY`. |
+| Bundled NICo hardware-health collection | The chart translates `bmcCollector.proxy` into standard proxy variables only in the NICo health container. |
+| Redfish requests for NICo targets | The authenticated mTLS proxy in `endpointSource.bmcProxy`, independently of both forward-proxy blocks. |
 
-Collector BMC targets need no `noProxy` entries. The bundled NICo hardware-health service has its own clients and still uses environment proxy settings; include its BMC addresses or subnets in `noProxy` when running that service. The default `noProxy` keeps local and in-cluster traffic off the proxy; if you change it, keep those entries.
+With direct BMC access, leave `bmcCollector.proxy.enabled` false; BMC addresses need no backend `noProxy` entries. Each block's `noProxy` affects only that route. Keep the BMC block's local and in-cluster exclusions when using bundled NICo health, so its telemetry reaches the gateway directly. The collector's backend and Redfish clients ignore unprefixed proxy variables. For native packages or a directly run CLI, see the [prefixed environment variables](host-configuration.md#proxy-and-tls).
+
+TCP latency probes always measure the configured BMC address directly; they do not traverse an HTTP forward proxy. Disable the probes with `bmcCollector.latencyProbe.enabled: false` when the collector has no direct BMC network access.
 
 `bmcCollector.redfish.insecureTls` defaults to `true`, turning off BMC certificate checks for the collector. Set it to `false` to verify BMC certificates. It doesn't change how the collector verifies the Fleet Intelligence backend or the NICo BMC proxy. Bundled NICo health doesn't verify BMC certificates, whatever this setting is.
 

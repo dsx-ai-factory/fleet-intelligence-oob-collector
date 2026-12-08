@@ -1,0 +1,141 @@
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Explicit environment proxy selection shared by backend and Redfish clients.
+
+use std::error::Error;
+
+use reqwest::{Client, ClientBuilder, NoProxy, Proxy};
+use url::Url;
+
+#[derive(Clone, Copy)]
+pub enum ProxyScope {
+    Backend,
+    Bmc,
+}
+
+impl ProxyScope {
+    fn variables(self) -> [&'static str; 3] {
+        match self {
+            Self::Backend => [
+                "FLEETINT_BACKEND_HTTP_PROXY",
+                "FLEETINT_BACKEND_HTTPS_PROXY",
+                "FLEETINT_BACKEND_NO_PROXY",
+            ],
+            Self::Bmc => [
+                "FLEETINT_BMC_HTTP_PROXY",
+                "FLEETINT_BMC_HTTPS_PROXY",
+                "FLEETINT_BMC_NO_PROXY",
+            ],
+        }
+    }
+}
+
+/// Ignore ambient proxy discovery and use only the selected scope's variables.
+pub fn client_builder(scope: ProxyScope) -> Result<ClientBuilder, Box<dyn Error>> {
+    builder_from(scope, |name| std::env::var(name).ok())
+}
+
+fn builder_from(
+    scope: ProxyScope,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<ClientBuilder, Box<dyn Error>> {
+    let [http, https, no_proxy] = scope.variables();
+    let bypass = get(no_proxy).and_then(|value| NoProxy::from_string(value.trim()));
+    let mut builder = Client::builder().no_proxy();
+    for (variable, https_only) in [(http, false), (https, true)] {
+        let Some(value) = get(variable).filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let invalid =
+            || format!("invalid {variable}: expected an absolute HTTP, HTTPS, or SOCKS proxy URL");
+        let url = Url::parse(value.trim()).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+            || url.host_str().is_none()
+            || url.path() != "/" && !url.path().is_empty()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid().into());
+        }
+        let proxy = if https_only {
+            Proxy::https(url)
+        } else {
+            Proxy::http(url)
+        }
+        .map_err(|_| invalid())?
+        .no_proxy(bypass.clone());
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_selected_scope_is_read() {
+        for scope in [ProxyScope::Backend, ProxyScope::Bmc] {
+            let variables = scope.variables();
+            builder_from(scope, |name| {
+                assert!(variables.contains(&name));
+                None
+            })
+            .unwrap()
+            .build()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_proxies_without_echoing_credentials() {
+        for scope in [ProxyScope::Backend, ProxyScope::Bmc] {
+            for variable in &scope.variables()[..2] {
+                for value in [
+                    "secret",
+                    "ftp://user:secret@example.com",
+                    "http://example.com/path?secret",
+                ] {
+                    let error =
+                        builder_from(scope, |name| (name == *variable).then(|| value.into()))
+                            .expect_err("invalid proxy")
+                            .to_string();
+                    assert!(error.contains(variable));
+                    assert!(!error.contains("secret"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supports_empty_values_and_independent_http_and_https_settings() {
+        for scope in [ProxyScope::Backend, ProxyScope::Bmc] {
+            let [http, https, bypass] = scope.variables();
+            for value in [
+                "",
+                "  ",
+                "http://proxy.example.com:3128",
+                "socks5://proxy.example.com:1080",
+            ] {
+                builder_from(scope, |name| {
+                    Some(
+                        if name == http {
+                            value
+                        } else if name == https {
+                            "https://other.example.com:3129"
+                        } else if name == bypass {
+                            "localhost,10.0.0.0/8"
+                        } else {
+                            unreachable!()
+                        }
+                        .into(),
+                    )
+                })
+                .unwrap()
+                .build()
+                .unwrap();
+            }
+        }
+    }
+}

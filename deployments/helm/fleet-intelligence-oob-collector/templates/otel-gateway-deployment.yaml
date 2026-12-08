@@ -74,7 +74,8 @@ spec:
               valueFrom:
                 secretKeyRef:
                   {{- include "fleet-intelligence-oob-collector.serviceKeySecretRef" . | nindent 18 }}
-            {{- include "fleet-intelligence-oob-collector.proxyEnv" . | nindent 12 }}
+            {{/* The gateway uses Go's standard proxy variables, scoped to backend egress. */}}
+            {{- include "fleet-intelligence-oob-collector.proxyEnv" (dict "settings" .Values.proxy "prefix" "") | nindent 12 }}
           ports:
             - name: otlp-grpc
               containerPort: 4317
