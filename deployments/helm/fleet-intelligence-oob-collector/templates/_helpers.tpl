@@ -94,9 +94,10 @@ affinity:
 {{- define "fleet-intelligence-oob-collector.proxyEnv" -}}
 {{- $settings := .settings -}}
 {{- $prefix := .prefix -}}
+{{- $bypassAll := regexMatch "(^|,)[[:space:]]*[*][[:space:]]*(,|$)" (default "" $settings.noProxy) -}}
 {{- range $name, $value := dict "HTTP_PROXY" (default $settings.allProxy $settings.httpProxy) "HTTPS_PROXY" (default $settings.allProxy $settings.httpsProxy) "NO_PROXY" $settings.noProxy }}
 - name: {{ printf "%s%s" $prefix $name }}
-  {{- if $settings.enabled }}
+  {{- if and $settings.enabled (or (ne $prefix "") (eq $name "NO_PROXY") (not $bypassAll)) }}
   value: {{ $value | quote }}
   {{- else }}
   value: ""

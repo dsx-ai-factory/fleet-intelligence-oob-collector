@@ -506,6 +506,41 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
                 self.arguments(self.launch({f"FLEETINT_{other}_HTTPS_PROXY": "http://fixture-user:fixture-secret@proxy.example.com"},
                                            shell=shell, service="gateway", nico=nico))
 
+    def test_native_wildcard_bypass_includes_ip_destinations(self):
+        output = self.directory / "wildcard-env"
+        for nico, scope, block, template in (
+            (False, "BACKEND", "proxy", "otel-gateway-deployment.yaml"),
+            (True, "BMC", "bmcCollector.proxy", "nico-hardware-health-deployment.yaml"),
+        ):
+            for bypass in ("*", "localhost,  *  ,192.0.2.0/24", "*.example.com", "localhost,192.0.2.0/24"):
+                wildcard = "*" in [part.strip() for part in bypass.split(",")]
+                http, https = "http://proxy.example.com:3128", "http://proxy.example.com:3129"
+                for shell in ("sh", "bash"):
+                    settings = {f"FLEETINT_{scope}_HTTP_PROXY": http,
+                                f"FLEETINT_{scope}_HTTPS_PROXY": https,
+                                f"FLEETINT_{scope}_NO_PROXY": bypass,
+                                "TEST_PROXY_ENV_FILE": str(output)}
+                    self.arguments(self.launch(settings, shell=shell, service="gateway", nico=nico))
+                    actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(actual["http"], "" if wildcard else http)
+                    self.assertEqual(actual["https"], "" if wildcard else https)
+                    self.assertEqual(actual["no"], bypass)
+                settings = {f"{block}.enabled": "true", f"{block}.httpProxy": http,
+                            f"{block}.httpsProxy": https, f"{block}.noProxy": bypass.replace(",", r"\,")}
+                rendered = self.helm(settings, template)
+                actual = dict(re.findall(r'- name: ([A-Za-z_][A-Za-z_0-9]*)\s+value: "([^"\n]*)"', rendered))
+                self.assertEqual(actual["HTTP_PROXY"], "" if wildcard else http)
+                self.assertEqual(actual["HTTPS_PROXY"], "" if wildcard else https)
+                self.assertEqual(actual["NO_PROXY"], bypass)
+                collector = self.helm(settings)
+                self.assertRegex(collector, rf'- name: FLEETINT_{scope}_HTTPS_PROXY\s+value: "{re.escape(https)}"')
+            for shell in ("sh", "bash"):
+                result = self.launch({f"FLEETINT_{scope}_HTTPS_PROXY": "http://fixture-user:fixture-secret@proxy.example.com",
+                                      f"FLEETINT_{scope}_NO_PROXY": "*"},
+                                     shell=shell, service="gateway", nico=nico)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("fixture", result.stdout + result.stderr)
+
     def test_all_collector_overrides_match_helm(self):
         self.compare_collector({
             "FLEETINT_INTERVAL_SECONDS": "60", "FLEETINT_TARGET_CONCURRENCY": "7",

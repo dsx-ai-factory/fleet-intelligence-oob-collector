@@ -62,6 +62,9 @@ case "${1:-}" in
         HTTP_PROXY=${FLEETINT_BACKEND_HTTP_PROXY:-}
         HTTPS_PROXY=${FLEETINT_BACKEND_HTTPS_PROXY:-}
         NO_PROXY=${FLEETINT_BACKEND_NO_PROXY:-}
+        case ",$(printf '%s' "$NO_PROXY" | tr -d '[:space:]')," in
+            *',*,'*) HTTP_PROXY= HTTPS_PROXY= ;;
+        esac
         export HTTP_PROXY HTTPS_PROXY NO_PROXY
         : "${FLEETINT_OTEL_GATEWAY_LOG_LEVEL:=warn}"
         case "$FLEETINT_OTEL_GATEWAY_LOG_LEVEL" in

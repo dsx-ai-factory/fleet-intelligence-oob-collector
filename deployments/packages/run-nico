@@ -38,6 +38,11 @@ unset http_proxy https_proxy all_proxy no_proxy ALL_PROXY
 HTTP_PROXY=${FLEETINT_BMC_HTTP_PROXY:-}
 HTTPS_PROXY=${FLEETINT_BMC_HTTPS_PROXY:-}
 NO_PROXY=${FLEETINT_BMC_NO_PROXY:-localhost,127.0.0.1}
+# The pinned NICo matcher applies '*' only to DNS names. Clear proxy URLs so
+# wildcard bypass also reaches IP-address BMCs directly.
+case ",$(printf '%s' "$NO_PROXY" | tr -d '[:space:]')," in
+    *',*,'*) HTTP_PROXY= HTTPS_PROXY= ;;
+esac
 export HTTP_PROXY HTTPS_PROXY NO_PROXY
 # systemd removes RuntimeDirectory after the process exits, including crashes.
 trap - EXIT HUP INT TERM

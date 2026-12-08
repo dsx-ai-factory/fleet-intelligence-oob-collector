@@ -327,32 +327,42 @@ async fn reply_status(stream: &mut TcpStream, status: u16, body: &str) {
 
 #[tokio::test]
 async fn backend_uses_proxy_while_inventory_and_attestation_connect_directly() {
-    check_proxy_routes(true, false, false, false).await;
+    check_proxy_routes(true, false, None, None).await;
 }
 
 #[tokio::test]
 async fn backend_and_bmc_use_different_proxies() {
-    check_proxy_routes(true, true, false, false).await;
+    check_proxy_routes(true, true, None, None).await;
 }
 
 #[tokio::test]
 async fn bmc_proxy_does_not_proxy_backend_requests() {
-    check_proxy_routes(false, true, false, false).await;
+    check_proxy_routes(false, true, None, None).await;
 }
 
 #[tokio::test]
 async fn backend_no_proxy_does_not_bypass_bmc_proxy() {
-    check_proxy_routes(true, true, true, false).await;
+    check_proxy_routes(true, true, Some("127.0.0.1"), None).await;
 }
 
 #[tokio::test]
 async fn bmc_no_proxy_does_not_bypass_backend_proxy() {
-    check_proxy_routes(true, true, false, true).await;
+    check_proxy_routes(true, true, None, Some("127.0.0.0/8")).await;
 }
 
 #[tokio::test]
 async fn unprefixed_proxies_are_ignored_by_collector_clients() {
-    check_proxy_routes(false, false, false, false).await;
+    check_proxy_routes(false, false, None, None).await;
+}
+
+#[tokio::test]
+async fn wildcard_bmc_bypass_includes_ip_destinations() {
+    check_proxy_routes(true, true, None, Some("*")).await;
+}
+
+#[tokio::test]
+async fn wildcard_backend_bypass_includes_ip_destinations() {
+    check_proxy_routes(true, true, Some("unused.example,  *  ,192.0.2.0/24"), None).await;
 }
 
 async fn count_bmc_tls_connections(
@@ -394,8 +404,8 @@ async fn count_bmc_tls_connections(
 async fn check_proxy_routes(
     backend_proxy: bool,
     bmc_proxy: bool,
-    backend_bypass: bool,
-    bmc_bypass: bool,
+    backend_bypass: Option<&str>,
+    bmc_bypass: Option<&str>,
 ) {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = proxy.local_addr().unwrap().port();
@@ -424,12 +434,12 @@ async fn check_proxy_routes(
     ]
     .map(|key| (key, ambient_url.clone()))
     .to_vec();
-    let backend_url = if backend_proxy && !backend_bypass {
+    let backend_url = if backend_proxy && backend_bypass.is_none() {
         "http://backend.example.test".to_string()
     } else {
         format!("http://127.0.0.1:{proxy_port}")
     };
-    let routed_base = if backend_proxy && !backend_bypass {
+    let routed_base = if backend_proxy && backend_bypass.is_none() {
         backend_url.as_str()
     } else {
         ""
@@ -450,11 +460,7 @@ async fn check_proxy_routes(
         ("FLEETINT_BACKEND_HTTPS_PROXY", String::new()),
         (
             "FLEETINT_BACKEND_NO_PROXY",
-            if backend_bypass {
-                "127.0.0.1".into()
-            } else {
-                String::new()
-            },
+            backend_bypass.unwrap_or("").into(),
         ),
         ("FLEETINT_BMC_HTTP_PROXY", String::new()),
         (
@@ -465,14 +471,7 @@ async fn check_proxy_routes(
                 String::new()
             },
         ),
-        (
-            "FLEETINT_BMC_NO_PROXY",
-            if bmc_bypass {
-                "127.0.0.0/8".into()
-            } else {
-                String::new()
-            },
-        ),
+        ("FLEETINT_BMC_NO_PROXY", bmc_bypass.unwrap_or("").into()),
     ]);
     let mut runtime = Runtime::launch_with_env(proxy_port, bmc_port, 86400, 1, 1, 0, &environment);
 
@@ -487,12 +486,12 @@ async fn check_proxy_routes(
         request.starts_with(&format!("PUT {routed_base}/v1/agent/oob_nodes ")),
         "{request}"
     );
-    let connections = if bmc_proxy && !bmc_bypass {
+    let connections = if bmc_proxy && bmc_bypass.is_none() {
         &forwarded
     } else {
         &direct
     };
-    let other = if bmc_proxy && !bmc_bypass {
+    let other = if bmc_proxy && bmc_bypass.is_none() {
         &direct
     } else {
         &forwarded

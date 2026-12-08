@@ -62,7 +62,13 @@ fn builder_from(
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<ClientBuilder, ProxyConfigError> {
     let [http, https, no_proxy] = scope.variables();
-    let bypass = get(no_proxy).and_then(|value| NoProxy::from_string(value.trim()));
+    let bypass_list = get(no_proxy);
+    // The dependency's wildcard matches domains only. Omit proxies for a
+    // standalone '*' so that IPv4 and IPv6 literals are bypassed as well.
+    let bypass_all = bypass_list
+        .as_deref()
+        .is_some_and(|list| list.split(',').any(|entry| entry.trim() == "*"));
+    let bypass = bypass_list.and_then(|value| NoProxy::from_string(value.trim()));
     let mut builder = Client::builder().no_proxy();
     for (variable, https_only) in [(http, false), (https, true)] {
         let Some(value) = get(variable).filter(|value| !value.trim().is_empty()) else {
@@ -79,6 +85,9 @@ fn builder_from(
             || url.fragment().is_some()
         {
             return Err(invalid());
+        }
+        if bypass_all {
+            continue;
         }
         let proxy = if https_only {
             Proxy::https(url)
@@ -148,13 +157,24 @@ mod tests {
                         "fixture%2Duser:fixture%2Dsecret",
                     ] {
                         let value = format!("{scheme}://{userinfo}@proxy.example.com:3128");
-                        let error =
-                            builder_from(scope, |name| (name == *variable).then(|| value.clone()))
-                                .expect_err("proxy URL credentials must be rejected")
-                                .to_string();
-                        assert!(error.contains(variable));
-                        assert!(!error.contains("fixture"));
-                        assert!(!error.contains("proxy.example.com"));
+                        for bypass in ["", "*", "localhost, *, 192.0.2.0/24"] {
+                            let error = builder_from(scope, |name| {
+                                if name == *variable {
+                                    Some(value.clone())
+                                } else if name == scope.variables()[2] {
+                                    Some(bypass.into())
+                                } else {
+                                    None
+                                }
+                            })
+                            .expect_err(
+                                "proxy URL credentials must be rejected even with wildcard bypass",
+                            )
+                            .to_string();
+                            assert!(error.contains(variable));
+                            assert!(!error.contains("fixture"));
+                            assert!(!error.contains("proxy.example.com"));
+                        }
                     }
                 }
             }

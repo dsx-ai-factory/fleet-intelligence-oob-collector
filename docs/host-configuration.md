@@ -268,6 +268,8 @@ FLEETINT_BMC_NO_PROXY=localhost,127.0.0.1
 
 If BMC access also requires a forward proxy, add `FLEETINT_BMC_HTTPS_PROXY=http://bmc-proxy.example.com:3128`. The variable name selects the destination protocol: an HTTP CONNECT proxy for an HTTPS destination still uses an `http://` proxy URL. Each `NO_PROXY` list accepts hostnames, domain suffixes, IP addresses, CIDR ranges, or `*` and affects only its own route. Keep loopback addresses in the BMC list so NICo can send telemetry directly to the local gateway.
 
+A standalone `*` entry, including one within a comma-separated list, bypasses that route's forward proxies for all DNS names, IPv4 addresses, and IPv6 addresses. Whitespace around entries is ignored. The collector still validates configured forward-proxy URLs before applying the bypass.
+
 Backend and Redfish clients use only their prefixed variables, ignoring unprefixed `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. The package launchers translate backend variables into standard variables only for the gateway process, and BMC variables only for the NICo health process. When running `bmc-collector` directly, export the prefixed variables in its environment.
 
 For CLI tests with the NICo endpoint source, configure discovery and OAuth2 forwarding with the separate `FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY`, `FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY`, and `FLEETINT_ENDPOINT_SOURCE_NO_PROXY` variables. Discovery ignores backend, BMC, and unprefixed proxy settings. See [endpoint source configuration](configuration.md#endpoint-source); NICo-source production deployments use Helm rather than the Linux packages.

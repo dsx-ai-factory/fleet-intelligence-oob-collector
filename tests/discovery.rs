@@ -84,7 +84,13 @@ async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
-    for (proxy_enabled, bypass) in [(true, false), (true, true), (false, false)] {
+    for (proxy_enabled, bypass) in [
+        (true, ""),
+        (true, "127.0.0.0/8"),
+        (true, "*"),
+        (true, "localhost,  *  ,192.0.2.0/24"),
+        (false, ""),
+    ] {
         let directory = ConfigDirectory::new();
         let token_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let token_port = token_server.local_addr().unwrap().port();
@@ -142,15 +148,12 @@ async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
                 "FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY",
                 if proxy_enabled { &proxy_url } else { "" },
             )
-            .env(
-                "FLEETINT_ENDPOINT_SOURCE_NO_PROXY",
-                if bypass { "127.0.0.0/8" } else { "" },
-            )
+            .env("FLEETINT_ENDPOINT_SOURCE_NO_PROXY", bypass)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let child = command.spawn().unwrap();
-        if proxy_enabled && !bypass {
+        if proxy_enabled && bypass.is_empty() {
             let (mut stream, _) = timeout(Duration::from_secs(5), proxy.accept())
                 .await
                 .unwrap()
@@ -199,7 +202,7 @@ async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("OAuth2"), "{stderr}");
         assert!(!stderr.contains("fixture-secret"));
-        let unused = if proxy_enabled && !bypass {
+        let unused = if proxy_enabled && bypass.is_empty() {
             &token_server
         } else {
             &proxy
