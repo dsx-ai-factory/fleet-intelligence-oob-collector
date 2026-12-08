@@ -59,6 +59,26 @@ impl Runtime {
         concurrency: usize,
         target_retry_delay_seconds: u64,
     ) -> Self {
+        Self::launch_with_env(
+            backend_port,
+            bmc_port,
+            interval_seconds,
+            target_count,
+            concurrency,
+            target_retry_delay_seconds,
+            &[],
+        )
+    }
+
+    fn launch_with_env(
+        backend_port: u16,
+        bmc_port: u16,
+        interval_seconds: u64,
+        target_count: usize,
+        concurrency: usize,
+        target_retry_delay_seconds: u64,
+        environment: &[(&str, String)],
+    ) -> Self {
         let config = std::env::temp_dir().join(format!(
             "fleetint-shutdown-{}-{}.toml",
             std::process::id(),
@@ -105,6 +125,7 @@ impl Runtime {
             .env("NO_PROXY", "*")
             .env("NO_COLOR", "1")
             .env("RUST_LOG", "info")
+            .envs(environment.iter().map(|(key, value)| (*key, value)))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -302,6 +323,90 @@ async fn reply_status(stream: &mut TcpStream, status: u16, body: &str) {
         .await
         .expect("reply to collector");
     stream.shutdown().await.expect("close response");
+}
+
+#[tokio::test]
+async fn backend_uses_proxy_while_inventory_and_attestation_connect_directly() {
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let bmc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bmc_port = bmc.local_addr().unwrap().port();
+    let connections = std::sync::Arc::new(AtomicU64::new(0));
+    let counter = std::sync::Arc::clone(&connections);
+    // Reject the TLS handshake after observing a direct BMC connection. These
+    // fixtures test transport routing; no real BMC or backend is contacted.
+    let bmc_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = bmc.accept().await {
+            let mut first_byte = [0];
+            stream.read_exact(&mut first_byte).await.unwrap();
+            assert_eq!(first_byte[0], 22, "BMC connection starts with TLS");
+            counter.fetch_add(1, Ordering::SeqCst);
+            stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let mut environment = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ]
+    .map(|key| (key, proxy_url.clone()))
+    .to_vec();
+    environment.extend([
+        ("NO_PROXY", String::new()),
+        ("no_proxy", String::new()),
+        ("FLEETINT_BACKEND_URL", "http://backend.example.test".into()),
+    ]);
+    let mut runtime = Runtime::launch_with_env(proxy_port, bmc_port, 86400, 1, 1, 0, &environment);
+
+    let (mut enrollment, request) = accept_request(&proxy).await;
+    assert!(
+        request.starts_with("POST http://backend.example.test/v1/agent/enroll "),
+        "{request}"
+    );
+    reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
+    let (mut inventory, request) = accept_request_within(&proxy, Duration::from_secs(15)).await;
+    assert!(
+        request.starts_with("PUT http://backend.example.test/v1/agent/oob_nodes "),
+        "{request}"
+    );
+    let inventory_connections = connections.load(Ordering::SeqCst);
+    assert!(
+        inventory_connections > 0,
+        "inventory must connect directly to the BMC"
+    );
+    reply(&mut inventory, r#"{"results":[{"status":"OK"}]}"#).await;
+    let (mut nonce, request) = accept_request(&proxy).await;
+    assert!(
+        request.starts_with(
+            "POST http://backend.example.test/v1/agent/oob_nodes/02:00:00:00:00:01/nonce "
+        ),
+        "{request}"
+    );
+    reply(&mut nonce, r#"{"nonce":"example-nonce"}"#).await;
+    let (mut attestation, request) = accept_request_within(&proxy, Duration::from_secs(15)).await;
+    assert!(
+        request.starts_with("POST http://backend.example.test/v1/agent/oob_nodes/attestation "),
+        "{request}"
+    );
+    assert!(
+        connections.load(Ordering::SeqCst) > inventory_connections,
+        "attestation must also connect directly to the BMC"
+    );
+    reply(
+        &mut attestation,
+        r#"{"results":[{"bmcMac":"02:00:00:00:00:01","status":"OK"}]}"#,
+    )
+    .await;
+    runtime.signal("-TERM").await;
+    runtime.expect_clean_exit().await;
+    bmc_task.abort();
 }
 
 #[tokio::test]

@@ -333,7 +333,7 @@ NICo reports also include `enabled`, `logLevel`, and `telemetryDestination`. Pod
 
 ## Proxy and TLS
 
-To send traffic through an HTTP proxy, enable `proxy` and set the proxy URLs. They must be reachable from the cluster and can't contain credentials.
+To send Fleet Intelligence backend requests through an HTTP proxy, enable `proxy` and set the proxy URLs. They must be reachable from the cluster and can't contain credentials.
 
 ```yaml
 proxy:
@@ -342,7 +342,16 @@ proxy:
   noProxy: localhost,127.0.0.1,.svc,.cluster.local
 ```
 
-`proxy` also accepts `httpProxy` and `allProxy`. NICo BMC proxy requests connect directly to the configured proxy and ignore these environment proxy settings. The default `noProxy` keeps local and in-cluster traffic off the proxy; if you change it, keep those entries.
+`proxy` also accepts `httpProxy` and `allProxy`. Backend egress and BMC collection use separate proxy settings:
+
+| Traffic | Route |
+| --- | --- |
+| Collector enrollment, inventory uploads, nonce requests, and attestation uploads | Environment proxy settings supplied by `proxy`. |
+| OTel gateway enrollment, metrics, and logs | Environment proxy settings supplied by `proxy`. |
+| Redfish requests for static targets | Direct BMC connections; environment proxy settings are ignored. |
+| Redfish requests for NICo targets | The authenticated proxy in `endpointSource.bmcProxy`; environment proxy settings are ignored. |
+
+Collector BMC targets need no `noProxy` entries. The bundled NICo hardware-health service has its own clients and still uses environment proxy settings; include its BMC addresses or subnets in `noProxy` when running that service. The default `noProxy` keeps local and in-cluster traffic off the proxy; if you change it, keep those entries.
 
 `bmcCollector.redfish.insecureTls` defaults to `true`, turning off BMC certificate checks for the collector. Set it to `false` to verify BMC certificates. It doesn't change how the collector verifies the Fleet Intelligence backend or the NICo BMC proxy. Bundled NICo health doesn't verify BMC certificates, whatever this setting is.
 

@@ -246,7 +246,7 @@ Changing reporting metadata does not start or stop a service. When omitting a co
 
 ## Proxy and TLS
 
-Set `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` in `service.conf` when needed. Keep loopback traffic outside the proxy and add the BMC addresses or subnets that should be reached directly, for example:
+Set `HTTP_PROXY` and `HTTPS_PROXY` in `service.conf` for outbound backend requests from the collector and OTel gateway, including enrollment, inventory, attestation, metrics, and logs. The collector connects directly to BMCs for inventory and attestation, regardless of these proxy settings, so its BMC targets do not need `NO_PROXY` entries. The bundled NICo hardware-health service uses its own HTTP clients: keep loopback traffic and its BMC addresses or subnets in `NO_PROXY`, for example:
 
 ```ini
 HTTPS_PROXY=http://proxy.example.com:3128

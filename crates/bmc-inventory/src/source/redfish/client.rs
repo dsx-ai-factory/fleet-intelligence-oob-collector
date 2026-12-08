@@ -72,6 +72,8 @@ impl RedfishSource {
         // nv-redfish with_params constructor selects Mozilla-only roots,
         // excluding private CAs installed in the collector's trust store.
         let http_client = reqwest::Client::builder()
+            // Backend egress proxies do not apply to direct BMC connections.
+            .no_proxy()
             .tls_backend_rustls()
             .timeout(request_timeout)
             .connect_timeout(connect_timeout)

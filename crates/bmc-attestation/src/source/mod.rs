@@ -215,6 +215,8 @@ impl RedfishAttestationSource {
             return Err("task poll interval must be greater than zero".into());
         }
         let client = reqwest::Client::builder()
+            // Backend egress proxies do not apply to direct BMC connections.
+            .no_proxy()
             .user_agent(USER_AGENT)
             .timeout(request_timeout)
             .connect_timeout(request_timeout.min(Duration::from_secs(10)))
