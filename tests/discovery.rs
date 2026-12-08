@@ -35,6 +35,10 @@ async fn discover_needs_neither_passwords_nor_hardware_access() {
     let config = directory.0.join("config.toml");
     std::fs::write(&config, "node_group='configured-group'\n[credentials]\nfile='missing-credentials.json'\n[[targets]]\nip='192.0.2.10'\nmac='02:00:00:00:00:01'\nname='fixture-host'\ncredentials_profile='bmc'\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
+        .env(
+            "FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY",
+            "invalid-unused-proxy",
+        )
         .arg("discover")
         .arg("--config")
         .arg(config)
@@ -70,4 +74,150 @@ async fn renderer_rejects_discovery_config_before_writing_or_contacting_the_api(
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("static targets only"));
     assert!(!output_path.exists());
+}
+
+#[tokio::test]
+async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    for (proxy_enabled, bypass) in [
+        (true, ""),
+        (true, "127.0.0.0/8"),
+        (true, "*"),
+        (true, "localhost,  *  ,192.0.2.0/24"),
+        (false, ""),
+    ] {
+        let directory = ConfigDirectory::new();
+        let token_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_server.local_addr().unwrap().port();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let ambient_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ambient_url = format!("http://{}", ambient_proxy.local_addr().unwrap());
+        let config = directory.nico_config();
+        let mut contents = std::fs::read_to_string(&config).unwrap();
+        contents = contents.replace(
+            "https://idp.example.com/token",
+            &format!("https://127.0.0.1:{token_port}/token"),
+        );
+        for (key, value) in [
+            ("client_id", "fixture-client"),
+            ("client_secret", "fixture-secret"),
+        ] {
+            let file = directory.0.join(key);
+            std::fs::write(&file, value).unwrap();
+            contents = contents.replace(
+                &format!("/run/secrets/nico-oauth2/{key}"),
+                file.to_str().unwrap(),
+            );
+        }
+        std::fs::write(&config, contents).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bmc-collector"));
+        command.args(["discover", "--config"]).arg(config);
+        // Neither ambient proxies nor the other two scopes may select the route.
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "FLEETINT_BACKEND_HTTP_PROXY",
+            "FLEETINT_BACKEND_HTTPS_PROXY",
+            "FLEETINT_BMC_HTTP_PROXY",
+            "FLEETINT_BMC_HTTPS_PROXY",
+        ] {
+            command.env(name, &ambient_url);
+        }
+        command
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .env("FLEETINT_BACKEND_NO_PROXY", "")
+            .env("FLEETINT_BMC_NO_PROXY", "")
+            // Leave both scoped proxies empty in the default-direct case.
+            // An explicit HTTP proxy would also suppress reqwest's ambient discovery.
+            .env(
+                "FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY",
+                if proxy_enabled { &ambient_url } else { "" },
+            )
+            .env(
+                "FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY",
+                if proxy_enabled { &proxy_url } else { "" },
+            )
+            .env("FLEETINT_ENDPOINT_SOURCE_NO_PROXY", bypass)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        if proxy_enabled && bypass.is_empty() {
+            let (mut stream, _) = timeout(Duration::from_secs(5), proxy.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            assert_eq!(
+                request.trim(),
+                format!("CONNECT 127.0.0.1:{token_port} HTTP/1.1")
+            );
+            loop {
+                request.clear();
+                reader.read_line(&mut request).await.unwrap();
+                if request == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        } else {
+            let (mut stream, _) = timeout(Duration::from_secs(5), token_server.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut first_byte = [0];
+            stream.read_exact(&mut first_byte).await.unwrap();
+            assert_eq!(first_byte[0], 22, "direct OAuth2 connection uses TLS");
+            stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        let output = timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "TLS/proxy fixture deliberately rejects discovery"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("OAuth2"), "{stderr}");
+        assert!(!stderr.contains("fixture-secret"));
+        let unused = if proxy_enabled && bypass.is_empty() {
+            &token_server
+        } else {
+            &proxy
+        };
+        assert!(
+            timeout(Duration::from_millis(50), unused.accept())
+                .await
+                .is_err(),
+            "no fallback or cross-scope routing"
+        );
+        assert!(
+            timeout(Duration::from_millis(50), ambient_proxy.accept())
+                .await
+                .is_err(),
+            "endpoint source must never connect to another scope's or an ambient proxy"
+        );
+    }
 }

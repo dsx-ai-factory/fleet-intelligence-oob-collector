@@ -92,12 +92,22 @@ affinity:
 {{- end }}
 
 {{- define "fleet-intelligence-oob-collector.proxyEnv" -}}
-{{- if .Values.proxy.enabled }}
-{{- range $name, $value := dict "HTTP_PROXY" .Values.proxy.httpProxy "HTTPS_PROXY" .Values.proxy.httpsProxy "ALL_PROXY" .Values.proxy.allProxy "NO_PROXY" .Values.proxy.noProxy }}
-{{- if $value }}
-- name: {{ $name }}
+{{- $settings := .settings -}}
+{{- $prefix := .prefix -}}
+{{- $bypassAll := regexMatch "(^|,)[[:space:]]*[*][[:space:]]*(,|$)" (default "" $settings.noProxy) -}}
+{{- range $name, $value := dict "HTTP_PROXY" (default $settings.allProxy $settings.httpProxy) "HTTPS_PROXY" (default $settings.allProxy $settings.httpsProxy) "NO_PROXY" $settings.noProxy }}
+- name: {{ printf "%s%s" $prefix $name }}
+  {{- if and $settings.enabled (or (ne $prefix "") (eq $name "NO_PROXY") (not $bypassAll)) }}
   value: {{ $value | quote }}
+  {{- else }}
+  value: ""
+  {{- end }}
 {{- end }}
+{{- if eq $prefix "" }}
+{{/* Native Go/Rust components must not inherit unrelated image proxy values. */}}
+{{- range $name := list "ALL_PROXY" "http_proxy" "https_proxy" "all_proxy" "no_proxy" }}
+- name: {{ $name }}
+  value: ""
 {{- end }}
 {{- end }}
 {{- end }}

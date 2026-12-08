@@ -70,14 +70,14 @@ pub async fn collect(
     dispatcher: &Dispatcher,
     reload_credentials: &CredentialReloader<'_>,
 ) -> Result<CollectionOutcome, Box<dyn Error>> {
-    let source = RedfishAttestationSource::new(
+    let source = RedfishAttestationSource::new_with_proxy(
         settings.port,
         settings.insecure_tls,
         settings.redfish_timeout,
         settings.task_timeout,
         settings.task_poll_interval,
-    )?
-    .with_proxy(settings.bmc_proxy.as_ref(), settings.redfish_timeout)?;
+        settings.bmc_proxy.as_ref(),
+    )?;
     let mapper = RedfishMapper;
     let measurement = MeasurementRequest {
         measurement_indices: settings.measurement_indices.clone(),

@@ -29,6 +29,8 @@ The two Secrets hold the [BMC credentials file](../../../credentials.example.jso
 
 See [Fleet Intelligence connection](../../../docs/configuration.md#fleet-intelligence-connection) for how the chart selects the service key Secret.
 
+Configure backend egress with `proxy`, optional static-target BMC forward proxies with `bmcCollector.proxy`, and NICo REST/OAuth2 forwarding with `endpointSource.proxy`. All three blocks accept `enabled`, `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. These are separate from the authenticated NICo BMC proxy in `endpointSource.bmcProxy`. See [proxy and TLS](../../../docs/configuration.md#proxy-and-tls) for routing and native environment variables.
+
 ## Choosing components
 
 | To run | Set |

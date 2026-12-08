@@ -957,11 +957,15 @@ async fn collect_and_upload_inventory(
     let timeout = Duration::from_secs(options.timeout_seconds);
     let target_concurrency = options.target_concurrency.max(1);
     let dispatcher = Arc::clone(&retry.dispatcher);
-    let source = RedfishSource::new(options.insecure_tls, timeout, dispatcher)?
-        .with_proxy(retry.bmc_proxy.as_ref(), timeout)?
-        .with_latency_probe(
-            LatencyProbe::for_run(options.latency_probe, TcpProbeConfig::default()).await,
-        );
+    let source = RedfishSource::new_with_proxy(
+        options.insecure_tls,
+        timeout,
+        dispatcher,
+        retry.bmc_proxy.as_ref(),
+    )?
+    .with_latency_probe(
+        LatencyProbe::for_run(options.latency_probe, TcpProbeConfig::default()).await,
+    );
     let channel_capacity = target_concurrency.saturating_mul(2).max(1);
     let (tx, mut rx) = tokio::sync::mpsc::channel(channel_capacity);
     let upload_shutdown = shutdown.clone();
@@ -1507,8 +1511,7 @@ async fn collect_inventory_targets(
 ) -> Result<Vec<NodeInventory>, Box<dyn Error>> {
     let timeout = std::time::Duration::from_secs(options.timeout_seconds);
     let target_concurrency = options.target_concurrency.max(1);
-    let source = RedfishSource::new(options.insecure_tls, timeout, dispatcher)?
-        .with_proxy(proxy, timeout)?
+    let source = RedfishSource::new_with_proxy(options.insecure_tls, timeout, dispatcher, proxy)?
         .with_latency_probe(
             LatencyProbe::for_run(options.latency_probe, TcpProbeConfig::default()).await,
         );

@@ -54,6 +54,18 @@ case "${1:-}" in
             --timeout-seconds "$FLEETINT_TIMEOUT_SECONDS" "$@"
         ;;
     gateway)
+        case "${FLEETINT_BACKEND_HTTP_PROXY:-}${FLEETINT_BACKEND_HTTPS_PROXY:-}" in
+            *@*) echo 'FLEETINT_BACKEND proxy URLs must not contain credentials' >&2; exit 2 ;;
+        esac
+        # Go's proxy discovery is process-wide. Only backend settings reach it.
+        unset http_proxy https_proxy all_proxy no_proxy ALL_PROXY
+        HTTP_PROXY=${FLEETINT_BACKEND_HTTP_PROXY:-}
+        HTTPS_PROXY=${FLEETINT_BACKEND_HTTPS_PROXY:-}
+        NO_PROXY=${FLEETINT_BACKEND_NO_PROXY:-}
+        case ",$(printf '%s' "$NO_PROXY" | tr -d '[:space:]')," in
+            *',*,'*) HTTP_PROXY= HTTPS_PROXY= ;;
+        esac
+        export HTTP_PROXY HTTPS_PROXY NO_PROXY
         : "${FLEETINT_OTEL_GATEWAY_LOG_LEVEL:=warn}"
         case "$FLEETINT_OTEL_GATEWAY_LOG_LEVEL" in
             debug|info|warn|error) ;;

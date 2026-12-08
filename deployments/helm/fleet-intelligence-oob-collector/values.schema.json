@@ -18,6 +18,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "proxy": {"$ref": "#/properties/proxy"},
         "type": {
           "type": "string",
           "enum": [
@@ -168,6 +169,7 @@
       ],
       "properties": {
         "enabled": {"type": "boolean"},
+        "proxy": {"$ref": "#/properties/proxy"},
         "image": {"$ref": "#/definitions/image"},
         "resources": {"$ref": "#/definitions/resources"},
         "nodeSelector": {"$ref": "#/definitions/nodeSelector"},

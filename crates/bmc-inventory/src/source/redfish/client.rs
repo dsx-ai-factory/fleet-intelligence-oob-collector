@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bmc_dispatch::{Dispatcher, DispatchingHttpClient};
+use http_proxy::{ProxyScope, client_builder};
 use nv_redfish::ServiceRoot;
 use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
 use url::Url;
@@ -54,8 +55,29 @@ impl RedfishSource {
         request_timeout: Duration,
         dispatcher: Arc<Dispatcher>,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::new_with_proxy(insecure_tls, request_timeout, dispatcher, None)
+    }
+
+    /// Select mTLS before reading static-target forward-proxy settings.
+    pub fn new_with_proxy(
+        insecure_tls: bool,
+        request_timeout: Duration,
+        dispatcher: Arc<Dispatcher>,
+        proxy: Option<&bmc_dispatch::proxy::BmcProxyConfig>,
+    ) -> Result<Self, Box<dyn Error>> {
         if request_timeout.is_zero() {
             return Err("request timeout must be greater than zero".into());
+        }
+        if let Some(proxy) = proxy {
+            return Ok(Self {
+                request_timeout,
+                client: nv_redfish::bmc_http::reqwest::Client::with_client(
+                    proxy.client(request_timeout)?,
+                ),
+                dispatcher,
+                latency_probe: LatencyProbe::Disabled,
+                proxy_url: Some(proxy.endpoint()?),
+            });
         }
         let connect_timeout = request_timeout.min(Duration::from_secs(10));
         let redirect_limit = reqwest::redirect::Policy::limited(MAX_REDIRECTS);
@@ -71,7 +93,7 @@ impl RedfishSource {
         // reqwest's rustls backend uses platform trust by default. The
         // nv-redfish with_params constructor selects Mozilla-only roots,
         // excluding private CAs installed in the collector's trust store.
-        let http_client = reqwest::Client::builder()
+        let http_client = client_builder(ProxyScope::Bmc)?
             .tls_backend_rustls()
             .timeout(request_timeout)
             .connect_timeout(connect_timeout)
@@ -91,26 +113,16 @@ impl RedfishSource {
         })
     }
 
-    pub fn with_proxy(
-        mut self,
-        proxy: Option<&bmc_dispatch::proxy::BmcProxyConfig>,
-        timeout: Duration,
-    ) -> Result<Self, Box<dyn Error>> {
-        if let Some(proxy) = proxy {
-            self.request_timeout = timeout;
-            self.client =
-                nv_redfish::bmc_http::reqwest::Client::with_client(proxy.client(timeout)?);
-            self.proxy_url = Some(proxy.endpoint()?);
-        }
-        Ok(self)
-    }
-
     /// Reopen proxy TLS files while retaining the dispatcher and latency probe.
     pub fn with_reloaded_proxy(
         &self,
         proxy: &bmc_dispatch::proxy::BmcProxyConfig,
     ) -> Result<Self, Box<dyn Error>> {
-        self.clone().with_proxy(Some(proxy), self.request_timeout)
+        let mut refreshed = self.clone();
+        refreshed.client =
+            nv_redfish::bmc_http::reqwest::Client::with_client(proxy.client(self.request_timeout)?);
+        refreshed.proxy_url = Some(proxy.endpoint()?);
+        Ok(refreshed)
     }
 
     /// Measure collector-to-BMC latency after each target's Redfish

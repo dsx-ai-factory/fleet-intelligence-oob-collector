@@ -19,6 +19,7 @@ Where to look:
 | Attestation uploads and response matching | `crates/bmc-attestation/src/sink/backend_tests.rs` |
 | BMC credential reload and retry | Attestation source unit tests in `crates/bmc-attestation/src/source/` |
 | Backend URL validation, endpoint paths, enrollment, HTTP errors | `crates/backend-client/src/lib.rs` |
+| mTLS selection with invalid unused BMC forward-proxy settings | `tests/bmc_transport.rs`, using OpenSSL-generated disposable identities and isolated child processes |
 
 Run `make debian-test` for a real three-component Debian package installation, non-root daemon startup, authenticated telemetry export to loopback fixtures, upgrade/reinstall behavior, removal, and purge. These checks use shell scripts in Docker.
 

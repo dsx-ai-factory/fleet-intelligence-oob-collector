@@ -83,7 +83,7 @@ impl NicoRestEndpointSource {
             );
         }
         let timeout = Duration::from_secs(config.timeout_seconds);
-        let client = client_builder(timeout)
+        let client = client_builder(timeout)?
             .https_only(true)
             .build()
             .map_err(|_| "cannot initialize NICo HTTPS client")?;
@@ -575,12 +575,14 @@ fn https_url(setting: &str, value: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .connect_timeout(timeout.min(Duration::from_secs(10)))
-        .user_agent(concat!("fleetint-oob-nico/", env!("CARGO_PKG_VERSION")))
+fn client_builder(timeout: Duration) -> Result<reqwest::ClientBuilder> {
+    Ok(
+        http_proxy::client_builder(http_proxy::ProxyScope::EndpointSource)?
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(10)))
+            .user_agent(concat!("fleetint-oob-nico/", env!("CARGO_PKG_VERSION"))),
+    )
 }
 
 #[async_trait]
@@ -900,6 +902,7 @@ mod tests {
         .unwrap();
         source.token_url = source.machines_url.join("/token").unwrap();
         source.client = client_builder(Duration::from_secs(2))
+            .unwrap()
             .no_proxy()
             .build()
             .unwrap();
@@ -1856,6 +1859,7 @@ mod tests {
         source.sites_url = source.machines_url.join("/site").unwrap();
         source.token_url = source.machines_url.join("/token").unwrap();
         source.client = client_builder(Duration::from_secs(1))
+            .unwrap()
             .no_proxy()
             .build()
             .unwrap();
@@ -1925,6 +1929,7 @@ mod tests {
             Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         source.token_url = source.machines_url.join("/token").unwrap();
         source.client = client_builder(Duration::from_millis(100))
+            .unwrap()
             .no_proxy()
             .build()
             .unwrap();

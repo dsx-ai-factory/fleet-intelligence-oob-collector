@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+http-proxy.workspace = true
 mac_address.workspace = true
 reqwest.workspace = true
 serde.workspace = true
