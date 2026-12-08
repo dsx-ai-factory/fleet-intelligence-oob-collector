@@ -84,7 +84,7 @@ Before running inventory, edit `config.toml` with your BMC targets and set `cred
 cargo run --locked -- inventory
 ```
 
-Use `--insecure-tls` only when the test BMC certificate cannot be validated.
+BMC certificate verification is skipped by default. Set `--insecure-tls=false` to verify BMC certificates.
 
 Run the long-running collector mode and submit to a backend:
 
@@ -152,7 +152,7 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | `--bmc-requests-per-second` | `10` | Maximum request rate to one BMC. |
 | `--bmc-burst` | `10` | Requests allowed in a short burst above that rate. Helm sets it equal to the request rate. |
 | `--timeout-seconds` | `30` | Redfish request timeout. |
-| `--insecure-tls` | Off | Skip BMC certificate verification. |
+| `--insecure-tls[=BOOL]` | `true` | Skip BMC certificate verification. Set `--insecure-tls=false` to verify. |
 | `--disable-latency-probe` | Off | Skip network latency measurements. Also set by `FLEETINT_DISABLE_LATENCY_PROBE`. |
 
 `run` also uses:

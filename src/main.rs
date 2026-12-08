@@ -156,7 +156,9 @@ struct CollectorArgs {
     #[arg(short, long, default_value = "config.toml")]
     config: String,
 
-    #[arg(long)]
+    /// Skip BMC certificate verification; set --insecure-tls=false to verify.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
+        num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     insecure_tls: bool,
 
     #[arg(long, default_value_t = DEFAULT_TARGET_CONCURRENCY)]
@@ -334,6 +336,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod server_tests {
     use super::*;
+
+    #[test]
+    fn bmc_tls_is_skipped_by_default_and_can_be_verified_explicitly() {
+        for (flags, expected) in [
+            (vec![], true),
+            (vec!["--insecure-tls"], true),
+            (vec!["--insecure-tls=true"], true),
+            (vec!["--insecure-tls=false"], false),
+        ] {
+            for command in ["run", "inventory"] {
+                let cli =
+                    Cli::try_parse_from([vec!["bmc-collector", command], flags.clone()].concat())
+                        .unwrap();
+                let actual = match cli.command {
+                    Command::Run(args) => args.collector.insecure_tls,
+                    Command::Inventory(args) => args.collector.insecure_tls,
+                    _ => unreachable!(),
+                };
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn tcp_defaults_and_invalid_transport_combinations() {

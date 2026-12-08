@@ -82,7 +82,7 @@ impl ServerMode {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub mode: ServerMode,
-    /// Match the collector's explicit BMC TLS verification setting.
+    /// Skip BMC certificate verification by default; independent of provider TLS.
     pub insecure_tls: bool,
     /// Use HTTPS for BMCs; HTTP is available for local fixtures.
     pub bmc_https: bool,
@@ -92,7 +92,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mode: ServerMode::None,
-            insecure_tls: false,
+            insecure_tls: true,
             bmc_https: true,
         }
     }

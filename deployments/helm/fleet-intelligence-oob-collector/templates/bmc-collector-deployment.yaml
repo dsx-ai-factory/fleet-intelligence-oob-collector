@@ -66,6 +66,8 @@ spec:
             - {{ .Values.bmcCollector.redfish.timeoutSeconds | int | quote }}
             {{- if .Values.bmcCollector.redfish.insecureTls }}
             - --insecure-tls
+            {{- else }}
+            - --insecure-tls=false
             {{- end }}
             {{- if not .Values.bmcCollector.latencyProbe.enabled }}
             - --disable-latency-probe

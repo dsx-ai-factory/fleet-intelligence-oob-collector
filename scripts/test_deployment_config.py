@@ -202,7 +202,7 @@ class NicoHelmTests(unittest.TestCase):
             "--set", "bmcCollector.redfish.insecureTls=false",
         ], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("--insecure-tls", result.stdout)
+        self.assertIn("- --insecure-tls=false", result.stdout)
 
     def test_optional_settings_render_as_top_level_toml(self):
         """Preserve independent overrides, defaults, and shared target configuration."""

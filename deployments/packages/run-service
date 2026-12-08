@@ -37,7 +37,7 @@ case "${1:-}" in
         set --
         case "${FLEETINT_BMC_INSECURE_TLS:-true}" in
             true) set -- "$@" --insecure-tls ;;
-            false) ;;
+            false) set -- "$@" --insecure-tls=false ;;
             *) echo 'FLEETINT_BMC_INSECURE_TLS must be true or false' >&2; exit 2 ;;
         esac
         case "${FLEETINT_DISABLE_LATENCY_PROBE:-false}" in
