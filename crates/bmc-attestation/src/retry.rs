@@ -10,7 +10,7 @@ pub const MAX_BACKEND_RETRIES: u32 = 5;
 
 /// HTTP statuses that may succeed on a later request.
 pub fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 408 | 425 | 429) || status >= 500
+    matches!(status, 408 | 425 | 429) || (500..=599).contains(&status)
 }
 
 /// Network failures from a backend HTTP request that may succeed when retried.
@@ -38,4 +38,19 @@ pub fn backend_retry_delay(retry: u32) -> Duration {
     BACKEND_RETRY_BASE
         .saturating_mul(multiplier)
         .min(BACKEND_RETRY_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_retryable_status;
+
+    #[test]
+    fn retryable_statuses_are_bounded_to_transient_http_codes() {
+        for status in [408, 425, 429, 500, 599] {
+            assert!(is_retryable_status(status), "status {status}");
+        }
+        for status in [400, 401, 403, 499, 600] {
+            assert!(!is_retryable_status(status), "status {status}");
+        }
+    }
 }

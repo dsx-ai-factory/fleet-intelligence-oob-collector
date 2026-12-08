@@ -856,7 +856,7 @@ async fn upload_attestation(
                 tracing::warn!(
                     retry = retries,
                     delay_seconds = delay.as_secs(),
-                    error = %error,
+                    error = %SanitizedErrorMessage::new(error.to_string()),
                     "transient Fleet Intelligence attestation upload failed; retrying"
                 );
                 tokio::time::sleep(delay).await;
@@ -1356,7 +1356,7 @@ async fn upload_inventory(
                     retry = retries,
                     delay_seconds = delay.as_secs(),
                     inventory_count = inventories.len(),
-                    error = %error,
+                    error = %SanitizedErrorMessage::new(error.to_string()),
                     "transient Fleet Intelligence inventory upload failed; retrying"
                 );
                 tokio::time::sleep(delay).await;
