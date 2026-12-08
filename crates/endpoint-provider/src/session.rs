@@ -32,7 +32,7 @@ impl Provider {
     pub(super) async fn session(
         &self,
         endpoint: &ManagedEndpoint,
-        valid_until: u64,
+        valid_until: Instant,
         rejected: Option<&str>,
     ) -> ApiResult<SessionGrant> {
         let mut state = endpoint.session.lock().await;
@@ -74,8 +74,7 @@ impl Provider {
                 self.delete_session(endpoint, previous.location, Some(previous.token))
                     .await;
             }
-            let session = self.create(endpoint).await.map_err(|status| {
-                state.login_rejected = status == StatusCode::UNAUTHORIZED;
+            let session = self.create(endpoint, &mut state).await.map_err(|status| {
                 tracing::warn!(endpoint_id = %endpoint.record.id, %status, "BMC session creation failed");
                 StatusCode::BAD_GATEWAY
             })?;
@@ -100,6 +99,14 @@ impl Provider {
         })
     }
 
+    pub(super) async fn retire_session(&self, endpoint: &ManagedEndpoint) {
+        let mut state = endpoint.session.lock().await;
+        if let Some(session) = state.cached.take() {
+            self.delete_session(endpoint, session.location, Some(session.token))
+                .await;
+        }
+    }
+
     async fn session_works(&self, session: &CachedSession) -> ApiResult<bool> {
         let response = self
             .hardware
@@ -121,7 +128,11 @@ impl Provider {
         }
     }
 
-    async fn create(&self, endpoint: &ManagedEndpoint) -> ApiResult<CachedSession> {
+    async fn create(
+        &self,
+        endpoint: &ManagedEndpoint,
+        state: &mut SessionState,
+    ) -> ApiResult<CachedSession> {
         let credentials = endpoint
             .credentials
             .as_ref()
@@ -149,6 +160,11 @@ impl Provider {
             .filter(|value| !value.is_empty() && value.to_str().is_ok())
             .cloned();
         let status = response.status();
+        // Authentication evidence is complete at the status line. Cleanup can
+        // stall or be cancelled and must never erase the rejected-account latch.
+        if status == StatusCode::UNAUTHORIZED {
+            state.login_rejected = true;
+        }
         if status != StatusCode::CREATED || token.is_none() || location.is_none() {
             if let Some(location) = location {
                 self.delete_session(endpoint, location, token).await;

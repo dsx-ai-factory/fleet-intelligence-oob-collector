@@ -71,4 +71,4 @@ paths:
         '404': {description: Unknown endpoint}
         '502': {description: BMC session creation failed}
         '503': {description: Snapshot expired or endpoint retired; credentials unavailable or login in cooldown}
-        '504': {description: Token request exceeded its 20-second deadline}
+        '504': {description: Waiting for a session exceeded the 20-second deadline; an in-flight login continues}

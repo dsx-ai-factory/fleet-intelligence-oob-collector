@@ -24,6 +24,9 @@ struct Device {
     release_login: tokio::sync::Notify,
     validation_status: AtomicU16,
     validations: AtomicUsize,
+    pause_cleanup: AtomicBool,
+    cleanup_started: tokio::sync::Notify,
+    release_cleanup: tokio::sync::Notify,
 }
 
 struct Fixture {
@@ -91,6 +94,10 @@ impl Fixture {
                     let device = delete.clone();
                     async move {
                         device.deletes.fetch_add(1, Ordering::SeqCst);
+                        device.cleanup_started.notify_one();
+                        if device.pause_cleanup.load(Ordering::SeqCst) {
+                            device.release_cleanup.notified().await;
+                        }
                         StatusCode::NO_CONTENT
                     }
                 }),
@@ -113,7 +120,7 @@ impl Fixture {
         let bmc = tokio::spawn(async move { axum::serve(listener, hardware).await.unwrap() });
         let provider = Arc::new(Provider {
             registry: RwLock::new(Registry {
-                valid_until: 0,
+                valid_until: now(),
                 endpoints: BTreeMap::new(),
             }),
             hardware: reqwest::Client::builder()
@@ -272,7 +279,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
     assert_eq!(
         fixture
             .provider
-            .session(&old, now() + 120, None)
+            .session(&old, now() + SNAPSHOT_TTL, None)
             .await
             .err(),
         Some(StatusCode::SERVICE_UNAVAILABLE)
@@ -287,6 +294,13 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
         .await
         .unwrap();
     assert!(!old.active.load(Ordering::Acquire));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.device.deletes.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -344,7 +358,7 @@ async fn refresh_failure_preserves_snapshot_without_extending_expiry() {
     let deadline = fixture.provider.registry.read().await.valid_until;
     assert!(fixture.provider.refresh(&Failed, None).await.is_err());
     assert_eq!(fixture.provider.registry.read().await.valid_until, deadline);
-    fixture.provider.registry.write().await.valid_until = 0;
+    fixture.provider.registry.write().await.valid_until = now();
     assert_eq!(
         fixture
             .client
@@ -495,26 +509,46 @@ async fn disabled_server_does_no_discovery_and_shutdown_cancels_initial_discover
 }
 
 #[tokio::test]
-async fn cancelled_waiter_does_not_cancel_login_or_leak_a_session() {
-    let fixture = Fixture::new().await;
-    fixture.device.pause_login.store(true, Ordering::SeqCst);
-    let provider = fixture.provider.clone();
-    let caller = tokio::spawn(async move {
-        get_session(
-            State(provider),
-            Path(MAC.into()),
-            Json(SessionRequest::default()),
-        )
-        .await
-    });
-    fixture.device.login_started.notified().await;
-    caller.abort();
-    let _ = caller.await;
-    fixture.device.pause_login.store(false, Ordering::SeqCst);
-    fixture.device.release_login.notify_one();
-    assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
-    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
+async fn cancelled_waiter_finishes_login_across_metadata_refresh_or_retirement() {
+    for retire in [false, true] {
+        let fixture = Fixture::new().await;
+        fixture.device.pause_login.store(true, Ordering::SeqCst);
+        let provider = fixture.provider.clone();
+        let caller = tokio::spawn(async move {
+            get_session(
+                State(provider),
+                Path(MAC.into()),
+                Json(SessionRequest::default()),
+            )
+            .await
+        });
+        fixture.device.login_started.notified().await;
+        caller.abort();
+        let _ = caller.await;
+        let mut endpoints = fixture.endpoints().await;
+        endpoints[0].labels.insert("rack".into(), "updated".into());
+        let endpoints = if retire { Vec::new() } else { endpoints };
+        fixture
+            .provider
+            .accept(endpoints.into(), Some(&credentials("fixture-password")))
+            .await
+            .unwrap();
+        fixture.device.pause_login.store(false, Ordering::SeqCst);
+        fixture.device.release_login.notify_one();
+        if retire {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while fixture.device.deletes.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
+            assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]
@@ -569,4 +603,33 @@ async fn rejected_tokens_are_checked_before_replacing_and_permission_failures_do
             .status(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn caller_cancellation_during_refused_session_cleanup_preserves_login_rejection() {
+    let fixture = Fixture::new().await;
+    fixture.device.status.store(401, Ordering::SeqCst);
+    fixture.device.pause_cleanup.store(true, Ordering::SeqCst);
+    let provider = fixture.provider.clone();
+    let caller = tokio::spawn(async move {
+        get_session(
+            State(provider),
+            Path(MAC.into()),
+            Json(SessionRequest::default()),
+        )
+        .await
+    });
+    fixture.device.cleanup_started.notified().await;
+    caller.abort();
+    let _ = caller.await;
+    fixture.device.pause_cleanup.store(false, Ordering::SeqCst);
+    fixture.device.release_cleanup.notify_one();
+    let endpoint = fixture.provider.registry.read().await.endpoints[MAC].clone();
+    endpoint.session.lock().await.clear_backoff();
+    fixture.device.status.store(201, Ordering::SeqCst);
+    assert_eq!(
+        fixture.token(json!({})).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
 }

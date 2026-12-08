@@ -115,18 +115,22 @@ impl SourceConfig {
             .collect()
     }
 
-    /// Discover endpoints after applying the same label validation used by
-    /// static NICo rendering. Invalid records are skipped independently.
+    /// Discover endpoints after normalizing placement and validating labels
+    /// independently. Invalid records are skipped without hiding healthy peers.
     pub async fn discover_for_health(&self) -> Result<Vec<Endpoint>, Box<dyn Error>> {
         let mut valid = Vec::new();
-        for endpoint in self.discover().await? {
+        let endpoints = self
+            .source
+            .discover()
+            .await
+            .map_err(|error| error as Box<dyn Error>)?;
+        for endpoint in endpoints.iter() {
             // Validate effective labels without changing the discovery wire fields.
-            match self
-                .settings
-                .defaults
-                .health_endpoint(&endpoint, "endpoint")
-            {
-                Ok(_) => valid.push(endpoint),
+            match self.settings.defaults.health_endpoint(endpoint, "endpoint") {
+                Ok(mut normalized) => {
+                    normalized.labels = endpoint.labels.clone();
+                    valid.push(normalized);
+                }
                 Err(error) => {
                     tracing::warn!(bmc_mac = %endpoint.mac, %error, "skipping invalid health endpoint");
                 }
@@ -315,8 +319,8 @@ pub async fn load_source_config(path: &str) -> Result<SourceConfig, Box<dyn Erro
     parse_config_parts(&contents, path)?.into_source()
 }
 
-/// Load the endpoint server source, allowing an explicitly empty static listing.
-/// Collector and diagnostic loaders retain their existing nonempty validation.
+/// Load the source for HTTP serving and collection alongside it, allowing an
+/// explicitly empty static listing. Other loaders retain nonempty validation.
 pub async fn load_provider_source_config(path: &str) -> Result<SourceConfig, Box<dyn Error>> {
     let contents = tokio::fs::read_to_string(path).await?;
     let parsed = parse_config_parts(&contents, path)?;
@@ -336,7 +340,7 @@ pub async fn load_provider_collection_config(
     path: &str,
 ) -> Result<CollectorConfig, Box<dyn Error>> {
     let selected = load_provider_source_config(path).await?;
-    let endpoints = selected.discover().await?;
+    let endpoints = selected.discover_for_health().await?;
     let credentials = match selected.settings.credentials_file() {
         Some(path) => Some(
             CredentialStore::load_async(path)
@@ -350,8 +354,8 @@ pub async fn load_provider_collection_config(
     let mut targets = Vec::new();
     for endpoint in endpoints {
         if endpoint.port == Some(0)
-            || !macs.insert(endpoint.mac)
-            || !addresses.insert((endpoint.ip, endpoint.port.unwrap_or(443)))
+            || macs.contains(&endpoint.mac)
+            || addresses.contains(&(endpoint.ip, endpoint.port.unwrap_or(443)))
         {
             tracing::warn!(bmc_mac = %endpoint.mac, "skipping invalid or duplicate collection endpoint");
             continue;
@@ -361,7 +365,11 @@ pub async fn load_provider_collection_config(
             credentials.as_ref(),
             &selected.settings.defaults,
         ) {
-            Ok(resolved) => targets.extend(resolved),
+            Ok(resolved) => {
+                macs.insert(endpoint.mac);
+                addresses.insert((endpoint.ip, endpoint.port.unwrap_or(443)));
+                targets.extend(resolved);
+            }
             Err(error) => {
                 tracing::warn!(bmc_mac = %endpoint.mac, %error, "skipping unavailable collection endpoint")
             }
@@ -729,6 +737,56 @@ mod tests {
 
     fn parse_static_config(contents: &str, path: &str) -> Result<StaticConfig, Box<dyn Error>> {
         parse_static_parts(contents, path)?.into_static()
+    }
+
+    #[tokio::test]
+    async fn health_collection_skips_bad_names_and_reserves_duplicate_keys_only_after_resolution() {
+        let path = write_test_config(
+            "health-invalid-records",
+            r#"
+            [[targets]]
+            ip = "192.0.2.1"
+            mac = "00:11:22:33:44:55"
+            credentials_profile = "bmc"
+            [[targets]]
+            ip = "192.0.2.1"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "bmc"
+            [[targets]]
+            ip = "192.0.2.2"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "missing"
+            [[targets]]
+            ip = "192.0.2.3"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "bmc"
+            [[targets]]
+            ip = "192.0.2.2"
+            mac = "00:11:22:33:44:77"
+            credentials_profile = "bmc"
+            [[targets]]
+            ip = "192.0.2.4"
+            mac = "00:11:22:33:44:88"
+            credentials_profile = "bmc"
+            name = " "
+        "#,
+        );
+        let _cleanup = TestFileCleanup(path.clone());
+        let selected = load_provider_source_config(path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(selected.discover_for_health().await.unwrap().len(), 5);
+        let config = load_provider_collection_config(path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            config
+                .targets
+                .iter()
+                .map(|target| target.ip.to_string())
+                .collect::<Vec<_>>(),
+            ["192.0.2.1", "192.0.2.3", "192.0.2.2"]
+        );
     }
 
     #[test]

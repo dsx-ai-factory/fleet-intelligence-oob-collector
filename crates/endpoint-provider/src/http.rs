@@ -14,7 +14,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -26,7 +26,7 @@ use tokio::sync::{Mutex, RwLock};
 use wire::{Endpoint, SessionGrant, SessionRequest, Snapshot};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-const SNAPSHOT_TTL: u64 = 120;
+const SNAPSHOT_TTL: Duration = Duration::from_secs(120);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Select whether and where the endpoint API listens.
@@ -63,12 +63,12 @@ pub(crate) struct ManagedEndpoint {
     pub(crate) record: Endpoint,
     pub(crate) endpoint: crate::Endpoint,
     pub(crate) credentials: Option<BasicAuthCredentials>,
-    pub(crate) active: AtomicBool,
+    pub(crate) active: Arc<AtomicBool>,
     pub(crate) session: Arc<Mutex<session::SessionState>>,
 }
 
 struct Registry {
-    valid_until: u64,
+    valid_until: Instant,
     endpoints: BTreeMap<String, Arc<ManagedEndpoint>>,
 }
 
@@ -86,18 +86,15 @@ fn same_credentials(a: Option<&BasicAuthCredentials>, b: Option<&BasicAuthCreden
     }
 }
 
-pub(crate) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+pub(crate) fn now() -> Instant {
+    Instant::now()
 }
 
 pub(crate) type ApiResult<T> = Result<T, StatusCode>;
 
 impl Provider {
     async fn refresh(
-        &self,
+        self: &Arc<Self>,
         source: &dyn EndpointSource,
         path: Option<&std::path::Path>,
     ) -> Result<(), EndpointSourceError> {
@@ -110,7 +107,7 @@ impl Provider {
     }
 
     async fn accept(
-        &self,
+        self: &Arc<Self>,
         snapshot: EndpointSnapshot,
         credentials: Option<&CredentialStore>,
     ) -> Result<(), EndpointSourceError> {
@@ -121,7 +118,7 @@ impl Provider {
             let record = Endpoint::from(endpoint);
             if endpoint.port == Some(0)
                 || endpoints.contains_key(&record.id)
-                || !addresses.insert((endpoint.ip, record.port))
+                || addresses.contains(&(endpoint.ip, record.port))
             {
                 tracing::warn!(endpoint_id = %record.id, "skipping invalid or duplicate endpoint");
                 continue;
@@ -142,17 +139,28 @@ impl Provider {
                     record: record.clone(),
                     endpoint: endpoint.clone(),
                     credentials: resolved,
-                    active: AtomicBool::new(true),
+                    active: binding
+                        .map(|previous| previous.active.clone())
+                        .unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
                     session: binding
                         .map(|previous| previous.session.clone())
                         .unwrap_or_default(),
                 })
             });
+            addresses.insert((record.ip, record.port));
             endpoints.insert(record.id, endpoint);
         }
         for (id, old) in &registry.endpoints {
-            if !endpoints.get(id).is_some_and(|new| Arc::ptr_eq(old, new)) {
+            if !endpoints
+                .get(id)
+                .is_some_and(|new| Arc::ptr_eq(&old.session, &new.session))
+            {
                 old.active.store(false, Ordering::Release);
+                let provider = self.clone();
+                let old = old.clone();
+                tokio::spawn(async move {
+                    provider.retire_session(&old).await;
+                });
             }
         }
         registry.endpoints = endpoints;
@@ -256,7 +264,7 @@ pub async fn serve(
         .build()?;
     let provider = Arc::new(Provider {
         registry: RwLock::new(Registry {
-            valid_until: 0,
+            valid_until: now(),
             endpoints: BTreeMap::new(),
         }),
         hardware,
