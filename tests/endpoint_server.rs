@@ -46,7 +46,7 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         let entries = format!(
             "[[targets]]\nkind = 'compute'\nname = 'fixture-node'\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '001122334455'\ncredentials_profile = 'fixture'\nlabels = {{rack = 'fixture-rack'}}\n[[targets]]\nip = '192.0.2.11'\nmac = '001122334466'\ncredentials_profile = 'missing'\n[[targets]]\nip = '192.0.2.12'\nmac = '001122334477'\nlabels = {{'rack-id' = 'invalid'}}\n[[targets]]\nip = '192.0.2.13'\nmac = '001122334488'\nname = ' ' \n"
         );
-        std::fs::write(&config, format!("compute_zone = 'fixture-zone'\nnode_group = 'fixture-group'\n[credentials]\nfile = 'credentials.json'\n{entries}")).unwrap();
+        std::fs::write(&config, format!("compute_zone = 'fixture-zone'\nnode_group = 'fixture-group'\nlabels = {{site = 'shared-site'}}\n[credentials]\nfile = 'credentials.json'\n{entries}")).unwrap();
         std::fs::write(
             &credentials,
             r#"{"profiles":{"fixture":{"username":"fixture-user","password":"fixture-password"}}}"#,
@@ -140,6 +140,11 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         assert_eq!(endpoint["compute_zone"], "fixture-zone");
         assert_eq!(endpoint["node_group"], "fixture-group");
         assert_eq!(endpoint["labels"]["rack"], "fixture-rack");
+        assert_eq!(endpoint["labels"]["site"], "shared-site");
+        assert_eq!(endpoint["labels"]["machine_name"], "fixture-node");
+        assert_eq!(endpoint["labels"]["compute_zone"], "fixture-zone");
+        assert_eq!(endpoint["labels"]["node_group"], "fixture-group");
+        assert_eq!(endpoint["labels"]["oob"], "true");
         let status = Command::new("kill")
             .args([signal, &child.id().unwrap().to_string()])
             .status()

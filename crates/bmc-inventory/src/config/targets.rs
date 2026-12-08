@@ -125,12 +125,8 @@ impl SourceConfig {
             .await
             .map_err(|error| error as Box<dyn Error>)?;
         for endpoint in endpoints.iter() {
-            // Validate effective labels without changing the discovery wire fields.
             match self.settings.defaults.health_endpoint(endpoint, "endpoint") {
-                Ok(mut normalized) => {
-                    normalized.labels = endpoint.labels.clone();
-                    valid.push(normalized);
-                }
+                Ok(normalized) => valid.push(normalized),
                 Err(error) => {
                     tracing::warn!(bmc_mac = %endpoint.mac, %error, "skipping invalid health endpoint");
                 }
@@ -340,7 +336,13 @@ pub async fn load_provider_collection_config(
     path: &str,
 ) -> Result<CollectorConfig, Box<dyn Error>> {
     let selected = load_provider_source_config(path).await?;
-    let endpoints = selected.discover_for_health().await?;
+    // Resolve raw records independently; served records already contain generated
+    // labels and must not pass through user-label validation a second time.
+    let endpoints = selected
+        .source
+        .discover()
+        .await
+        .map_err(|error| error as Box<dyn Error>)?;
     let credentials = match selected.settings.credentials_file() {
         Some(path) => Some(
             CredentialStore::load_async(path)
@@ -352,7 +354,7 @@ pub async fn load_provider_collection_config(
     let mut macs = HashSet::new();
     let mut addresses = HashSet::new();
     let mut targets = Vec::new();
-    for endpoint in endpoints {
+    for endpoint in endpoints.iter() {
         if endpoint.port == Some(0)
             || macs.contains(&endpoint.mac)
             || addresses.contains(&(endpoint.ip, endpoint.port.unwrap_or(443)))
@@ -361,7 +363,7 @@ pub async fn load_provider_collection_config(
             continue;
         }
         match resolve_endpoints(
-            std::slice::from_ref(&endpoint),
+            std::slice::from_ref(endpoint),
             credentials.as_ref(),
             &selected.settings.defaults,
         ) {
@@ -737,6 +739,61 @@ mod tests {
 
     fn parse_static_config(contents: &str, path: &str) -> Result<StaticConfig, Box<dyn Error>> {
         parse_static_parts(contents, path)?.into_static()
+    }
+
+    #[tokio::test]
+    async fn served_labels_match_static_nico_rendering_with_defaults_and_target_overrides() {
+        let path = write_test_config(
+            "health-label-parity",
+            r#"
+            compute_zone = "zone-default"
+            node_group = "group-default"
+            labels = { site = "shared", owner = "default-owner" }
+            [[targets]]
+            name = "node-01"
+            ip = "192.0.2.1"
+            mac = "00:11:22:33:44:55"
+            credentials_profile = "bmc"
+            labels = { owner = "target-owner", rack = "rack-1" }
+            [[targets]]
+            kind = "nvswitch"
+            name = "switch-01"
+            compute_zone = "zone-override"
+            ip = "192.0.2.2"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "bmc"
+        "#,
+        );
+        let _cleanup = TestFileCleanup(path.clone());
+        let selected = load_provider_source_config(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let served = selected.discover_for_health().await.unwrap();
+        let collection = load_provider_collection_config(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let rendered = super::super::render_nico_config(
+            &collection,
+            &super::super::NicoConfigOptions::default(),
+        )
+        .unwrap();
+        let rendered: toml::Value = toml::from_str(&rendered).unwrap();
+        let static_targets = rendered["endpoint_sources"]["static_bmc_endpoints"]
+            .as_array()
+            .unwrap();
+        assert_eq!(served.len(), static_targets.len());
+        for (served, static_target) in served.iter().zip(static_targets) {
+            let labels: BTreeMap<String, String> =
+                static_target["labels"].clone().try_into().unwrap();
+            assert_eq!(served.labels, labels);
+        }
+        assert_eq!(served[0].labels["machine_name"], "node-01");
+        assert_eq!(served[0].labels["compute_zone"], "zone-default");
+        assert_eq!(served[0].labels["node_group"], "group-default");
+        assert_eq!(served[0].labels["oob"], "true");
+        assert_eq!(served[0].labels["site"], "shared");
+        assert_eq!(served[0].labels["owner"], "target-owner");
+        assert_eq!(served[1].labels["compute_zone"], "zone-override");
     }
 
     #[tokio::test]

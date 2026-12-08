@@ -13,14 +13,13 @@ use super::wire::SessionGrant;
 
 const SESSIONS: &str = "/redfish/v1/SessionService/Sessions";
 const BACKOFF: Duration = Duration::from_secs(60);
+const LOGIN_REJECTED_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 pub(super) struct SessionState {
     cached: Option<CachedSession>,
     retry_after: Option<Instant>,
     last_replacement: Option<Instant>,
-    // Preserved across refreshes until the account or address changes.
-    login_rejected: bool,
 }
 
 struct CachedSession {
@@ -39,7 +38,7 @@ impl Provider {
         if !endpoint.active.load(Ordering::Acquire)
             || valid_until <= now()
             || endpoint.credentials.is_none()
-            || state.login_rejected
+            || !endpoint.credentials_available
             || state
                 .retry_after
                 .is_some_and(|deadline| deadline > Instant::now())
@@ -50,7 +49,7 @@ impl Provider {
             rejected.is_some_and(|token| token.as_bytes() == session.token.as_bytes())
         });
         // A resource permission failure does not prove the shared session is
-        // invalid. Only a SessionService 401 authorizes destructive replacement.
+        // invalid. Check the session resource rather than the often-public service.
         let replacing = if replacing {
             let cached = state.cached.as_ref().ok_or(StatusCode::BAD_GATEWAY)?;
             !self.session_works(cached).await?
@@ -110,12 +109,7 @@ impl Provider {
     async fn session_works(&self, session: &CachedSession) -> ApiResult<bool> {
         let response = self
             .hardware
-            .get(
-                session
-                    .location
-                    .join("/redfish/v1/SessionService")
-                    .map_err(|_| StatusCode::BAD_GATEWAY)?,
-            )
+            .get(session.location.clone())
             .header("X-Auth-Token", session.token.clone())
             .header("Cache-Control", "no-cache, no-store")
             .send()
@@ -123,7 +117,7 @@ impl Provider {
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         match response.status() {
             status if status.is_success() => Ok(true),
-            StatusCode::UNAUTHORIZED => Ok(false),
+            StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::GONE => Ok(false),
             _ => Err(StatusCode::BAD_GATEWAY),
         }
     }
@@ -160,10 +154,10 @@ impl Provider {
             .filter(|value| !value.is_empty() && value.to_str().is_ok())
             .cloned();
         let status = response.status();
-        // Authentication evidence is complete at the status line. Cleanup can
-        // stall or be cancelled and must never erase the rejected-account latch.
+        // Record the rejection before cleanup I/O, but allow delayed password
+        // rotation at the BMC to recover without another file edit or restart.
         if status == StatusCode::UNAUTHORIZED {
-            state.login_rejected = true;
+            state.retry_after = Some(Instant::now() + LOGIN_REJECTED_BACKOFF);
         }
         if status != StatusCode::CREATED || token.is_none() || location.is_none() {
             if let Some(location) = location {
@@ -219,7 +213,12 @@ fn session_location(origin: &Url, value: &str) -> Option<Url> {
 
 #[cfg(test)]
 impl SessionState {
-    pub(super) fn clear_backoff(&mut self) {
-        self.retry_after = None;
+    pub(super) fn expire_backoff(&mut self) -> Duration {
+        let remaining = self
+            .retry_after
+            .expect("backoff is set")
+            .saturating_duration_since(Instant::now());
+        self.retry_after = Some(Instant::now());
+        remaining
     }
 }

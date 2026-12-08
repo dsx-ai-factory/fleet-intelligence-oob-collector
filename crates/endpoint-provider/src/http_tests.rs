@@ -103,7 +103,7 @@ impl Fixture {
                 }),
             );
         let hardware = hardware.route(
-            "/redfish/v1/SessionService",
+            "/redfish/v1/SessionService/Sessions/1",
             get(move |headers: HeaderMap| {
                 let device = validate.clone();
                 async move {
@@ -114,6 +114,12 @@ impl Fixture {
                     StatusCode::from_u16(if status == 0 { 401 } else { status }).unwrap()
                 }
             }),
+        );
+        // Some BMCs expose SessionService without authentication. This must not
+        // make a rejected session appear valid.
+        let hardware = hardware.route(
+            "/redfish/v1/SessionService",
+            get(|| async { StatusCode::OK }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -193,12 +199,14 @@ fn socket_path() -> PathBuf {
     ))
 }
 fn credentials(password: &str) -> CredentialStore {
-    let path = socket_path().with_extension("json");
-    std::fs::write(
-        &path,
-        json!({"profiles":{"fixture":{"username":"fixture-user","password":password}}}).to_string(),
+    credential_store(
+        json!({"profiles":{"fixture":{"username":"fixture-user","password":password}}}),
     )
-    .unwrap();
+}
+
+fn credential_store(body: Value) -> CredentialStore {
+    let path = socket_path().with_extension("json");
+    std::fs::write(&path, body.to_string()).unwrap();
     let result = CredentialStore::load(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     result
@@ -411,7 +419,7 @@ async fn trailing_slash_session_location_is_accepted() {
 }
 
 #[tokio::test]
-async fn rejected_login_latches_but_permission_errors_only_back_off() {
+async fn failed_logins_recover_after_bounded_backoff_without_another_file_edit() {
     for status in [401, 403, 503] {
         let fixture = Fixture::new().await;
         fixture.device.status.store(status, Ordering::SeqCst);
@@ -433,24 +441,15 @@ async fn rejected_login_latches_but_permission_errors_only_back_off() {
             .await
             .unwrap();
         let endpoint = fixture.provider.registry.read().await.endpoints[MAC].clone();
-        endpoint.session.lock().await.clear_backoff();
-        fixture.device.status.store(0, Ordering::SeqCst);
-        assert_eq!(
-            fixture.token(json!({})).await.status(),
-            if status == 401 {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::OK
-            }
-        );
+        let remaining = endpoint.session.lock().await.expire_backoff();
         if status == 401 {
-            fixture
-                .provider
-                .accept(endpoints.into(), Some(&credentials("rotated-password")))
-                .await
-                .unwrap();
-            assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
+            assert!(remaining > Duration::from_secs(14 * 60));
+            assert!(remaining <= Duration::from_secs(15 * 60));
+        } else {
+            assert!(remaining <= Duration::from_secs(60));
         }
+        fixture.device.status.store(0, Ordering::SeqCst);
+        assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
         assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
     }
 }
@@ -625,11 +624,70 @@ async fn caller_cancellation_during_refused_session_cleanup_preserves_login_reje
     fixture.device.pause_cleanup.store(false, Ordering::SeqCst);
     fixture.device.release_cleanup.notify_one();
     let endpoint = fixture.provider.registry.read().await.endpoints[MAC].clone();
-    endpoint.session.lock().await.clear_backoff();
     fixture.device.status.store(201, Ordering::SeqCst);
     assert_eq!(
         fixture.token(json!({})).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
+    let remaining = endpoint.session.lock().await.expire_backoff();
+    assert!(remaining > Duration::from_secs(14 * 60));
+    assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn missing_profile_disables_grants_without_revoking_the_existing_session() {
+    let fixture = Fixture::new().await;
+    fixture.token(json!({})).await.error_for_status().unwrap();
+    let endpoints = fixture.endpoints().await;
+    let old = fixture.provider.registry.read().await.endpoints[MAC].clone();
+    fixture
+        .provider
+        .accept(endpoints.clone().into(), Some(&credential_store(json!({}))))
+        .await
+        .unwrap();
+    let unavailable = fixture.provider.registry.read().await.endpoints[MAC].clone();
+    assert!(Arc::ptr_eq(&old.session, &unavailable.session));
+    assert!(old.active.load(Ordering::Acquire));
+    assert_eq!(
+        fixture.token(json!({})).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
+    fixture
+        .provider
+        .accept(endpoints.into(), Some(&credentials("fixture-password")))
+        .await
+        .unwrap();
+    let response = fixture
+        .token(json!({}))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(response["token"], "fixture-token-1");
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn expired_session_resource_is_replaced_even_when_session_service_is_public() {
+    for status in [401, 404, 410] {
+        let fixture = Fixture::new().await;
+        fixture.token(json!({})).await.error_for_status().unwrap();
+        fixture
+            .device
+            .validation_status
+            .store(status, Ordering::SeqCst);
+        let response = fixture
+            .token(json!({"rejected_token":"fixture-token-1"}))
+            .await;
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["token"],
+            "fixture-token-2"
+        );
+        assert_eq!(fixture.device.validations.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
+    }
 }

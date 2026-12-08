@@ -62,7 +62,10 @@ impl Default for Config {
 pub(crate) struct ManagedEndpoint {
     pub(crate) record: Endpoint,
     pub(crate) endpoint: crate::Endpoint,
-    pub(crate) credentials: Option<BasicAuthCredentials>,
+    pub(crate) credentials: Option<Arc<BasicAuthCredentials>>,
+    // Keep the last resolved account for binding identity, but disable grants
+    // while its profile cannot be resolved from the current credential file.
+    pub(crate) credentials_available: bool,
     pub(crate) active: Arc<AtomicBool>,
     pub(crate) session: Arc<Mutex<session::SessionState>>,
 }
@@ -127,18 +130,32 @@ impl Provider {
                 store.resolve(endpoint.mac, endpoint.credentials_profile.as_deref())
                     .map_err(|error| tracing::warn!(endpoint_id = %record.id, %error, "BMC credentials unavailable"))
                     .ok()
+            }).map(Arc::new);
+            let previous_binding = registry.endpoints.get(&record.id).filter(|previous| {
+                previous.record.ip == record.ip && previous.record.port == record.port
             });
-            let binding = registry.endpoints.get(&record.id).filter(|previous| {
-                previous.record.ip == record.ip
-                    && previous.record.port == record.port
-                    && same_credentials(previous.credentials.as_ref(), resolved.as_ref())
+            let credentials_available = resolved.is_some();
+            // A transient lookup failure must not revoke a known BMC session.
+            // Recovery compares the next resolved account to this last valid one.
+            let resolved = resolved.or_else(|| {
+                previous_binding
+                    .filter(|previous| {
+                        previous.endpoint.credentials_profile == endpoint.credentials_profile
+                    })
+                    .and_then(|previous| previous.credentials.clone())
             });
-            let previous = binding.filter(|previous| previous.record == record);
+            let binding = previous_binding.filter(|previous| {
+                same_credentials(previous.credentials.as_deref(), resolved.as_deref())
+            });
+            let previous = binding.filter(|previous| {
+                previous.record == record && previous.credentials_available == credentials_available
+            });
             let endpoint = previous.cloned().unwrap_or_else(|| {
                 Arc::new(ManagedEndpoint {
                     record: record.clone(),
                     endpoint: endpoint.clone(),
                     credentials: resolved,
+                    credentials_available,
                     active: binding
                         .map(|previous| previous.active.clone())
                         .unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
