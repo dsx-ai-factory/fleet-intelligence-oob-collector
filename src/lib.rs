@@ -46,8 +46,7 @@ use futures::stream::{self, Stream, StreamExt};
 use tokio::sync::watch;
 
 use backend::{
-    BackendEndpoints, BackendSession, is_auth_failure, is_retryable_error,
-    required_backend_option,
+    BackendEndpoints, BackendSession, is_auth_failure, is_retryable_error, required_backend_option,
 };
 
 pub const DEFAULT_REDFISH_TIMEOUT_SECONDS: u64 = 30;
@@ -203,11 +202,50 @@ impl Shutdown {
     }
 }
 
+async fn wait_for_backend_retry(delay: Duration, shutdown: &Shutdown) -> bool {
+    if shutdown.is_requested() {
+        return false;
+    }
+    let mut shutdown = shutdown.clone();
+    tokio::select! {
+        biased;
+        () = shutdown.wait() => false,
+        () = tokio::time::sleep(delay) => true,
+    }
+}
+
 /// HTTP status is a numeric field; never infer it from an error body or print that body here.
 fn backend_http_status(error: &(dyn Error + 'static)) -> Option<u16> {
     error
         .downcast_ref::<backend_client::BackendHttpError>()
         .map(|error| error.status())
+        .or_else(|| {
+            error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                .map(|status| status.as_u16())
+        })
+}
+
+fn backend_error_kind(error: &(dyn Error + 'static)) -> &'static str {
+    if error
+        .downcast_ref::<backend_client::BackendHttpError>()
+        .is_some()
+    {
+        return "http";
+    }
+    if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+        return if error.status().is_some() {
+            "http"
+        } else if error.is_timeout() {
+            "timeout"
+        } else if error.is_connect() {
+            "connection"
+        } else {
+            "transport"
+        };
+    }
+    "other"
 }
 
 async fn shutdown_signal() -> io::Result<()> {
@@ -685,9 +723,14 @@ async fn upload_attestation_batches(
             break;
         }
         let node_count = batch.results_by_bmc_mac.len();
-        let mut result = upload_attestation(endpoints, session.jwt(), &batch, timeout).await;
+        let mut result =
+            upload_attestation(endpoints, session.jwt(), &batch, timeout, shutdown).await;
+        if shutdown.is_requested() {
+            break;
+        }
         if let Err(err) = &result
             && is_auth_failure(err.as_ref())
+            && !shutdown.is_requested()
         {
             tracing::info!(
                 phase = "attestation",
@@ -698,8 +741,17 @@ async fn upload_attestation_batches(
                 batch_count,
                 "backend JWT rejected on attestation upload; enrolling again before retry"
             );
+            if shutdown.is_requested() {
+                break;
+            }
             session.reenroll().await?;
-            result = upload_attestation(endpoints, session.jwt(), &batch, timeout).await;
+            if shutdown.is_requested() {
+                break;
+            }
+            result = upload_attestation(endpoints, session.jwt(), &batch, timeout, shutdown).await;
+            if shutdown.is_requested() {
+                break;
+            }
         }
 
         match result {
@@ -829,6 +881,7 @@ async fn upload_attestation(
     jwt: &str,
     batch: &BatchAttestation,
     timeout: std::time::Duration,
+    shutdown: &Shutdown,
 ) -> Result<BatchUploadOutcome, Box<dyn Error>> {
     let mut retries = 0;
     loop {
@@ -856,10 +909,13 @@ async fn upload_attestation(
                 tracing::warn!(
                     retry = retries,
                     delay_seconds = delay.as_secs(),
-                    error = %SanitizedErrorMessage::new(error.to_string()),
+                    http_status = backend_http_status(error.as_ref()),
+                    error_kind = backend_error_kind(error.as_ref()),
                     "transient Fleet Intelligence attestation upload failed; retrying"
                 );
-                tokio::time::sleep(delay).await;
+                if !wait_for_backend_retry(delay, shutdown).await {
+                    return Err("shutdown requested during attestation upload retry".into());
+                }
             }
             Err(error) => return Err(error),
         }
@@ -905,6 +961,7 @@ async fn collect_and_upload_inventory(
         );
     let channel_capacity = target_concurrency.saturating_mul(2).max(1);
     let (tx, mut rx) = tokio::sync::mpsc::channel(channel_capacity);
+    let upload_shutdown = shutdown.clone();
     // JoinSet aborts the producer if an upload error exits this scope early.
     let mut producer = tokio::task::JoinSet::new();
     producer.spawn(async move {
@@ -925,7 +982,7 @@ async fn collect_and_upload_inventory(
         summary.add(summarize_inventory_collection(&batch));
         let exportable_count = batch.len();
         let (uploaded, upload_result) =
-            upload_inventory_batch(&mut backend_sink, session, batch).await?;
+            upload_inventory_batch(&mut backend_sink, session, batch, &upload_shutdown).await?;
         match upload_result {
             Ok(outcome) => {
                 for (index, inventory) in uploaded.iter().enumerate() {
@@ -1339,6 +1396,7 @@ fn stamp_enrolled_at(inventories: &mut [NodeInventory], enrolled_at: &str) {
 async fn upload_inventory(
     sink: &InventoryBackendSink,
     inventories: &[NodeInventory],
+    shutdown: &Shutdown,
 ) -> Result<BackendBatchOutcome, UploadError> {
     let mut retries = 0;
     loop {
@@ -1347,19 +1405,22 @@ async fn upload_inventory(
             Err(error) if is_auth_failure(error.as_ref()) => {
                 return Err(UploadError::AuthFailure(error.to_string()));
             }
-            Err(error)
-                if is_retryable_error(error.as_ref()) && retries < MAX_BACKEND_RETRIES =>
-            {
+            Err(error) if is_retryable_error(error.as_ref()) && retries < MAX_BACKEND_RETRIES => {
                 retries += 1;
                 let delay = backend_retry_delay(retries);
                 tracing::warn!(
                     retry = retries,
                     delay_seconds = delay.as_secs(),
                     inventory_count = inventories.len(),
-                    error = %SanitizedErrorMessage::new(error.to_string()),
+                    http_status = backend_http_status(error.as_ref()),
+                    error_kind = backend_error_kind(error.as_ref()),
                     "transient Fleet Intelligence inventory upload failed; retrying"
                 );
-                tokio::time::sleep(delay).await;
+                if !wait_for_backend_retry(delay, shutdown).await {
+                    return Err(UploadError::Other(
+                        "shutdown requested during inventory upload retry".to_string(),
+                    ));
+                }
             }
             Err(error) => return Err(UploadError::Other(error.to_string())),
         }
@@ -1394,10 +1455,11 @@ async fn upload_inventory_batch(
     sink: &mut InventoryBackendSink,
     session: &mut BackendSession,
     mut inventories: Vec<NodeInventory>,
+    shutdown: &Shutdown,
 ) -> Result<(Vec<NodeInventory>, Result<BackendBatchOutcome, UploadError>), Box<dyn Error>> {
     stamp_enrolled_at(&mut inventories, session.enrolled_at());
-    let mut result = upload_inventory(sink, &inventories).await;
-    if matches!(&result, Err(UploadError::AuthFailure(_))) {
+    let mut result = upload_inventory(sink, &inventories, shutdown).await;
+    if matches!(&result, Err(UploadError::AuthFailure(_))) && !shutdown.is_requested() {
         tracing::info!(
             phase = "inventory",
             operation = "enrollment",
@@ -1405,10 +1467,13 @@ async fn upload_inventory_batch(
             http_status = 401u16,
             "backend JWT rejected; enrolling again before retry"
         );
+        if shutdown.is_requested() {
+            return Ok((inventories, result));
+        }
         session.reenroll().await?;
         sink.set_jwt(session.jwt());
         stamp_enrolled_at(&mut inventories, session.enrolled_at());
-        result = upload_inventory(sink, &inventories).await;
+        result = upload_inventory(sink, &inventories, shutdown).await;
     }
 
     Ok((inventories, result))
@@ -1500,6 +1565,24 @@ mod tests {
     use bmc_inventory::models::{DomainError, InventorySourceInfo};
 
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_interrupts_backend_retry_delay() {
+        let (sender, receiver) = watch::channel(false);
+        let shutdown = Shutdown(receiver);
+        let retry = tokio::spawn(async move {
+            wait_for_backend_retry(Duration::from_secs(60), &shutdown).await
+        });
+
+        tokio::task::yield_now().await;
+        sender.send_replace(true);
+
+        let retried = tokio::time::timeout(Duration::from_secs(1), retry)
+            .await
+            .expect("shutdown should interrupt the retry delay")
+            .expect("retry waiter should exit cleanly");
+        assert!(!retried);
+    }
 
     #[derive(Clone, Default)]
     struct LogWriter(Arc<Mutex<Vec<u8>>>);
