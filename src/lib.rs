@@ -28,7 +28,7 @@ use std::time::Duration;
 use bmc_attestation::collector;
 use bmc_attestation::config as attestation_config;
 use bmc_attestation::models::BatchAttestation;
-use bmc_attestation::retry::{MAX_BACKEND_RETRIES, backend_retry_delay};
+use bmc_attestation::retry::{MAX_BACKEND_RETRIES, backend_retry_delay_with_jitter};
 use bmc_attestation::sink::{
     BackendSink as AttestationBackendSink, BatchUploadOutcome,
     HttpBackendClient as AttestationBackendClient, TargetUploadOutcome,
@@ -907,10 +907,11 @@ async fn upload_attestation(
                     && retries < MAX_BACKEND_RETRIES =>
             {
                 retries += 1;
-                let delay = backend_retry_delay(retries);
+                let delay = backend_retry_delay_with_jitter(retries);
                 tracing::warn!(
                     retry = retries,
                     delay_seconds = delay.as_secs(),
+                    delay_millis = delay.as_millis(),
                     http_status = backend_http_status(error.as_ref()),
                     error_kind = backend_error_kind(error.as_ref()),
                     "transient Fleet Intelligence attestation upload failed; retrying"
@@ -1409,10 +1410,11 @@ async fn upload_inventory(
             }
             Err(error) if is_retryable_error(error.as_ref()) && retries < MAX_BACKEND_RETRIES => {
                 retries += 1;
-                let delay = backend_retry_delay(retries);
+                let delay = backend_retry_delay_with_jitter(retries);
                 tracing::warn!(
                     retry = retries,
                     delay_seconds = delay.as_secs(),
+                    delay_millis = delay.as_millis(),
                     inventory_count = inventories.len(),
                     http_status = backend_http_status(error.as_ref()),
                     error_kind = backend_error_kind(error.as_ref()),

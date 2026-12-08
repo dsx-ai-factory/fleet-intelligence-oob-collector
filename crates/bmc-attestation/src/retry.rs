@@ -1,6 +1,7 @@
 //! Retry policy shared by Fleet Intelligence backend requests.
 
 use std::time::Duration;
+use std::{collections::hash_map::RandomState, hash::BuildHasher};
 
 use backend_client::BackendHttpError;
 
@@ -40,9 +41,28 @@ pub fn backend_retry_delay(retry: u32) -> Duration {
         .min(BACKEND_RETRY_MAX)
 }
 
+/// Add equal jitter to the capped exponential delay to spread retries across
+/// collectors that may have failed at the same time. The result is between
+/// half of the exponential delay and the delay itself, so it never exceeds
+/// [`BACKEND_RETRY_MAX`].
+pub fn backend_retry_delay_with_jitter(retry: u32) -> Duration {
+    let delay = backend_retry_delay(retry);
+    if delay.is_zero() {
+        return delay;
+    }
+
+    let minimum = delay / 2;
+    let jitter_range_nanos = (delay - minimum).as_nanos() as u64;
+    let random_nanos = RandomState::new().hash_one(retry) % (jitter_range_nanos + 1);
+    minimum + Duration::from_nanos(random_nanos)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_retryable_status;
+    use super::{
+        BACKEND_RETRY_MAX, backend_retry_delay, backend_retry_delay_with_jitter,
+        is_retryable_status,
+    };
 
     #[test]
     fn retryable_statuses_are_bounded_to_transient_http_codes() {
@@ -51,6 +71,17 @@ mod tests {
         }
         for status in [400, 401, 403, 499, 600] {
             assert!(!is_retryable_status(status), "status {status}");
+        }
+    }
+
+    #[test]
+    fn retry_delay_jitter_stays_within_the_capped_backoff_window() {
+        for retry in 1..=10 {
+            let backoff = backend_retry_delay(retry);
+            let delay = backend_retry_delay_with_jitter(retry);
+            assert!(delay >= backoff / 2, "retry {retry}: {delay:?}");
+            assert!(delay <= backoff, "retry {retry}: {delay:?}");
+            assert!(delay <= BACKEND_RETRY_MAX, "retry {retry}: {delay:?}");
         }
     }
 }

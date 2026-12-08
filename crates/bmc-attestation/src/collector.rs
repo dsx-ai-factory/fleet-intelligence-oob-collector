@@ -34,7 +34,7 @@ use tracing::Instrument;
 use crate::config::{AttestationConfig, Target};
 use crate::mapper::{AttestationMapper, RedfishMapper};
 use crate::models::{BatchAttestation, NodeAttestation};
-use crate::retry::{MAX_BACKEND_RETRIES, backend_retry_delay, is_retryable_error};
+use crate::retry::{MAX_BACKEND_RETRIES, backend_retry_delay_with_jitter, is_retryable_error};
 #[cfg(test)]
 use crate::sink::BackendHttpError;
 use crate::sink::{BackendClient, HttpBackendClient};
@@ -204,11 +204,12 @@ async fn get_nonce_with_retry(
             }
             Err(error) => {
                 retries += 1;
-                let delay = backend_retry_delay(retries);
+                let delay = backend_retry_delay_with_jitter(retries);
                 tracing::warn!(
                     bmc_mac,
                     retry = retries,
                     delay_seconds = delay.as_secs(),
+                    delay_millis = delay.as_millis(),
                     error = %SanitizedErrorMessage::new(error.to_string()),
                     "transient Fleet Intelligence nonce request failed; retrying"
                 );
