@@ -34,6 +34,7 @@ use tracing::Instrument;
 use crate::config::{AttestationConfig, Target};
 use crate::mapper::{AttestationMapper, RedfishMapper};
 use crate::models::{BatchAttestation, NodeAttestation};
+use crate::retry::{MAX_BACKEND_RETRIES, backend_retry_delay_with_jitter, is_retryable_error};
 #[cfg(test)]
 use crate::sink::BackendHttpError;
 use crate::sink::{BackendClient, HttpBackendClient};
@@ -116,7 +117,7 @@ pub async fn collect(
                         false,
                     ));
                 };
-                let nonce = match client.get_nonce(&bmc_mac).await {
+                let nonce = match get_nonce_with_retry(&mut client, &bmc_mac).await {
                     Ok(response) => response,
                     // A rejected JWT cannot be recovered per target: abort the batch so
                     // the caller can re-enroll and retry with a fresh token.
@@ -183,6 +184,38 @@ pub async fn collect(
         refreshed_jwt,
         retry_bmc_macs,
     })
+}
+
+async fn get_nonce_with_retry(
+    client: &mut HttpBackendClient,
+    bmc_mac: &str,
+) -> Result<crate::sink::NonceResponse, Box<dyn Error>> {
+    let mut retries = 0;
+    loop {
+        match client.get_nonce(bmc_mac).await {
+            Ok(response) => return Ok(response),
+            Err(error)
+                if is_auth_failure(error.as_ref())
+                    || !is_retryable_error(error.as_ref())
+                    || retries >= MAX_BACKEND_RETRIES =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                retries += 1;
+                let delay = backend_retry_delay_with_jitter(retries);
+                tracing::warn!(
+                    bmc_mac,
+                    retry = retries,
+                    delay_seconds = delay.as_secs(),
+                    delay_millis = delay.as_millis(),
+                    error = %SanitizedErrorMessage::new(error.to_string()),
+                    "transient Fleet Intelligence nonce request failed; retrying"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
 }
 
 /// Collection success describes evidence retrieval, independently of verification or upload.
