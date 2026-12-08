@@ -725,9 +725,7 @@ async fn upload_attestation_batches(
         let node_count = batch.results_by_bmc_mac.len();
         let mut result =
             upload_attestation(endpoints, session.jwt(), &batch, timeout, shutdown).await;
-        if shutdown.is_requested() {
-            break;
-        }
+        let mut reenroll_error = None;
         if let Err(err) = &result
             && is_auth_failure(err.as_ref())
             && !shutdown.is_requested()
@@ -741,16 +739,14 @@ async fn upload_attestation_batches(
                 batch_count,
                 "backend JWT rejected on attestation upload; enrolling again before retry"
             );
-            if shutdown.is_requested() {
-                break;
+            if !shutdown.is_requested()
+                && let Err(error) = session.reenroll().await
+            {
+                reenroll_error = Some(error);
             }
-            session.reenroll().await?;
-            if shutdown.is_requested() {
-                break;
-            }
-            result = upload_attestation(endpoints, session.jwt(), &batch, timeout, shutdown).await;
-            if shutdown.is_requested() {
-                break;
+            if reenroll_error.is_none() && !shutdown.is_requested() {
+                result =
+                    upload_attestation(endpoints, session.jwt(), &batch, timeout, shutdown).await;
             }
         }
 
@@ -807,6 +803,12 @@ async fn upload_attestation_batches(
                     "attestation mini-batch export failed"
                 );
             }
+        }
+        if shutdown.is_requested() {
+            break;
+        }
+        if let Some(error) = reenroll_error {
+            return Err(error);
         }
     }
 
