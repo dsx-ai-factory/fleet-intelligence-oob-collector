@@ -817,8 +817,10 @@ async fn nonce_errors_skip_uploads_and_targets_are_retried_next_cycle() {
         let inventory_ok = format!(r#"{{"results":[{}]}}"#, [r#"{"status":"OK"}"#; 6].join(","));
         let (mut inventory, _) = accept_request(&backend).await;
         reply(&mut inventory, &inventory_ok).await;
-        for _ in 0..6 {
-            let (mut nonce, request) = accept_request(&backend).await;
+        let mut nonce_04_retries = 0;
+        for _ in 0..7 {
+            let (mut nonce, request) =
+                accept_request_within(&backend, Duration::from_secs(10)).await;
             assert!(request.contains("/nonce "));
             let (status, body) = if request.contains(":01/nonce") && !all_skipped {
                 (
@@ -828,7 +830,14 @@ async fn nonce_errors_skip_uploads_and_targets_are_retried_next_cycle() {
             } else if request.contains(":03/nonce") {
                 (403, r#"{"error":"forbidden"}"#)
             } else if request.contains(":04/nonce") {
-                (503, r#"{"error":"unavailable"}"#)
+                nonce_04_retries += 1;
+                if nonce_04_retries == 1 {
+                    (503, r#"{"error":"unavailable"}"#)
+                } else {
+                    // The collector retries the transient FI response in place;
+                    // a permanent response ends retries and leaves the target skipped.
+                    (404, r#"{"error":"not registered"}"#)
+                }
             } else if request.contains(":05/nonce") {
                 (200, "not JSON")
             } else if request.contains(":06/nonce") {
