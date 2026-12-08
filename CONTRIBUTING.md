@@ -33,6 +33,8 @@ Report bugs and request features through [GitHub Issues](https://github.com/dsx-
 
 Install Git, [Rustup](https://rustup.rs/), and a C linker for the host platform (for example, the toolchain provided by `build-essential` on Debian or Ubuntu).
 
+The mTLS transport regression tests use the OpenSSL CLI to generate disposable test identities in private temporary directories. Ensure `openssl` is on your `PATH`; test private keys are never checked into the repository.
+
 Clone the repository:
 
 ```bash
@@ -186,6 +188,8 @@ These notes describe how the collector works internally. Read them before changi
 | `crates/bmc-attestation` | Nonce retrieval, GPU evidence collection, and upload |
 
 **Inventory pipeline.** Inventory flows source → model → sink. The Redfish source builds Fleet Intelligence models directly and keeps vendor-specific Redfish structures inside the source. Inventory node identity resolution is independent of attestation.
+
+**BMC transport selection.** Inventory and attestation select their transport in `new_with_proxy`: a configured NICo mTLS proxy builds only that client and never reads static-target forward-proxy variables. Direct/static construction reads `FLEETINT_BMC_*`. Shared timeout validation applies to both modes, and inventory TLS-file reloads rebuild only the selected mTLS client. Do not construct a static client and replace it afterward, because unused forward-proxy settings can prevent mTLS collection from starting.
 
 **Endpoint discovery.** `endpoint_provider::EndpointSource` lists BMC endpoints for a collection cycle. Shared endpoint records, snapshots, and OAuth2 configuration live in `crates/endpoint-provider/src/models.rs`. Static and NICo adapters implement the same trait; provider-specific API data stays in its adapter. A source returns a complete, credential-free listing or an error; an unavailable source must never become an empty listing. Endpoints carry only user labels and a credential profile reference. The collector configuration in `bmc_inventory::config` applies placement defaults, validates labels, adds the generated labels, delegates static-target credential resolution to the provider, and rejects empty or duplicate-MAC listings, so every source produces the same `Target` values. `static_source::StaticEndpointConfig` owns the static endpoint schema, and `StaticEndpointSource::from_config` parses those definitions into credential-free endpoints. The collector deserializes its existing `[[targets]]` section into these provider-owned records while retaining the surrounding collector configuration and file/reload policy. The provider uses `EndpointKind`; inventory re-exports it as `TargetKind` to preserve its API. The provider owns `CredentialsConfig`, validated `CredentialStore` snapshots, profile/per-MAC precedence, file reloads, and redacted `BasicAuthCredentials`. Discovery metadata contains credential references; credential resolution is a separate provider API. Static `mac` is required during deserialization and is validated before constructing an endpoint. Resolved collector records remain in the collector, and `NicoRestConfig` contains only discovery settings. The collector parses proxy settings separately and requires the proxy for NICo collection. NICo REST lists compute BMC endpoints and uses the required BMC proxy for subsequent Redfish collection. Provider authentication, filtering, and pagination belong in each source, not in the interface. The BMC MAC remains the Fleet Intelligence identity; provider IDs are not identities.
 

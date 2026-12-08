@@ -206,6 +206,25 @@ impl RedfishAttestationSource {
         task_timeout: Duration,
         task_poll_interval: Duration,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::new_with_proxy(
+            port,
+            insecure_tls,
+            request_timeout,
+            task_timeout,
+            task_poll_interval,
+            None,
+        )
+    }
+
+    /// Select mTLS before reading static-target forward-proxy settings.
+    pub fn new_with_proxy(
+        port: u16,
+        insecure_tls: bool,
+        request_timeout: Duration,
+        task_timeout: Duration,
+        task_poll_interval: Duration,
+        proxy: Option<&bmc_dispatch::proxy::BmcProxyConfig>,
+    ) -> Result<Self, Box<dyn Error>> {
         if request_timeout.is_zero() {
             return Err("request timeout must be greater than zero".into());
         }
@@ -214,6 +233,15 @@ impl RedfishAttestationSource {
         }
         if task_poll_interval.is_zero() {
             return Err("task poll interval must be greater than zero".into());
+        }
+        if let Some(proxy) = proxy {
+            return Ok(Self {
+                proxy_url: Some(proxy.endpoint()?),
+                port,
+                task_timeout,
+                task_poll_interval,
+                client: proxy.client(request_timeout)?,
+            });
         }
         let client = client_builder(ProxyScope::Bmc)?
             .user_agent(USER_AGENT)
@@ -229,18 +257,6 @@ impl RedfishAttestationSource {
             task_poll_interval,
             client,
         })
-    }
-
-    pub fn with_proxy(
-        mut self,
-        proxy: Option<&bmc_dispatch::proxy::BmcProxyConfig>,
-        timeout: Duration,
-    ) -> Result<Self, Box<dyn Error>> {
-        if let Some(proxy) = proxy {
-            self.client = proxy.client(timeout)?;
-            self.proxy_url = Some(proxy.endpoint()?);
-        }
-        Ok(self)
     }
 
     pub async fn collect(
