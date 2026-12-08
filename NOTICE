@@ -9241,6 +9241,357 @@ For more information, please refer to <http://unlicense.org/>
 
 =========================================================
 
+=========================================================
+
+arc-swap (1.9.5)
+License: MIT OR Apache-2.0
+URL: https://crates.io/crates/arc-swap
+
+[LICENSE-APACHE]
+[See shared license text A03 below.]
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same "printed page" as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright [yyyy] [name of copyright owner]
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+[LICENSE-MIT]
+Copyright (c) 2017 arc-swap developers
+
+[See shared license text M02 below.]
+
+=========================================================
+
+axum-server (0.8.0)
+License: MIT
+URL: https://crates.io/crates/axum-server
+
+[LICENSE]
+Copyright 2021 Axum Server Contributors
+
+[See shared license text M02 below.]
+
+=========================================================
+
+bit-vec (0.9.1)
+License: Apache-2.0 OR MIT
+URL: https://crates.io/crates/bit-vec
+
+[LICENSE-APACHE]
+[See shared license text A03 below.]
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same "printed page" as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright [yyyy] [name of copyright owner]
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+[LICENSE-MIT]
+Copyright (c) 2023 The Rust Project Developers
+
+[See shared license text M02 below.]
+
+=========================================================
+
+data-encoding (2.11.1)
+License: MIT
+URL: https://crates.io/crates/data-encoding
+
+[LICENSE]
+The MIT License (MIT)
+
+Copyright (c) 2015-2020 Julien Cretin
+Copyright (c) 2017-2020 Google Inc.
+
+[See shared license text M02 below.]
+
+=========================================================
+
+either (1.19.0)
+License: MIT OR Apache-2.0
+URL: https://crates.io/crates/either
+
+[LICENSE-APACHE]
+[See shared license text A03 below.]
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same "printed page" as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright [yyyy] [name of copyright owner]
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+[LICENSE-MIT]
+Copyright (c) 2015
+
+[See shared license text M02 below.]
+
+=========================================================
+
+fs-err (3.3.2)
+License: MIT OR Apache-2.0
+URL: https://crates.io/crates/fs-err
+
+[LICENSE-APACHE]
+[See shared license text A03 below.]
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same "printed page" as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright [yyyy] [name of copyright owner]
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+[LICENSE-MIT]
+[See shared license text M02 below.]
+
+=========================================================
+
+h2 (0.4.21)
+License: MIT
+URL: https://crates.io/crates/h2
+
+[LICENSE]
+Copyright (c) 2017 h2 authors
+
+[See shared license text M02 below.]
+
+=========================================================
+
+num-bigint (0.4.8)
+License: MIT OR Apache-2.0
+URL: https://crates.io/crates/num-bigint
+
+[LICENSE-APACHE]
+[See shared license text A03 below.]
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same "printed page" as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright [yyyy] [name of copyright owner]
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+[LICENSE-MIT]
+Copyright (c) 2014 The Rust Project Developers
+
+[See shared license text M02 below.]
+
+=========================================================
+
+num-integer (0.1.47)
+License: MIT OR Apache-2.0
+URL: https://crates.io/crates/num-integer
+
+[LICENSE-APACHE]
+[See shared license text A03 below.]
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same "printed page" as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright [yyyy] [name of copyright owner]
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+[LICENSE-MIT]
+Copyright (c) 2014 The Rust Project Developers
+
+[See shared license text M02 below.]
+
+=========================================================
+
+pem (4.0.0)
+License: MIT
+URL: https://crates.io/crates/pem
+
+[LICENSE.md]
+The MIT License (MIT)
+
+Copyright (c) 2016 Jonathan Creekmore
+
+[See shared license text M02 below.]
+
+=========================================================
+
+rcgen (0.14.12)
+License: MIT OR Apache-2.0
+URL: https://crates.io/crates/rcgen
+
+[LICENSE]
+Copyright (c) 2019-2026 est31 <MTest31@outlook.com> and contributors
+
+Licensed under MIT or Apache License 2.0,
+at your option.
+
+The full list of contributors can be obtained by looking
+at the VCS log (originally, this crate was git versioned,
+there you can do "git shortlog -sn" for this task).
+
+MIT License
+-----------
+
+The MIT License (MIT)
+
+Copyright (c) 2019-2026 est31 <MTest31@outlook.com> and contributors
+
+[See shared license text M02 below.]
+
+
+
+Apache License, version 2.0
+---------------------------
+                                 [See shared license text A03 below.]
+
+=========================================================
+
+yasna (0.6.0)
+License: MIT OR Apache-2.0
+URL: https://crates.io/crates/yasna
+
+[LICENSE-APACHE]
+[See shared license text A03 below.]
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same "printed page" as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright [yyyy] [name of copyright owner]
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+[LICENSE-MIT]
+Copyright (c) 2016 Masaki Hara
+
+[See shared license text M02 below.]
+
 NICo hardware health (carbide-health)
 Source: https://github.com/dsx-ai-factory/infra-controller
 Revision: f5969b486a527d80c60ffc744cd3cad9eebda9c6

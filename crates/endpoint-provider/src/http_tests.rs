@@ -691,3 +691,203 @@ async fn expired_session_resource_is_replaced_even_when_session_service_is_publi
         assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
     }
 }
+
+#[test]
+fn tcp_policy_requires_mtls_for_every_non_loopback_bind_address() {
+    for addr in ["127.0.0.1:9412", "[::1]:9412"] {
+        assert!(
+            ServerMode::Tcp {
+                addr: addr.parse().unwrap(),
+                tls: None
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+    for addr in [
+        "0.0.0.0:9412",
+        "[::]:9412",
+        "192.0.2.1:9412",
+        "[::ffff:127.0.0.1]:9412",
+    ] {
+        for tls in [
+            None,
+            Some(crate::TlsConfig {
+                cert: "cert.pem".into(),
+                key: "key.pem".into(),
+                client_ca: None,
+            }),
+        ] {
+            assert!(
+                ServerMode::Tcp {
+                    addr: addr.parse().unwrap(),
+                    tls
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        assert!(
+            ServerMode::Tcp {
+                addr: addr.parse().unwrap(),
+                tls: Some(crate::TlsConfig {
+                    cert: "cert.pem".into(),
+                    key: "key.pem".into(),
+                    client_ca: Some("ca.pem".into())
+                })
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+}
+
+#[tokio::test]
+async fn tcp_plain_tls_and_mtls_serve_the_same_router_and_shutdown() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose,
+    };
+    let fixture = Fixture::new().await;
+    let directory = socket_path().with_extension("tls");
+    std::fs::create_dir(&directory).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca, ca_key);
+    let issue = |name: &str, usage| {
+        let mut params = CertificateParams::new(vec![name.into()]).unwrap();
+        params.extended_key_usages = vec![usage];
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let (server_cert, server_key) = issue("127.0.0.1", ExtendedKeyUsagePurpose::ServerAuth);
+    let (client_cert, client_key) = issue("health", ExtendedKeyUsagePurpose::ClientAuth);
+    for (name, content) in [
+        ("ca.pem", ca_cert.pem()),
+        ("server.pem", server_cert),
+        ("server.key", server_key),
+        ("client.pem", client_cert.clone()),
+        ("client.key", client_key.clone()),
+    ] {
+        std::fs::write(directory.join(name), content).unwrap();
+    }
+    let ca = reqwest::Certificate::from_pem(ca_cert.pem().as_bytes()).unwrap();
+    let identity =
+        reqwest::Identity::from_pem(format!("{client_cert}\n{client_key}").as_bytes()).unwrap();
+    for mode in ["plain", "tls", "mtls"] {
+        let tls = (mode != "plain").then(|| crate::TlsConfig {
+            cert: directory.join("server.pem"),
+            key: directory.join("server.key"),
+            client_ca: (mode == "mtls").then(|| directory.join("ca.pem")),
+        });
+        let tls = match tls {
+            Some(tls) => Some(tls.load().await.unwrap()),
+            None => None,
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(crate::transport::serve_tcp(
+            listener,
+            tls,
+            fixture.provider.clone().router(),
+            stopped,
+        ));
+        let scheme = if mode == "plain" { "http" } else { "https" };
+        let url = format!("{scheme}://{addr}/v1/endpoints");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(ca.clone())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        if mode == "mtls" {
+            assert!(
+                client.get(&url).send().await.is_err(),
+                "mTLS rejects missing client identities"
+            );
+        } else {
+            assert_eq!(
+                client.get(&url).send().await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        if mode != "plain" {
+            let untrusted = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            assert!(
+                untrusted.get(&url).send().await.is_err(),
+                "untrusted server CA is rejected"
+            );
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(ca.clone())
+            .identity(identity.clone())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["endpoints"][0]["id"],
+            MAC
+        );
+        if mode == "mtls" {
+            let wrong = rcgen::generate_simple_self_signed(vec!["wrong-client".into()]).unwrap();
+            let wrong_identity = reqwest::Identity::from_pem(
+                format!(
+                    "{}\n{}",
+                    wrong.cert.pem(),
+                    wrong.signing_key.serialize_pem()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let wrong_client = reqwest::Client::builder()
+                .no_proxy()
+                .add_root_certificate(ca.clone())
+                .identity(wrong_identity)
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            assert!(
+                wrong_client.get(&url).send().await.is_err(),
+                "untrusted client identity is rejected"
+            );
+        }
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    let config = crate::TlsConfig {
+        cert: directory.join("server.pem"),
+        key: directory.join("client.key"),
+        client_ca: None,
+    };
+    assert!(
+        config.load().await.is_err(),
+        "mismatched certificate/key is refused"
+    );
+}

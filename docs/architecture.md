@@ -80,7 +80,19 @@ bmc-collector run --config config.toml --backend-url https://api.example.com \
   --server-mode unix --server-socket /run/fleetint/endpoints.sock
 ```
 
-Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Create the socket's parent directory and arrange shared group access for the collector and NICo health. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
+Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. For Unix serving, create the socket's parent directory and arrange shared group access for the collector and NICo health. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
+
+For TCP on the same host, use `--server-mode tcp`; it listens on `127.0.0.1:9412` using HTTP. Use `--server-address` to select another literal IP and port. Bindings beyond loopback require TLS and a client CA that authorizes every connecting client:
+
+```bash
+bmc-collector run --config config.toml --backend-url https://api.example.com \
+  --server-mode tcp --server-address 0.0.0.0:9412 \
+  --server-tls-cert /run/secrets/endpoints/server.crt \
+  --server-tls-key /run/secrets/endpoints/server.key \
+  --server-client-ca /run/secrets/endpoints/client-ca.crt
+```
+
+Use a dedicated client CA: any certificate it signs with client-authentication usage can access the token route. The server certificate must cover the hostname or IP in NICo's provider URL. TLS is optional on loopback; setting `--server-client-ca` also enables mandatory client authentication there. Certificates and keys are loaded at startup; restart the collector and NICo after rotating their provider TLS material. Unix socket permissions and cleanup apply only to Unix serving.
 
 | Route | Request and response |
 | --- | --- |

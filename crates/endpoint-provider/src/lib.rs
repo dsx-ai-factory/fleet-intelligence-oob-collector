@@ -14,9 +14,11 @@ use async_trait::async_trait;
 
 pub mod http;
 mod session;
+mod transport;
 mod wire;
 
 pub use http::{Config, ServerMode, serve};
+pub use transport::TlsConfig;
 
 pub mod credentials;
 pub mod models;

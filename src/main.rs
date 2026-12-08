@@ -33,6 +33,7 @@ use fleet_intelligence_oob::{
 enum ServerMode {
     None,
     Unix,
+    Tcp,
 }
 
 #[derive(Debug, Args)]
@@ -40,20 +41,75 @@ struct ServerArgs {
     /// Endpoint API listener; disabled unless explicitly enabled.
     #[arg(long = "server-mode", value_enum, default_value = "none")]
     mode: ServerMode,
-    /// Endpoint API Unix socket path; its parent directory must exist.
-    #[arg(long = "server-socket", default_value = "/run/fleetint/endpoints.sock")]
-    socket: std::path::PathBuf,
+    /// Unix socket path (unix only; default /run/fleetint/endpoints.sock).
+    #[arg(long = "server-socket")]
+    socket: Option<std::path::PathBuf>,
+    /// TCP bind address (tcp only; default 127.0.0.1:9412).
+    #[arg(long = "server-address")]
+    address: Option<std::net::SocketAddr>,
+    /// PEM server certificate chain (tcp only; loaded at startup).
+    #[arg(long = "server-tls-cert", requires = "tls_key")]
+    tls_cert: Option<std::path::PathBuf>,
+    /// PEM private key matching the server certificate (tcp only).
+    #[arg(long = "server-tls-key", requires = "tls_cert")]
+    tls_key: Option<std::path::PathBuf>,
+    /// Client CA bundle requiring mTLS (mandatory off loopback; tcp only).
+    #[arg(long = "server-client-ca", requires = "tls_cert")]
+    client_ca: Option<std::path::PathBuf>,
 }
 
-impl From<ServerArgs> for endpoint_provider::Config {
-    fn from(args: ServerArgs) -> Self {
-        Self {
-            mode: match args.mode {
-                ServerMode::None => endpoint_provider::ServerMode::None,
-                ServerMode::Unix => endpoint_provider::ServerMode::Unix(args.socket),
-            },
+impl TryFrom<ServerArgs> for endpoint_provider::Config {
+    type Error = String;
+
+    fn try_from(args: ServerArgs) -> Result<Self, Self::Error> {
+        let tcp_options = args.address.is_some()
+            || args.tls_cert.is_some()
+            || args.tls_key.is_some()
+            || args.client_ca.is_some();
+        let mode = match args.mode {
+            ServerMode::None => {
+                if args.socket.is_some() || tcp_options {
+                    return Err("server transport options require --server-mode unix or tcp".into());
+                }
+                endpoint_provider::ServerMode::None
+            }
+            ServerMode::Unix => {
+                if tcp_options {
+                    return Err("TCP/TLS options require --server-mode tcp".into());
+                }
+                endpoint_provider::ServerMode::Unix(
+                    args.socket
+                        .unwrap_or_else(|| "/run/fleetint/endpoints.sock".into()),
+                )
+            }
+            ServerMode::Tcp => {
+                if args.socket.is_some() {
+                    return Err("--server-socket requires --server-mode unix".into());
+                }
+                let tls = match (args.tls_cert, args.tls_key) {
+                    (Some(cert), Some(key)) => Some(endpoint_provider::TlsConfig {
+                        cert,
+                        key,
+                        client_ca: args.client_ca,
+                    }),
+                    (None, None) if args.client_ca.is_none() => None,
+                    _ => {
+                        return Err("server TLS requires both a certificate and private key".into());
+                    }
+                };
+                endpoint_provider::ServerMode::Tcp {
+                    addr: args
+                        .address
+                        .unwrap_or_else(|| ([127, 0, 0, 1], 9412).into()),
+                    tls,
+                }
+            }
+        };
+        mode.validate()?;
+        Ok(Self {
+            mode,
             ..Self::default()
-        }
+        })
     }
 }
 
@@ -241,6 +297,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::Run(args) => {
             let format = InventoryFormat::Json;
             let insecure_tls = args.collector.insecure_tls;
+            let endpoint_server: endpoint_provider::Config = args.server.try_into()?;
             run_runtime(RuntimeOptions {
                 inventory: args.collector.into_inventory_options(false, format),
                 backend_url: args.backend_url,
@@ -251,7 +308,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 log_level,
                 endpoint_server: endpoint_provider::Config {
                     insecure_tls,
-                    ..args.server.into()
+                    ..endpoint_server
                 },
             })
             .await?
@@ -279,6 +336,44 @@ mod server_tests {
     use super::*;
 
     #[test]
+    fn tcp_defaults_and_invalid_transport_combinations() {
+        let cli = Cli::try_parse_from(["bmc-collector", "run", "--server-mode", "tcp"]).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("wrong command");
+        };
+        let config: endpoint_provider::Config = args.server.try_into().unwrap();
+        assert_eq!(
+            config.mode,
+            endpoint_provider::ServerMode::Tcp {
+                addr: "127.0.0.1:9412".parse().unwrap(),
+                tls: None
+            }
+        );
+        for args in [
+            vec!["--server-mode", "tcp", "--server-address", "0.0.0.0:9412"],
+            vec!["--server-mode", "tcp", "--server-socket", "/tmp/a.sock"],
+            vec![
+                "--server-mode",
+                "unix",
+                "--server-address",
+                "127.0.0.1:9412",
+            ],
+            vec!["--server-address", "127.0.0.1:9412"],
+            vec!["--server-mode", "tcp", "--server-tls-cert", "cert.pem"],
+            vec!["--server-mode", "tcp", "--server-client-ca", "ca.pem"],
+        ] {
+            let args = [vec!["bmc-collector", "run"], args].concat();
+            let accepted = Cli::try_parse_from(args).ok().is_some_and(|cli| {
+                let Command::Run(args) = cli.command else {
+                    return false;
+                };
+                endpoint_provider::Config::try_from(args.server).is_ok()
+            });
+            assert!(!accepted);
+        }
+    }
+
+    #[test]
     fn endpoint_server_is_disabled_by_default() {
         let cli = Cli::try_parse_from(["bmc-collector", "run"]).unwrap();
         let Command::Run(args) = cli.command else {
@@ -301,7 +396,7 @@ mod server_tests {
         let Command::Run(args) = cli.command else {
             panic!("wrong command")
         };
-        let config: endpoint_provider::Config = args.server.into();
+        let config: endpoint_provider::Config = args.server.try_into().unwrap();
         assert_eq!(
             config.mode,
             endpoint_provider::ServerMode::Unix("/tmp/endpoints.sock".into())

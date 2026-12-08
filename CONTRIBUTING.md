@@ -139,7 +139,7 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | --- | --- |
 | `discover` | Lists endpoints from the configured source without reading BMC passwords or querying hardware. |
 | `inventory` | Collects once and prints a table. Add `--format json` for JSON or `--detail` for more columns. |
-| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. Add `--server-mode unix` to serve the [endpoint API](docs/architecture.md#http-endpoint-provider) concurrently. |
+| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. Add `--server-mode unix` or `tcp` to serve the [endpoint API](docs/architecture.md#http-endpoint-provider) concurrently. |
 | `render-nico-config --output nico.toml` | Generates NICo configuration that references the credentials file without copying passwords. The Helm chart runs it in NICo's init container. |
 
 `inventory` and `run` share these options. The matching Helm values are in [collection settings](docs/configuration.md#collection-settings).
@@ -162,6 +162,18 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | `FLEETINT_BACKEND_URL` or `--backend-url` | Fleet Intelligence API base address, without a path. |
 | `FLEETINT_SERVICE_KEY` or `--service-key` | Service key for Fleet Intelligence with the **Enroll Machines** scope. Prefer the environment variable. |
 | `--interval-seconds` | Wait time after a cycle ends before the next starts. Defaults to `86400`; `0` is treated as one second. |
+
+Endpoint serving is opt-in and accepts these `run` options. Transport-specific options are rejected in other modes. These settings currently have no environment variables or Helm values.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--server-mode` | `none` | `none`, `unix` or `tcp`. |
+| `--server-socket` | `/run/fleetint/endpoints.sock` in Unix mode | Unix socket with mode `0660`; its parent directory must exist. |
+| `--server-address` | `127.0.0.1:9412` in TCP mode | Literal IP and port; use `[::1]:9412` for IPv6 loopback. |
+| `--server-tls-cert`, `--server-tls-key` | Unset | PEM server certificate chain and matching key; configure both for TLS. |
+| `--server-client-ca` | Unset | PEM client CA bundle that requires client certificates. Mandatory with server TLS for non-loopback binds, including `0.0.0.0` and `[::]`. |
+
+Loopback TCP supports HTTP or HTTPS. Other bind addresses require TLS and mTLS. Certificate files are loaded at startup; restart after rotation. Session traffic uses its own BMC client and bypasses inventory/attestation per-BMC request limits.
 
 `RUST_LOG` sets the log level and defaults to `info`.
 

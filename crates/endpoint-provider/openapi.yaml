@@ -3,7 +3,10 @@ info:
   title: Local Endpoint Provider
   version: 1.0.0
   description: >-
-    HTTP over a Unix socket with mode 0660. Socket permissions control access.
+    HTTP over Unix sockets (mode 0660) or TCP (CLI default 127.0.0.1:9412).
+    Non-loopback TCP requires TLS and client certificates signed by the configured client CA.
+    Loopback TCP optionally uses TLS/mTLS; Unix access uses filesystem permissions.
+    TLS material is loaded at startup; restart after rotation.
     Discovery refreshes every 30 seconds; snapshots expire internally after 120 seconds.
 paths:
   /v1/endpoints:

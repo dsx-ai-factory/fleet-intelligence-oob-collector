@@ -10,6 +10,9 @@ use crate::{session, wire};
 
 use std::collections::BTreeMap;
 use std::future::{Future, IntoFuture};
+use std::net::SocketAddr;
+
+use crate::TlsConfig;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +40,42 @@ pub enum ServerMode {
     None,
     /// Serve HTTP through this Unix socket (mode 0660).
     Unix(PathBuf),
+    /// Serve TCP. Non-loopback addresses require server TLS and a client CA.
+    Tcp {
+        /// Literal bind address, including its port.
+        addr: SocketAddr,
+        /// Server TLS and optional client authentication, loaded at startup.
+        tls: Option<TlsConfig>,
+    },
+}
+
+impl ServerMode {
+    /// Validate transport policy before opening a listener or contacting a source.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::Tcp { addr, tls } = self {
+            if !addr.ip().is_loopback()
+                && tls
+                    .as_ref()
+                    .and_then(|tls| tls.client_ca.as_ref())
+                    .is_none()
+            {
+                return Err(
+                    "non-loopback endpoint TCP listeners require TLS and a client CA (mTLS)".into(),
+                );
+            }
+            if let Some(tls) = tls
+                && (tls.cert.as_os_str().is_empty()
+                    || tls.key.as_os_str().is_empty()
+                    || tls
+                        .client_ca
+                        .as_ref()
+                        .is_some_and(|path| path.as_os_str().is_empty()))
+            {
+                return Err("endpoint TLS certificate paths must not be empty".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Endpoint-provider settings, independent of CLI parsing.
@@ -269,8 +308,14 @@ pub async fn serve(
     config: Config,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), EndpointSourceError> {
-    let ServerMode::Unix(path) = config.mode else {
+    config.mode.validate()?;
+    if config.mode == ServerMode::None {
         return Ok(());
+    }
+    // Load TLS before discovery so invalid material fails startup immediately.
+    let tls = match &config.mode {
+        ServerMode::Tcp { tls: Some(tls), .. } => Some(tls.load().await?),
+        _ => None,
     };
     let hardware = reqwest::Client::builder()
         .no_proxy()
@@ -294,14 +339,34 @@ pub async fn serve(
         result = provider.refresh(source.as_ref(), credentials_file.as_deref()) => result?,
     }
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
-    let listener = bind_socket(&path).await?;
-    let _socket = SocketFile(path);
-    tracing::info!("endpoint provider listening on Unix socket");
-    let server = axum::serve(listener, provider.clone().router())
-        .with_graceful_shutdown(async move {
-            let _ = stopped.changed().await;
-        })
-        .into_future();
+    let (server, _socket): (crate::transport::ServerFuture, Option<SocketFile>) = match config.mode
+    {
+        ServerMode::Unix(path) => {
+            let listener = bind_socket(&path).await?;
+            tracing::info!("endpoint provider listening on Unix socket");
+            let server = axum::serve(listener, provider.clone().router())
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.changed().await;
+                })
+                .into_future();
+            (Box::pin(server), Some(SocketFile(path)))
+        }
+        ServerMode::Tcp { addr, .. } => {
+            let listener = std::net::TcpListener::bind(addr)?;
+            listener.set_nonblocking(true)?;
+            tracing::info!(address = %listener.local_addr()?, "endpoint provider listening on TCP");
+            (
+                Box::pin(crate::transport::serve_tcp(
+                    listener,
+                    tls,
+                    provider.clone().router(),
+                    stopped,
+                )),
+                None,
+            )
+        }
+        ServerMode::None => unreachable!("disabled serving returned before discovery"),
+    };
     tokio::pin!(server);
     let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
