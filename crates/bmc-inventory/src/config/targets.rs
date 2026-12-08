@@ -114,6 +114,26 @@ impl SourceConfig {
             })
             .collect()
     }
+
+    /// Discover endpoints after applying the same label validation used by
+    /// static NICo rendering. Invalid records are skipped independently.
+    pub async fn discover_for_health(&self) -> Result<Vec<Endpoint>, Box<dyn Error>> {
+        let mut valid = Vec::new();
+        for endpoint in self.discover().await? {
+            // Validate effective labels without changing the discovery wire fields.
+            match self
+                .settings
+                .defaults
+                .health_endpoint(&endpoint, "endpoint")
+            {
+                Ok(_) => valid.push(endpoint),
+                Err(error) => {
+                    tracing::warn!(bmc_mac = %endpoint.mac, %error, "skipping invalid health endpoint");
+                }
+            }
+        }
+        Ok(valid)
+    }
 }
 
 /// Static endpoint definitions paired with provider-independent settings.
@@ -607,8 +627,43 @@ fn resolve_endpoints(
             }
             (String::new(), String::new())
         };
-        let (name, compute_zone, node_group) = defaults.effective(endpoint, &context)?;
-        let mut labels = defaults.labels.clone();
+        let normalized = defaults.health_endpoint(endpoint, &context)?;
+        let Endpoint {
+            name,
+            compute_zone,
+            node_group,
+            labels,
+            ..
+        } = normalized;
+        if !macs.insert(endpoint.mac) {
+            return Err(format!("{identity}: duplicates BMC MAC {}", endpoint.mac).into());
+        }
+        targets.push(Target {
+            kind: endpoint.kind,
+            name,
+            compute_zone,
+            node_group,
+            ip: endpoint.ip,
+            port: endpoint.port,
+            mac: endpoint.mac,
+            address: endpoint.address(),
+            credentials_profile: endpoint.credentials_profile.clone(),
+            username,
+            password,
+            labels,
+        });
+    }
+    Ok(targets)
+}
+
+impl EndpointDefaults {
+    fn health_endpoint(
+        &self,
+        endpoint: &Endpoint,
+        context: &str,
+    ) -> Result<Endpoint, Box<dyn Error>> {
+        let (name, compute_zone, node_group) = self.effective(endpoint, context)?;
+        let mut labels = self.labels.clone();
         labels.extend(endpoint.labels.clone());
         validate_nico_labels(&format!("{context}.labels"), &labels)?;
         let internal_label_count = 1
@@ -631,25 +686,14 @@ fn resolve_endpoints(
                 labels.insert(key.into(), value.clone());
             }
         }
-        if !macs.insert(endpoint.mac) {
-            return Err(format!("{identity}: duplicates BMC MAC {}", endpoint.mac).into());
-        }
-        targets.push(Target {
-            kind: endpoint.kind,
+        Ok(Endpoint {
             name,
             compute_zone,
             node_group,
-            ip: endpoint.ip,
-            port: endpoint.port,
-            mac: endpoint.mac,
-            address: endpoint.address(),
-            credentials_profile: endpoint.credentials_profile.clone(),
-            username,
-            password,
             labels,
-        });
+            ..endpoint.clone()
+        })
     }
-    Ok(targets)
 }
 
 fn validate_nico_labels(

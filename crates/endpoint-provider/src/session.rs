@@ -49,6 +49,14 @@ impl Provider {
         let replacing = state.cached.as_ref().is_some_and(|session| {
             rejected.is_some_and(|token| token.as_bytes() == session.token.as_bytes())
         });
+        // A resource permission failure does not prove the shared session is
+        // invalid. Only a SessionService 401 authorizes destructive replacement.
+        let replacing = if replacing {
+            let cached = state.cached.as_ref().ok_or(StatusCode::BAD_GATEWAY)?;
+            !self.session_works(cached).await?
+        } else {
+            false
+        };
         if replacing
             && state
                 .last_replacement
@@ -90,6 +98,27 @@ impl Provider {
                 .map_err(|_| StatusCode::BAD_GATEWAY)?
                 .to_owned(),
         })
+    }
+
+    async fn session_works(&self, session: &CachedSession) -> ApiResult<bool> {
+        let response = self
+            .hardware
+            .get(
+                session
+                    .location
+                    .join("/redfish/v1/SessionService")
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?,
+            )
+            .header("X-Auth-Token", session.token.clone())
+            .header("Cache-Control", "no-cache, no-store")
+            .send()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        match response.status() {
+            status if status.is_success() => Ok(true),
+            StatusCode::UNAUTHORIZED => Ok(false),
+            _ => Err(StatusCode::BAD_GATEWAY),
+        }
     }
 
     async fn create(&self, endpoint: &ManagedEndpoint) -> ApiResult<CachedSession> {

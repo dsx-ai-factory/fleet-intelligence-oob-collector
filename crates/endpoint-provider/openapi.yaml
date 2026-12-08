@@ -41,6 +41,9 @@ paths:
         Send {} to obtain a cached shared session token. After a BMC 401, send
         rejected_token with that token; concurrent rejections share one replacement.
         BMC 403 is a permission failure and must not trigger replacement.
+        The provider checks rejected tokens with GET /redfish/v1/SessionService.
+        A successful check returns the same token; only 401 permits replacement.
+        Other validation failures preserve the token and return 502.
         Replacements and other failed logins back off for 60 seconds. Login 401
         blocks logins until the account or address changes, or the provider restarts.
       parameters:

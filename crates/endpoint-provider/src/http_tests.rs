@@ -19,6 +19,11 @@ struct Device {
     status: AtomicU16,
     missing_token: AtomicBool,
     location: std::sync::Mutex<Option<String>>,
+    pause_login: AtomicBool,
+    login_started: tokio::sync::Notify,
+    release_login: tokio::sync::Notify,
+    validation_status: AtomicU16,
+    validations: AtomicUsize,
 }
 
 struct Fixture {
@@ -41,6 +46,7 @@ impl Fixture {
         let device = Arc::new(Device::default());
         let create = device.clone();
         let delete = device.clone();
+        let validate = device.clone();
         let hardware = Router::new()
             .route(
                 "/redfish/v1/SessionService/Sessions",
@@ -49,6 +55,10 @@ impl Fixture {
                     async move {
                         assert_eq!(body["UserName"], "fixture-user");
                         let number = device.creates.fetch_add(1, Ordering::SeqCst) + 1;
+                        device.login_started.notify_one();
+                        if device.pause_login.load(Ordering::SeqCst) {
+                            device.release_login.notified().await;
+                        }
                         let status = device.status.load(Ordering::SeqCst);
                         let mut response =
                             StatusCode::from_u16(if status == 0 { 201 } else { status })
@@ -85,6 +95,19 @@ impl Fixture {
                     }
                 }),
             );
+        let hardware = hardware.route(
+            "/redfish/v1/SessionService",
+            get(move |headers: HeaderMap| {
+                let device = validate.clone();
+                async move {
+                    assert!(headers.contains_key("X-Auth-Token"));
+                    assert_eq!(headers["cache-control"], "no-cache, no-store");
+                    device.validations.fetch_add(1, Ordering::SeqCst);
+                    let status = device.validation_status.load(Ordering::SeqCst);
+                    StatusCode::from_u16(if status == 0 { 401 } else { status }).unwrap()
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let bmc = tokio::spawn(async move { axum::serve(listener, hardware).await.unwrap() });
@@ -469,4 +492,81 @@ async fn disabled_server_does_no_discovery_and_shutdown_cancels_initial_discover
     .await
     .unwrap();
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn cancelled_waiter_does_not_cancel_login_or_leak_a_session() {
+    let fixture = Fixture::new().await;
+    fixture.device.pause_login.store(true, Ordering::SeqCst);
+    let provider = fixture.provider.clone();
+    let caller = tokio::spawn(async move {
+        get_session(
+            State(provider),
+            Path(MAC.into()),
+            Json(SessionRequest::default()),
+        )
+        .await
+    });
+    fixture.device.login_started.notified().await;
+    caller.abort();
+    let _ = caller.await;
+    fixture.device.pause_login.store(false, Ordering::SeqCst);
+    fixture.device.release_login.notify_one();
+    assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn rejected_tokens_are_checked_before_replacing_and_permission_failures_do_not_spend_cooldown()
+ {
+    let fixture = Fixture::new().await;
+    fixture.token(json!({})).await.error_for_status().unwrap();
+    for status in [200, 403, 503] {
+        fixture
+            .device
+            .validation_status
+            .store(status, Ordering::SeqCst);
+        let response = fixture
+            .token(json!({"rejected_token":"fixture-token-1"}))
+            .await;
+        if status == 200 {
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["token"],
+                "fixture-token-1"
+            );
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        }
+        assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
+    }
+    fixture
+        .device
+        .validation_status
+        .store(401, Ordering::SeqCst);
+    assert_eq!(
+        fixture
+            .token(json!({"rejected_token":"fixture-token-1"}))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()["token"],
+        "fixture-token-2"
+    );
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.device.validations.load(Ordering::SeqCst), 4);
+    // A still-valid token is returned even within the replacement cooldown.
+    fixture
+        .device
+        .validation_status
+        .store(200, Ordering::SeqCst);
+    assert_eq!(
+        fixture
+            .token(json!({"rejected_token":"fixture-token-2"}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
 }

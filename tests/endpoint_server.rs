@@ -44,7 +44,7 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         let bmc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bmc_port = bmc.local_addr().unwrap().port();
         let entries = format!(
-            "[[targets]]\nkind = 'compute'\nname = 'fixture-node'\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '001122334455'\ncredentials_profile = 'fixture'\nlabels = {{rack = 'fixture-rack'}}\n[[targets]]\nip = '192.0.2.11'\nmac = '001122334466'\ncredentials_profile = 'missing'\n"
+            "[[targets]]\nkind = 'compute'\nname = 'fixture-node'\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '001122334455'\ncredentials_profile = 'fixture'\nlabels = {{rack = 'fixture-rack'}}\n[[targets]]\nip = '192.0.2.11'\nmac = '001122334466'\ncredentials_profile = 'missing'\n[[targets]]\nip = '192.0.2.12'\nmac = '001122334477'\nlabels = {{'rack-id' = 'invalid'}}\n"
         );
         std::fs::write(&config, format!("compute_zone = 'fixture-zone'\nnode_group = 'fixture-group'\n[credentials]\nfile = 'credentials.json'\n{entries}")).unwrap();
         std::fs::write(

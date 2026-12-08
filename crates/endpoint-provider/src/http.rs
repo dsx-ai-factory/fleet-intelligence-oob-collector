@@ -211,12 +211,23 @@ async fn get_session(
             .ok_or(StatusCode::NOT_FOUND)?;
         (endpoint, registry.valid_until)
     };
-    let grant = tokio::time::timeout(
-        SESSION_TIMEOUT,
-        provider.session(&endpoint, valid_until, request.rejected_token.as_deref()),
-    )
-    .await
-    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)??;
+    // The worker must finish a BMC login even if its HTTP caller disconnects
+    // or the wait times out, so a created session is cached or cleaned up.
+    let worker_provider = provider.clone();
+    let worker_endpoint = endpoint.clone();
+    let worker = tokio::spawn(async move {
+        worker_provider
+            .session(
+                &worker_endpoint,
+                valid_until,
+                request.rejected_token.as_deref(),
+            )
+            .await
+    });
+    let grant = tokio::time::timeout(SESSION_TIMEOUT, worker)
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_GATEWAY)??;
     if !endpoint.active.load(Ordering::Acquire) || valid_until <= now() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }

@@ -52,7 +52,7 @@ impl endpoint_provider::EndpointSource for ServerSource {
             return Err("credential file path changed; restart the endpoint server".into());
         }
         let endpoints = selected
-            .discover()
+            .discover_for_health()
             .await
             .map_err(|error| error.to_string())?;
         Ok(endpoints.into())
