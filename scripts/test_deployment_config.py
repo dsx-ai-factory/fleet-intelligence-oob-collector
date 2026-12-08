@@ -488,6 +488,24 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
         self.assertEqual(fallback["FLEETINT_BACKEND_HTTP_PROXY"], "socks5://fallback.example.com:1080")
         self.assertEqual(fallback["FLEETINT_BACKEND_HTTPS_PROXY"], "socks5://fallback.example.com:1080")
 
+    def test_host_proxy_credentials_are_rejected_without_echoing_values(self):
+        for shell in ("sh", "bash"):
+            for nico, scope in ((False, "BACKEND"), (True, "BMC")):
+                for protocol in ("HTTP", "HTTPS"):
+                    for userinfo in ("fixture-user:fixture-secret", "fixture-user", ":fixture-secret", "fixture%2Duser:fixture%2Dsecret"):
+                        with self.subTest(shell=shell, nico=nico, protocol=protocol, userinfo=userinfo):
+                            setting = f"FLEETINT_{scope}_{protocol}_PROXY"
+                            result = self.launch({setting: f"http://{userinfo}@proxy.example.com:3128"},
+                                                 shell=shell, service="gateway", nico=nico)
+                            self.assertEqual(result.returncode, 2)
+                            self.assertIn(f"FLEETINT_{scope}", result.stderr)
+                            self.assertNotIn("fixture", result.stderr + result.stdout)
+                            self.assertNotIn("proxy.example.com", result.stderr + result.stdout)
+                # Settings for another route are irrelevant to this process.
+                other = "BACKEND" if nico else "BMC"
+                self.arguments(self.launch({f"FLEETINT_{other}_HTTPS_PROXY": "http://fixture-user:fixture-secret@proxy.example.com"},
+                                           shell=shell, service="gateway", nico=nico))
+
     def test_all_collector_overrides_match_helm(self):
         self.compare_collector({
             "FLEETINT_INTERVAL_SECONDS": "60", "FLEETINT_TARGET_CONCURRENCY": "7",

@@ -54,6 +54,9 @@ case "${1:-}" in
             --timeout-seconds "$FLEETINT_TIMEOUT_SECONDS" "$@"
         ;;
     gateway)
+        case "${FLEETINT_BACKEND_HTTP_PROXY:-}${FLEETINT_BACKEND_HTTPS_PROXY:-}" in
+            *@*) echo 'FLEETINT_BACKEND proxy URLs must not contain credentials' >&2; exit 2 ;;
+        esac
         # Go's proxy discovery is process-wide. Only backend settings reach it.
         unset http_proxy https_proxy all_proxy no_proxy ALL_PROXY
         HTTP_PROXY=${FLEETINT_BACKEND_HTTP_PROXY:-}

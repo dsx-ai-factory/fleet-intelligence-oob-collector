@@ -2,6 +2,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -eu
+case "${FLEETINT_BMC_HTTP_PROXY:-}${FLEETINT_BMC_HTTPS_PROXY:-}" in
+    *@*) echo 'FLEETINT_BMC proxy URLs must not contain credentials' >&2; exit 2 ;;
+esac
 : "${FLEETINT_OTLP_ENDPOINT:=http://127.0.0.1:4317}"
 : "${FLEETINT_NICO_RESOURCE_STATUS_ENABLED:=true}"
 : "${FLEETINT_NICO_RESOURCE_STATUS_FIRMWARE_POLL_INTERVAL_SECONDS:=1800}"

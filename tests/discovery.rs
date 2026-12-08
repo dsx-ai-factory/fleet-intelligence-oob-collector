@@ -90,6 +90,8 @@ async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
         let token_port = token_server.local_addr().unwrap().port();
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let ambient_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ambient_url = format!("http://{}", ambient_proxy.local_addr().unwrap());
         let config = directory.nico_config();
         let mut contents = std::fs::read_to_string(&config).unwrap();
         contents = contents.replace(
@@ -123,12 +125,19 @@ async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
             "FLEETINT_BMC_HTTP_PROXY",
             "FLEETINT_BMC_HTTPS_PROXY",
         ] {
-            command.env(name, "http://127.0.0.1:9");
+            command.env(name, &ambient_url);
         }
         command
-            .env("NO_PROXY", "*")
-            .env("no_proxy", "*")
-            .env("FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY", "http://127.0.0.1:9")
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .env("FLEETINT_BACKEND_NO_PROXY", "")
+            .env("FLEETINT_BMC_NO_PROXY", "")
+            // Leave both scoped proxies empty in the default-direct case.
+            // An explicit HTTP proxy would also suppress reqwest's ambient discovery.
+            .env(
+                "FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY",
+                if proxy_enabled { &ambient_url } else { "" },
+            )
             .env(
                 "FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY",
                 if proxy_enabled { &proxy_url } else { "" },
@@ -200,6 +209,12 @@ async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
                 .await
                 .is_err(),
             "no fallback or cross-scope routing"
+        );
+        assert!(
+            timeout(Duration::from_millis(50), ambient_proxy.accept())
+                .await
+                .is_err(),
+            "endpoint source must never connect to another scope's or an ambient proxy"
         );
     }
 }

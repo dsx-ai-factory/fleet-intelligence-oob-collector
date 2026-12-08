@@ -412,6 +412,8 @@ async fn check_proxy_routes(
         true,
     ));
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let ambient_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ambient_url = format!("http://{}", ambient_proxy.local_addr().unwrap());
     let mut environment = [
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -420,7 +422,7 @@ async fn check_proxy_routes(
         "https_proxy",
         "all_proxy",
     ]
-    .map(|key| (key, "http://127.0.0.1:9".into()))
+    .map(|key| (key, ambient_url.clone()))
     .to_vec();
     let backend_url = if backend_proxy && !backend_bypass {
         "http://backend.example.test".to_string()
@@ -433,8 +435,9 @@ async fn check_proxy_routes(
         ""
     };
     environment.extend([
-        ("NO_PROXY", "*".into()),
-        ("no_proxy", "*".into()),
+        // An ambient bypass must not mask accidental proxy discovery.
+        ("NO_PROXY", String::new()),
+        ("no_proxy", String::new()),
         ("FLEETINT_BACKEND_URL", backend_url.clone()),
         (
             "FLEETINT_BACKEND_HTTP_PROXY",
@@ -531,6 +534,12 @@ async fn check_proxy_routes(
     .await;
     runtime.signal("-TERM").await;
     runtime.expect_clean_exit().await;
+    assert!(
+        timeout(Duration::from_millis(50), ambient_proxy.accept())
+            .await
+            .is_err(),
+        "collector must never connect to an ambient proxy"
+    );
     bmc_task.abort();
     proxy_task.abort();
 }

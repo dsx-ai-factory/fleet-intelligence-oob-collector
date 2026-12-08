@@ -248,6 +248,8 @@ Changing reporting metadata does not start or stop a service. When omitting a co
 
 Configure backend egress and BMC access independently in `service.conf`. The collector and OTel gateway share backend settings; the collector and bundled NICo hardware-health service share BMC settings. Each route connects directly when its proxy variables are unset or empty.
 
+Proxy URLs must not contain credentials. URLs containing credentials are rejected without echoing the supplied value.
+
 | Variable | Applies to |
 | --- | --- |
 | `FLEETINT_BACKEND_HTTP_PROXY` | Backend HTTP requests. |
@@ -269,6 +271,14 @@ If BMC access also requires a forward proxy, add `FLEETINT_BMC_HTTPS_PROXY=http:
 Backend and Redfish clients use only their prefixed variables, ignoring unprefixed `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. The package launchers translate backend variables into standard variables only for the gateway process, and BMC variables only for the NICo health process. When running `bmc-collector` directly, export the prefixed variables in its environment.
 
 For CLI tests with the NICo endpoint source, configure discovery and OAuth2 forwarding with the separate `FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY`, `FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY`, and `FLEETINT_ENDPOINT_SOURCE_NO_PROXY` variables. Discovery ignores backend, BMC, and unprefixed proxy settings. See [endpoint source configuration](configuration.md#endpoint-source); NICo-source production deployments use Helm rather than the Linux packages.
+
+For example, with your local NICo TOML configuration and OAuth2 credential files:
+
+```bash
+export FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY=http://discovery-proxy.example.com:3128
+export FLEETINT_ENDPOINT_SOURCE_NO_PROXY=localhost,127.0.0.1
+bmc-collector discover --config config.nico.example.toml
+```
 
 The packaged collector uses HTTPS and skips BMC certificate verification by default, matching Helm and allowing collection from BMCs with self-signed certificates. To verify BMC certificates, set `FLEETINT_BMC_INSECURE_TLS=false` in `service.conf` and ensure the host trusts the BMC certificates. Restart the collector after changing this setting.
 

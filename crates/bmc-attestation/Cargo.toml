@@ -13,6 +13,7 @@ async-trait.workspace = true
 base64.workspace = true
 bmc-dispatch.workspace = true
 bmc-error.workspace = true
+http-proxy.workspace = true
 futures.workspace = true
 mac_address.workspace = true
 reqwest.workspace = true

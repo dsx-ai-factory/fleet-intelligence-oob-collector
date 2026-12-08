@@ -577,7 +577,7 @@ fn https_url(setting: &str, value: &str) -> Result<Url> {
 
 fn client_builder(timeout: Duration) -> Result<reqwest::ClientBuilder> {
     Ok(
-        http_proxy::client_builder(http_proxy::ProxyScope::EndpointProvider)?
+        http_proxy::client_builder(http_proxy::ProxyScope::EndpointSource)?
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(10)))

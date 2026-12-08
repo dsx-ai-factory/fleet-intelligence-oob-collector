@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use backend_client::proxy::{ProxyScope, client_builder};
 use bmc_dispatch::{Dispatcher, DispatchingHttpClient};
+use http_proxy::{ProxyScope, client_builder};
 use nv_redfish::ServiceRoot;
 use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
 use url::Url;

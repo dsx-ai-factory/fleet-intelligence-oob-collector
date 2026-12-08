@@ -12,7 +12,7 @@ use url::Url;
 pub enum ProxyScope {
     Backend,
     Bmc,
-    EndpointProvider,
+    EndpointSource,
 }
 
 impl ProxyScope {
@@ -28,7 +28,7 @@ impl ProxyScope {
                 "FLEETINT_BMC_HTTPS_PROXY",
                 "FLEETINT_BMC_NO_PROXY",
             ],
-            Self::EndpointProvider => [
+            Self::EndpointSource => [
                 "FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY",
                 "FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY",
                 "FLEETINT_ENDPOINT_SOURCE_NO_PROXY",
@@ -44,7 +44,7 @@ impl std::fmt::Display for ProxyConfigError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "invalid {}: expected an absolute HTTP, HTTPS, or SOCKS proxy URL",
+            "invalid {}: expected an absolute HTTP, HTTPS, or SOCKS proxy URL without credentials",
             self.0
         )
     }
@@ -72,6 +72,8 @@ fn builder_from(
         let url = Url::parse(value.trim()).map_err(|_| invalid())?;
         if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
             || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
             || url.path() != "/" && !url.path().is_empty()
             || url.query().is_some()
             || url.fragment().is_some()
@@ -97,7 +99,7 @@ mod tests {
     const SCOPES: [ProxyScope; 3] = [
         ProxyScope::Backend,
         ProxyScope::Bmc,
-        ProxyScope::EndpointProvider,
+        ProxyScope::EndpointSource,
     ];
 
     #[test]
@@ -129,6 +131,31 @@ mod tests {
                             .to_string();
                     assert!(error.contains(variable));
                     assert!(!error.contains("secret"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_credentials_for_every_scope_and_protocol() {
+        for scope in SCOPES {
+            for variable in &scope.variables()[..2] {
+                for scheme in ["http", "https", "socks5", "socks5h"] {
+                    for userinfo in [
+                        "fixture-user:fixture-secret",
+                        "fixture-user",
+                        ":fixture-secret",
+                        "fixture%2Duser:fixture%2Dsecret",
+                    ] {
+                        let value = format!("{scheme}://{userinfo}@proxy.example.com:3128");
+                        let error =
+                            builder_from(scope, |name| (name == *variable).then(|| value.clone()))
+                                .expect_err("proxy URL credentials must be rejected")
+                                .to_string();
+                        assert!(error.contains(variable));
+                        assert!(!error.contains("fixture"));
+                        assert!(!error.contains("proxy.example.com"));
+                    }
                 }
             }
         }

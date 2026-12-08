@@ -17,9 +17,9 @@
 use std::error::Error;
 use std::time::Duration;
 
-use backend_client::proxy::{ProxyScope, client_builder};
 use base64::Engine;
 use bmc_dispatch::{DispatchError, FailureKind, RequestGate};
+use http_proxy::{ProxyScope, client_builder};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
