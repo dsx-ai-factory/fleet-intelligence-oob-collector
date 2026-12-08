@@ -20,5 +20,6 @@ pub mod collector;
 pub mod config;
 pub mod mapper;
 pub mod models;
+pub mod retry;
 pub mod sink;
 pub mod source;
