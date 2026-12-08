@@ -2,6 +2,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -eu
+case "${FLEETINT_BMC_HTTP_PROXY:-}${FLEETINT_BMC_HTTPS_PROXY:-}" in
+    *@*) echo 'FLEETINT_BMC proxy URLs must not contain credentials' >&2; exit 2 ;;
+esac
 : "${FLEETINT_OTLP_ENDPOINT:=http://127.0.0.1:4317}"
 : "${FLEETINT_NICO_RESOURCE_STATUS_ENABLED:=true}"
 : "${FLEETINT_NICO_RESOURCE_STATUS_FIRMWARE_POLL_INTERVAL_SECONDS:=1800}"
@@ -30,6 +33,17 @@ case "$FLEETINT_NICO_RESOURCE_STATUS_ENABLED" in
         ;;
 esac
 /usr/bin/bmc-collector "$@"
+# NICo uses standard variables; give it only the BMC transport settings.
+unset http_proxy https_proxy all_proxy no_proxy ALL_PROXY
+HTTP_PROXY=${FLEETINT_BMC_HTTP_PROXY:-}
+HTTPS_PROXY=${FLEETINT_BMC_HTTPS_PROXY:-}
+NO_PROXY=${FLEETINT_BMC_NO_PROXY:-localhost,127.0.0.1}
+# The pinned NICo matcher applies '*' only to DNS names. Clear proxy URLs so
+# wildcard bypass also reaches IP-address BMCs directly.
+case ",$(printf '%s' "$NO_PROXY" | tr -d '[:space:]')," in
+    *',*,'*) HTTP_PROXY= HTTPS_PROXY= ;;
+esac
+export HTTP_PROXY HTTPS_PROXY NO_PROXY
 # systemd removes RuntimeDirectory after the process exits, including crashes.
 trap - EXIT HUP INT TERM
 RUST_LOG="$FLEETINT_NICO_LOG_LEVEL" exec /usr/lib/fleetint-oob/nico-hardware-health "$work/config.toml"

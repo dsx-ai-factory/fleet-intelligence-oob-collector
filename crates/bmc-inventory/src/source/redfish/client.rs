@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bmc_dispatch::{Dispatcher, DispatchingHttpClient};
+use http_proxy::{ProxyScope, client_builder};
 use nv_redfish::ServiceRoot;
 use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
 use url::Url;
@@ -68,7 +69,7 @@ impl RedfishSource {
         // reqwest's rustls backend uses platform trust by default. The
         // nv-redfish with_params constructor selects Mozilla-only roots,
         // excluding private CAs installed in the collector's trust store.
-        let http_client = reqwest::Client::builder()
+        let http_client = client_builder(ProxyScope::Bmc)?
             .tls_backend_rustls()
             .timeout(request_timeout)
             .connect_timeout(connect_timeout)

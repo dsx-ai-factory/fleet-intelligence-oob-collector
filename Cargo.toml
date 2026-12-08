@@ -9,6 +9,7 @@ members = [
     "crates/bmc-dispatch",
     "crates/bmc-error",
     "crates/bmc-inventory",
+    "crates/http-proxy",
 ]
 resolver = "3"
 
@@ -26,6 +27,7 @@ backend-client = { path = "crates/backend-client" }
 bmc-dispatch = { path = "crates/bmc-dispatch" }
 bmc-error = { path = "crates/bmc-error" }
 bmc-inventory = { path = "crates/bmc-inventory" }
+http-proxy = { path = "crates/http-proxy" }
 futures = "0.3"
 http = "1"
 mac_address = "1.2.1"

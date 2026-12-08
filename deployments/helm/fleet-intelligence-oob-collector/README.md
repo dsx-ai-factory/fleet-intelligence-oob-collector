@@ -29,6 +29,8 @@ The two Secrets hold the [BMC credentials file](../../../credentials.example.jso
 
 See [Fleet Intelligence connection](../../../docs/configuration.md#fleet-intelligence-connection) for how the chart selects the service key Secret, including compatibility with existing deployments.
 
+Configure backend egress with `proxy` and BMC forward proxies with `bmcCollector.proxy`. Both blocks accept `enabled`, `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. See [proxy and TLS](../../../docs/configuration.md#proxy-and-tls) for routing and native environment variables.
+
 ## Choosing components
 
 | To run | Set |

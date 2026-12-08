@@ -9,6 +9,7 @@ use std::fmt;
 use std::time::Duration;
 
 use bmc_error::SanitizedErrorMessage;
+use http_proxy::{ProxyScope, client_builder};
 use reqwest::{Client, Method, RequestBuilder, Response};
 use url::Url;
 
@@ -64,7 +65,7 @@ pub fn http_client_builder(
     if timeout.is_zero() {
         return Err("backend request timeout must be greater than zero".into());
     }
-    Ok(Client::builder()
+    Ok(client_builder(ProxyScope::Backend)?
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(DEFAULT_BACKEND_CONNECT_TIMEOUT_SECONDS)))
         .redirect(redirects))

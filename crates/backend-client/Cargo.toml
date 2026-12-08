@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 bmc-error.workspace = true
+http-proxy.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 url.workspace = true

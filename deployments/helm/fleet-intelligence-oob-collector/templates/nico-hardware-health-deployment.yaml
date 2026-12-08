@@ -96,7 +96,8 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.nicoHardwareHealth.logLevel | quote }}
-            {{- include "fleet-intelligence-oob-collector.proxyEnv" . | nindent 12 }}
+            {{/* Bundled NICo health uses only BMC forward-proxy settings. */}}
+            {{- include "fleet-intelligence-oob-collector.proxyEnv" (dict "settings" .Values.bmcCollector.proxy "prefix" "") | nindent 12 }}
           ports:
             - name: metrics
               containerPort: 9009

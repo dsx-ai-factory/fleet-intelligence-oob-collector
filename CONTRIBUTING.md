@@ -178,6 +178,7 @@ These notes describe how the collector works internally. Read them before changi
 | --- | --- |
 | `src/` | Runtime orchestration, enrollment, and backend session lifecycle |
 | `crates/backend-client` | Backend URL validation, HTTP policy, enrollment transport, and typed HTTP errors |
+| `crates/http-proxy` | Independent backend and BMC proxy environment settings |
 | `crates/bmc-dispatch` | Shared per-BMC concurrency, rate limiting, and fair scheduling |
 | `crates/bmc-inventory` | Redfish inventory collection, mapping, and output |
 | `crates/bmc-attestation` | Nonce retrieval, GPU evidence collection, and upload |

@@ -118,6 +118,7 @@ name = "backend-client"
 version = "0.1.0"
 dependencies = [
  "bmc-error",
+ "http-proxy",
  "reqwest",
  "serde",
  "tokio",
@@ -152,6 +153,7 @@ dependencies = [
  "bmc-dispatch",
  "bmc-error",
  "futures",
+ "http-proxy",
  "mac_address",
  "reqwest",
  "serde",
@@ -193,6 +195,7 @@ dependencies = [
  "backend-client",
  "bmc-dispatch",
  "bmc-error",
+ "http-proxy",
  "mac_address",
  "nv-redfish",
  "nv-redfish-bmc-mock",
@@ -599,6 +602,14 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+]
+
+[[package]]
+name = "http-proxy"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "url",
 ]
 
 [[package]]
