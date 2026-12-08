@@ -59,6 +59,26 @@ impl Runtime {
         concurrency: usize,
         target_retry_delay_seconds: u64,
     ) -> Self {
+        Self::launch_with_env(
+            backend_port,
+            bmc_port,
+            interval_seconds,
+            target_count,
+            concurrency,
+            target_retry_delay_seconds,
+            &[],
+        )
+    }
+
+    fn launch_with_env(
+        backend_port: u16,
+        bmc_port: u16,
+        interval_seconds: u64,
+        target_count: usize,
+        concurrency: usize,
+        target_retry_delay_seconds: u64,
+        environment: &[(&str, String)],
+    ) -> Self {
         let config = std::env::temp_dir().join(format!(
             "fleetint-shutdown-{}-{}.toml",
             std::process::id(),
@@ -105,6 +125,7 @@ impl Runtime {
             .env("NO_PROXY", "*")
             .env("NO_COLOR", "1")
             .env("RUST_LOG", "info")
+            .envs(environment.iter().map(|(key, value)| (*key, value)))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -243,6 +264,224 @@ async fn reply_status(stream: &mut TcpStream, status: u16, body: &str) {
         .await
         .expect("reply to collector");
     stream.shutdown().await.expect("close response");
+}
+
+#[tokio::test]
+async fn backend_uses_proxy_while_inventory_and_attestation_connect_directly() {
+    check_proxy_routes(true, false, None, None).await;
+}
+
+#[tokio::test]
+async fn backend_and_bmc_use_different_proxies() {
+    check_proxy_routes(true, true, None, None).await;
+}
+
+#[tokio::test]
+async fn bmc_proxy_does_not_proxy_backend_requests() {
+    check_proxy_routes(false, true, None, None).await;
+}
+
+#[tokio::test]
+async fn backend_no_proxy_does_not_bypass_bmc_proxy() {
+    check_proxy_routes(true, true, Some("127.0.0.1"), None).await;
+}
+
+#[tokio::test]
+async fn bmc_no_proxy_does_not_bypass_backend_proxy() {
+    check_proxy_routes(true, true, None, Some("127.0.0.0/8")).await;
+}
+
+#[tokio::test]
+async fn unprefixed_proxies_are_ignored_by_collector_clients() {
+    check_proxy_routes(false, false, None, None).await;
+}
+
+#[tokio::test]
+async fn wildcard_bmc_bypass_includes_ip_destinations() {
+    check_proxy_routes(true, true, None, Some("*")).await;
+}
+
+#[tokio::test]
+async fn wildcard_backend_bypass_includes_ip_destinations() {
+    check_proxy_routes(true, true, Some("unused.example,  *  ,192.0.2.0/24"), None).await;
+}
+
+async fn count_bmc_tls_connections(
+    listener: TcpListener,
+    counter: std::sync::Arc<AtomicU64>,
+    connect_proxy: bool,
+) {
+    while let Ok((mut stream, _)) = listener.accept().await {
+        if connect_proxy {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("CONNECT 127.0.0.1:"), "{line}");
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        // Observe the direct or tunneled TLS handshake, then fail collection.
+        // Backend uploads still exercise the complete runtime workflow.
+        let mut first_byte = [0];
+        stream.read_exact(&mut first_byte).await.unwrap();
+        assert_eq!(first_byte[0], 22, "BMC connection starts with TLS");
+        counter.fetch_add(1, Ordering::SeqCst);
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_proxy_routes(
+    backend_proxy: bool,
+    bmc_proxy: bool,
+    backend_bypass: Option<&str>,
+    bmc_bypass: Option<&str>,
+) {
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let bmc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bmc_port = bmc.local_addr().unwrap().port();
+    let forward_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forward_url = format!("http://{}", forward_proxy.local_addr().unwrap());
+    let direct = std::sync::Arc::new(AtomicU64::new(0));
+    let forwarded = std::sync::Arc::new(AtomicU64::new(0));
+    let bmc_task = tokio::spawn(count_bmc_tls_connections(bmc, direct.clone(), false));
+    let proxy_task = tokio::spawn(count_bmc_tls_connections(
+        forward_proxy,
+        forwarded.clone(),
+        true,
+    ));
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let ambient_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ambient_url = format!("http://{}", ambient_proxy.local_addr().unwrap());
+    let mut environment = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ]
+    .map(|key| (key, ambient_url.clone()))
+    .to_vec();
+    let backend_url = if backend_proxy && backend_bypass.is_none() {
+        "http://backend.example.test".to_string()
+    } else {
+        format!("http://127.0.0.1:{proxy_port}")
+    };
+    let routed_base = if backend_proxy && backend_bypass.is_none() {
+        backend_url.as_str()
+    } else {
+        ""
+    };
+    environment.extend([
+        // An ambient bypass must not mask accidental proxy discovery.
+        ("NO_PROXY", String::new()),
+        ("no_proxy", String::new()),
+        ("FLEETINT_BACKEND_URL", backend_url.clone()),
+        (
+            "FLEETINT_BACKEND_HTTP_PROXY",
+            if backend_proxy {
+                proxy_url.clone()
+            } else {
+                String::new()
+            },
+        ),
+        ("FLEETINT_BACKEND_HTTPS_PROXY", String::new()),
+        (
+            "FLEETINT_BACKEND_NO_PROXY",
+            backend_bypass.unwrap_or("").into(),
+        ),
+        ("FLEETINT_BMC_HTTP_PROXY", String::new()),
+        (
+            "FLEETINT_BMC_HTTPS_PROXY",
+            if bmc_proxy {
+                forward_url
+            } else {
+                String::new()
+            },
+        ),
+        ("FLEETINT_BMC_NO_PROXY", bmc_bypass.unwrap_or("").into()),
+    ]);
+    let mut runtime = Runtime::launch_with_env(proxy_port, bmc_port, 86400, 1, 1, 0, &environment);
+
+    let (mut enrollment, request) = accept_request(&proxy).await;
+    assert!(
+        request.starts_with(&format!("POST {routed_base}/v1/agent/enroll ")),
+        "{request}"
+    );
+    reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
+    let (mut inventory, request) = accept_request_within(&proxy, Duration::from_secs(15)).await;
+    assert!(
+        request.starts_with(&format!("PUT {routed_base}/v1/agent/oob_nodes ")),
+        "{request}"
+    );
+    let connections = if bmc_proxy && bmc_bypass.is_none() {
+        &forwarded
+    } else {
+        &direct
+    };
+    let other = if bmc_proxy && bmc_bypass.is_none() {
+        &direct
+    } else {
+        &forwarded
+    };
+    let inventory_connections = connections.load(Ordering::SeqCst);
+    assert!(
+        inventory_connections > 0,
+        "inventory must use the selected BMC transport"
+    );
+    reply(&mut inventory, r#"{"results":[{"status":"OK"}]}"#).await;
+    let (mut nonce, request) = accept_request(&proxy).await;
+    assert!(
+        request.starts_with(&format!(
+            "POST {routed_base}/v1/agent/oob_nodes/02:00:00:00:00:01/nonce "
+        )),
+        "{request}"
+    );
+    reply(&mut nonce, r#"{"nonce":"example-nonce"}"#).await;
+    let (mut attestation, request) = accept_request_within(&proxy, Duration::from_secs(15)).await;
+    assert!(
+        request.starts_with(&format!(
+            "POST {routed_base}/v1/agent/oob_nodes/attestation "
+        )),
+        "{request}"
+    );
+    assert!(
+        connections.load(Ordering::SeqCst) > inventory_connections,
+        "attestation must also use the selected BMC transport"
+    );
+    assert_eq!(
+        other.load(Ordering::SeqCst),
+        0,
+        "BMC transport must not cross over or fall back"
+    );
+    reply(
+        &mut attestation,
+        r#"{"results":[{"bmcMac":"02:00:00:00:00:01","status":"OK"}]}"#,
+    )
+    .await;
+    runtime.signal("-TERM").await;
+    runtime.expect_clean_exit().await;
+    assert!(
+        timeout(Duration::from_millis(50), ambient_proxy.accept())
+            .await
+            .is_err(),
+        "collector must never connect to an ambient proxy"
+    );
+    bmc_task.abort();
+    proxy_task.abort();
 }
 
 #[tokio::test]

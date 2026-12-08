@@ -246,12 +246,31 @@ Changing reporting metadata does not start or stop a service. When omitting a co
 
 ## Proxy and TLS
 
-Set `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` in `service.conf` when needed. Keep loopback traffic outside the proxy and add the BMC addresses or subnets that should be reached directly, for example:
+Configure backend egress and BMC access independently in `service.conf`. The collector and OTel gateway share backend settings; the collector and bundled NICo hardware-health service share BMC settings. Each route connects directly when its proxy variables are unset or empty.
+
+Proxy URLs must not contain credentials. URLs containing credentials are rejected without echoing the supplied value.
+
+| Variable | Applies to |
+| --- | --- |
+| `FLEETINT_BACKEND_HTTP_PROXY` | Backend HTTP requests. |
+| `FLEETINT_BACKEND_HTTPS_PROXY` | Backend HTTPS requests, including gateway enrollment and telemetry export. |
+| `FLEETINT_BACKEND_NO_PROXY` | Backend destinations that should bypass the backend proxy. |
+| `FLEETINT_BMC_HTTP_PROXY` | BMC HTTP requests. |
+| `FLEETINT_BMC_HTTPS_PROXY` | BMC HTTPS requests for inventory, attestation, and NICo health. |
+| `FLEETINT_BMC_NO_PROXY` | Destinations that should bypass the BMC proxy; defaults to `localhost,127.0.0.1` in the package. |
+
+For a bastion with direct BMC access and proxied backend egress, set:
 
 ```ini
-HTTPS_PROXY=http://proxy.example.com:3128
-NO_PROXY=localhost,127.0.0.1,192.0.2.10,192.0.2.11
+FLEETINT_BACKEND_HTTPS_PROXY=http://egress-proxy.example.com:3128
+FLEETINT_BMC_NO_PROXY=localhost,127.0.0.1
 ```
+
+If BMC access also requires a forward proxy, add `FLEETINT_BMC_HTTPS_PROXY=http://bmc-proxy.example.com:3128`. The variable name selects the destination protocol: an HTTP CONNECT proxy for an HTTPS destination still uses an `http://` proxy URL. Each `NO_PROXY` list accepts hostnames, domain suffixes, IP addresses, CIDR ranges, or `*` and affects only its own route. Keep loopback addresses in the BMC list so NICo can send telemetry directly to the local gateway.
+
+A standalone `*` entry, including one within a comma-separated list, bypasses that route's forward proxies for all DNS names, IPv4 addresses, and IPv6 addresses. Whitespace around entries is ignored. The collector still validates configured forward-proxy URLs before applying the bypass.
+
+Backend and Redfish clients use only their prefixed variables, ignoring unprefixed `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. The package launchers translate backend variables into standard variables only for the gateway process, and BMC variables only for the NICo health process. When running `bmc-collector` directly, export the prefixed variables in its environment.
 
 The packaged collector uses HTTPS and skips BMC certificate verification by default, matching Helm and allowing collection from BMCs with self-signed certificates. To verify BMC certificates, set `FLEETINT_BMC_INSECURE_TLS=false` in `service.conf` and ensure the host trusts the BMC certificates. Restart the collector after changing this setting.
 

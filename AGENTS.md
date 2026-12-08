@@ -15,6 +15,7 @@ This file applies to the entire repository. Keep changes focused and use the lin
 
 - `src/`: CLI, runtime orchestration, enrollment, and backend session lifecycle.
 - `crates/backend-client/`: shared backend HTTP policy, enrollment transport, and typed errors.
+- `crates/http-proxy/`: explicit proxy environment selection shared by backend and BMC clients.
 - `crates/bmc-dispatch/`: shared per-BMC admission, rate limiting, and fairness.
 - `crates/bmc-inventory/`: configuration, Redfish inventory, models, and sinks.
 - `crates/bmc-attestation/`: nonce, evidence collection, and attestation upload.

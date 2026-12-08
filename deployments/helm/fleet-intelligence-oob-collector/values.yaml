@@ -36,7 +36,7 @@ telemetry:
 imagePullSecrets: []
 # - name: registry-pull-secret
 
-# Proxy URLs must not contain credentials.
+# Backend egress for the collector and OTel gateway. URLs must not contain credentials.
 proxy:
   enabled: false
   httpProxy: ""
@@ -46,6 +46,13 @@ proxy:
 
 bmcCollector:
   enabled: true
+  # BMC forward proxy for inventory, attestation, and bundled NICo health.
+  proxy:
+    enabled: false
+    httpProxy: ""
+    httpsProxy: ""
+    allProxy: ""
+    noProxy: localhost,127.0.0.1,.svc,.cluster.local
   image:
     repository: nvcr.io/nvidia/fleet-intelligence/oob-collector
     # An empty tag uses the chart version.

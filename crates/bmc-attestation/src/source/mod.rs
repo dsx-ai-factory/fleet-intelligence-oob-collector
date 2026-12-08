@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use bmc_dispatch::{DispatchError, FailureKind, RequestGate};
+use http_proxy::{ProxyScope, client_builder};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -200,7 +201,7 @@ impl RedfishAttestationSource {
         if task_poll_interval.is_zero() {
             return Err("task poll interval must be greater than zero".into());
         }
-        let client = reqwest::Client::builder()
+        let client = client_builder(ProxyScope::Bmc)?
             .user_agent(USER_AGENT)
             .timeout(request_timeout)
             .connect_timeout(request_timeout.min(Duration::from_secs(10)))

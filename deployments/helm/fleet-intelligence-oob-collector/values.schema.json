@@ -117,6 +117,7 @@
         "logLevel": {"type": "string", "enum": ["trace", "debug", "info", "warn", "error", "off"]},
         "intervalSeconds": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "targetConcurrency": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "proxy": {"$ref": "#/properties/proxy"},
         "redfish": {
           "type": "object",
           "additionalProperties": false,
