@@ -24,6 +24,10 @@ Publishing images and charts requires a tag ref matching the version input and t
 
 After the workflow succeeds, verify that the public NGC images and chart for that version are downloadable and match the built image digests and chart checksum. Verify the host-package assets in the draft GitHub release reserved by the workflow, then publish that existing draft. The draft must contain four packages (DEB and RPM for `amd64` and `arm64`), `checksums.txt`, `checksums.txt.asc`, `fleet-intelligence.pub.asc`, and `verify-linux-package-signature.sh`. Publishing a stable GitHub release automatically runs **Publish Fern Docs**, which builds versioned documentation from release tags. Tag pushes and draft releases do not publish docs. Mark RC releases as prereleases; they do not publish docs.
 
+## BMC TLS compatibility note for the next release
+
+Include this breaking change in the next release notes: the collector CLI now skips BMC certificate verification by default, including direct container invocations and custom scripts or systemd units that omit `--insecure-tls`. To retain verification, pass `--insecure-tls=false` after the subcommand and install the BMC CA in the host or container trust store. Explicit Helm `bmcCollector.redfish.insecureTls: false` and host-package `FLEETINT_BMC_INSECURE_TLS=false` settings retain verification. Backend and endpoint-provider TLS verification are independent.
+
 ## Host-package signing and retries
 
 `scripts/package-release.cjs` handles GitHub draft reservation and asset uploads. `scripts/package-signing.sh release <dist-directory> <version>` signs the packages and checksum manifest, verifies the returned signatures, and assembles the release files. Its `packages` and `manifest` commands support signing those artifacts individually. `scripts/verify-package-release.sh` checks a complete release; `scripts/verify-linux-package-signature.sh` is also shipped as the standalone package verifier.

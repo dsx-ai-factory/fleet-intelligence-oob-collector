@@ -476,6 +476,80 @@ async fn unix_socket_permissions_stale_cleanup_and_existing_files() {
 }
 
 #[tokio::test]
+async fn unix_shutdown_preserves_replaced_socket_and_regular_file() {
+    for replacement_socket in [false, true] {
+        let path = socket_path();
+        let moved = path.with_extension("old");
+        let listener = bind_socket(&path).await.unwrap();
+        let owned = SocketFile::new(path.clone()).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        let replacement = if replacement_socket {
+            Some(bind_socket(&path).await.unwrap())
+        } else {
+            std::fs::write(&path, "operator file").unwrap();
+            None
+        };
+        drop(owned);
+        assert!(path.exists());
+        if replacement_socket {
+            tokio::net::UnixStream::connect(&path).await.unwrap();
+        } else {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "operator file");
+        }
+        drop((replacement, listener));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(moved).unwrap();
+    }
+    let path = socket_path();
+    let listener = bind_socket(&path).await.unwrap();
+    drop(SocketFile::new(path.clone()).unwrap());
+    assert!(!path.exists());
+    drop(listener);
+}
+
+#[tokio::test]
+async fn unix_shutdown_deadline_is_a_clean_stop_with_an_incomplete_request() {
+    use tokio::io::AsyncWriteExt;
+
+    let path = socket_path();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve(
+        Arc::new(crate::StaticEndpointSource::new(Vec::new())),
+        None,
+        Config {
+            mode: ServerMode::Unix(path.clone()),
+            ..Config::default()
+        },
+        async {
+            stopped.await.unwrap();
+            Ok(())
+        },
+    ));
+    let mut connection = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(connection) = tokio::net::UnixStream::connect(&path).await {
+                break connection;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    connection.write_all(format!(
+        "POST /v1/endpoints/{MAC}/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
+    ).as_bytes()).await.unwrap();
+    // Let the handler start receiving the body before initiating the drain.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(12), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn disabled_server_does_no_discovery_and_shutdown_cancels_initial_discovery() {
     struct Pending;
     #[async_trait::async_trait]
@@ -669,6 +743,79 @@ async fn missing_profile_disables_grants_without_revoking_the_existing_session()
     assert_eq!(response["token"], "fixture-token-1");
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn renamed_profile_keeps_its_session_when_the_new_profile_is_missing() {
+    let fixture = Fixture::new().await;
+    fixture.token(json!({})).await.error_for_status().unwrap();
+    let mut endpoints = fixture.endpoints().await;
+    endpoints[0].credentials_profile = Some("renamed".into());
+    let credentials = credential_store(json!({"profiles": {"renamed": {
+        "username": "fixture-user", "password": "fixture-password"
+    }}}));
+    fixture
+        .provider
+        .accept(endpoints.clone().into(), Some(&credentials))
+        .await
+        .unwrap();
+    fixture
+        .provider
+        .accept(endpoints.clone().into(), Some(&credential_store(json!({}))))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.token(json!({})).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fixture
+        .provider
+        .accept(endpoints.into(), Some(&credentials))
+        .await
+        .unwrap();
+    let response = fixture
+        .token(json!({}))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(response["token"], "fixture-token-1");
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn transport_default_port_is_shared_by_discovery_deduplication_and_login() {
+    for (https, expected_port) in [(false, 80), (true, 443)] {
+        let fixture = Fixture::new().await;
+        let provider = Arc::new(Provider {
+            registry: RwLock::new(Registry {
+                valid_until: now(),
+                endpoints: BTreeMap::new(),
+            }),
+            hardware: fixture.provider.hardware.clone(),
+            bmc_https: https,
+        });
+        let mut endpoints = fixture.endpoints().await;
+        endpoints[0].port = None;
+        let mut duplicate = endpoints[0].clone();
+        duplicate.mac = "00:11:22:33:44:66".parse().unwrap();
+        duplicate.port = Some(expected_port);
+        endpoints.push(duplicate);
+        let mut explicit = endpoints[0].clone();
+        explicit.mac = "00:11:22:33:44:77".parse().unwrap();
+        explicit.port = Some(8443);
+        endpoints.push(explicit);
+        provider
+            .accept(endpoints.into(), Some(&credentials("fixture-password")))
+            .await
+            .unwrap();
+        let registry = provider.registry.read().await;
+        assert_eq!(registry.endpoints.len(), 2);
+        assert_eq!(registry.endpoints[MAC].record.port, expected_port);
+        assert_eq!(registry.endpoints[MAC].endpoint.port, Some(expected_port));
+        assert_eq!(registry.endpoints["00:11:22:33:44:77"].record.port, 8443);
+    }
 }
 
 #[tokio::test]

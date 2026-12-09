@@ -23,7 +23,7 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use tokio::sync::{Mutex, RwLock};
 
 use wire::{Endpoint, SessionGrant, SessionRequest, Snapshot};
@@ -157,7 +157,7 @@ impl Provider {
         let mut registry = self.registry.write().await;
         let mut endpoints = BTreeMap::new();
         for endpoint in snapshot.iter() {
-            let record = Endpoint::from(endpoint);
+            let record = Endpoint::new(endpoint, self.bmc_https);
             if endpoint.port == Some(0)
                 || endpoints.contains_key(&record.id)
                 || addresses.contains(&(endpoint.ip, record.port))
@@ -187,12 +187,16 @@ impl Provider {
                 same_credentials(previous.credentials.as_deref(), resolved.as_deref())
             });
             let previous = binding.filter(|previous| {
-                previous.record == record && previous.credentials_available == credentials_available
+                previous.record == record
+                    && previous.credentials_available == credentials_available
+                    && previous.endpoint.credentials_profile == endpoint.credentials_profile
             });
             let endpoint = previous.cloned().unwrap_or_else(|| {
+                let mut endpoint = endpoint.clone();
+                endpoint.port = Some(record.port);
                 Arc::new(ManagedEndpoint {
                     record: record.clone(),
-                    endpoint: endpoint.clone(),
+                    endpoint,
                     credentials: resolved,
                     credentials_available,
                     active: binding
@@ -343,13 +347,14 @@ pub async fn serve(
     {
         ServerMode::Unix(path) => {
             let listener = bind_socket(&path).await?;
+            let socket = SocketFile::new(path)?;
             tracing::info!("endpoint provider listening on Unix socket");
             let server = axum::serve(listener, provider.clone().router())
                 .with_graceful_shutdown(async move {
                     let _ = stopped.changed().await;
                 })
                 .into_future();
-            (Box::pin(server), Some(SocketFile(path)))
+            (Box::pin(server), Some(socket))
         }
         ServerMode::Tcp { addr, .. } => {
             let listener = std::net::TcpListener::bind(addr)?;
@@ -392,7 +397,12 @@ pub async fn serve(
         }
     }
     let _ = stop.send(true);
-    tokio::time::timeout(Duration::from_secs(10), server).await??;
+    match tokio::time::timeout(Duration::from_secs(10), server).await {
+        Ok(result) => result?,
+        Err(_) => {
+            tracing::warn!("endpoint server shutdown timed out; closing remaining connections")
+        }
+    }
     Ok(())
 }
 
@@ -430,10 +440,32 @@ async fn bind_socket(path: &std::path::Path) -> io::Result<tokio::net::UnixListe
     Ok(listener)
 }
 
-struct SocketFile(PathBuf);
+struct SocketFile {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl SocketFile {
+    fn new(path: PathBuf) -> io::Result<Self> {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
+            && metadata.file_type().is_socket()
+            && metadata.dev() == self.device
+            && metadata.ino() == self.inode
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

@@ -284,7 +284,7 @@ bmc-collector discover --config config.nico.example.toml
 
 The packaged collector uses HTTPS and skips BMC certificate verification by default, matching Helm and allowing collection from BMCs with self-signed certificates. To verify BMC certificates, set `FLEETINT_BMC_INSECURE_TLS=false` in `service.conf` and ensure the host trusts the BMC certificates. Restart the collector after changing this setting.
 
-When running the collector CLI directly, certificate verification is enabled unless you pass `--insecure-tls`. NICo's BMC certificate handling is separate and does not verify BMC certificates. Backend TLS verification remains enabled for the collector and gateway.
+When running the collector CLI directly, BMC certificate verification is skipped by default. Set `--insecure-tls=false` to verify BMC certificates. NICo's BMC certificate handling is separate and does not verify BMC certificates. Backend TLS verification remains enabled for the collector and gateway.
 
 ## Apply changes
 

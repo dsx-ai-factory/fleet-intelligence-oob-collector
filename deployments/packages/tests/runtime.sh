@@ -129,7 +129,7 @@ setpriv --reuid=fleetint-oob --regid=fleetint-oob --clear-groups -- \
 collector_pid=$!
 wait_for "$collector_pid" test -e "$work/collector-enrolled"
 tr '\0' ' ' < "/proc/$collector_pid/cmdline" > "$work/collector-arguments"
-grep -Fq -- '--insecure-tls' "$work/collector-arguments"
+grep -Eq -- '(^| )--insecure-tls( |$)' "$work/collector-arguments"
 grep -Fq -- '--target-concurrency 3' "$work/collector-arguments"
 grep -Fq -- '--bmc-max-in-flight 1' "$work/collector-arguments"
 grep -Fq -- '--bmc-requests-per-second 4' "$work/collector-arguments"
@@ -159,4 +159,16 @@ gateway_pid=
 stop_daemon "$collector_pid" INT
 collector_pid=
 test -e "$work/collector-uploaded"
+# Explicit verification must survive the installed launcher's argument handling.
+rm "$work/collector-enrolled"
+setpriv --reuid=fleetint-oob --regid=fleetint-oob --clear-groups -- \
+    env FLEETINT_SERVICE_KEY_FILE="$credentials/service-key" FLEETINT_DISABLE_LATENCY_PROBE=true \
+    FLEETINT_BMC_INSECURE_TLS=false FLEETINT_BACKEND_URL=http://127.0.0.1:18888 \
+    /bin/sh -ec "exec $start" > "$work/collector-verified-tls.log" 2>&1 &
+collector_pid=$!
+wait_for "$collector_pid" test -e "$work/collector-enrolled"
+tr '\0' '\n' < "/proc/$collector_pid/cmdline" > "$work/collector-verified-arguments"
+grep -Fxq -- '--insecure-tls=false' "$work/collector-verified-arguments"
+stop_daemon "$collector_pid" INT
+collector_pid=
 printf 'Installed daemon runtime checks passed\n'

@@ -25,14 +25,14 @@ pub(super) struct Endpoint {
     pub labels: BTreeMap<String, String>,
 }
 
-impl From<&DiscoveredEndpoint> for Endpoint {
-    fn from(endpoint: &DiscoveredEndpoint) -> Self {
+impl Endpoint {
+    pub(super) fn new(endpoint: &DiscoveredEndpoint, bmc_https: bool) -> Self {
         let mac = endpoint.mac.to_string().to_uppercase();
         Self {
             id: mac.clone(),
             mac,
             ip: endpoint.ip,
-            port: endpoint.port.unwrap_or(443),
+            port: endpoint.port.unwrap_or(if bmc_https { 443 } else { 80 }),
             kind: endpoint.kind,
             name: endpoint.name.clone(),
             compute_zone: endpoint.compute_zone.clone(),

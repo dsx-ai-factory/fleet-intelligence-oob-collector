@@ -30,6 +30,8 @@ The OOB collector enrolls with Fleet Intelligence and uploads inventory from con
 
 ## Documentation
 
+The collector CLI, including direct container invocations such as `docker run <image> run ...`, skips BMC certificate verification by default. Pass `--insecure-tls=false` after the subcommand to verify BMC certificates, and install the BMC CA in the container's trust store. See [proxy and TLS configuration](docs/configuration.md#proxy-and-tls) for trust settings. Backend TLS verification remains enabled.
+
 - For Kubernetes and Linux installation, target discovery, credentials, and troubleshooting, see the [OOB Collector documentation](https://docs.nvidia.com/fleet-intel/oob-collector). Choose the version that matches your Helm chart or Linux package release.
 - For service setup and the dashboard, see the [Fleet Intelligence service documentation](https://docs.nvidia.com/fleet-intel).
 
