@@ -30,9 +30,7 @@ paths:
                         port: {type: integer}
                         kind: {type: string, enum: [compute, nvswitch, power_shelf, unknown]}
                         name: {type: [string, 'null']}
-                        compute_zone: {type: [string, 'null']}
-                        node_group: {type: [string, 'null']}
-                        labels: {type: object, description: Effective NICo labels including shared defaults and generated identity labels, additionalProperties: {type: string}}
+                        labels: {type: object, description: "Configured labels (shared defaults merged with per-endpoint labels) plus compute_zone and node_group when set. Consumers apply their own label rules.", additionalProperties: {type: string}}
         '503': {description: Snapshot unavailable or expired}
   /v1/endpoints/{id}/token:
     post:

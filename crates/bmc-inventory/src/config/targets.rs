@@ -115,20 +115,33 @@ impl SourceConfig {
             .collect()
     }
 
-    /// Discover endpoints after normalizing placement and validating labels
-    /// independently. Invalid records are skipped without hiding healthy peers.
-    pub async fn discover_for_health(&self) -> Result<Vec<Endpoint>, Box<dyn Error>> {
-        let mut valid = Vec::new();
+    /// Discover endpoints for the endpoint API: effective placement and
+    /// shared labels merged with each endpoint's own. Labels are served as
+    /// configured; consumers apply their own label rules. Records whose
+    /// placement cannot be normalized are skipped without hiding healthy peers.
+    pub async fn discover_endpoints(&self) -> Result<Vec<Endpoint>, Box<dyn Error>> {
         let endpoints = self
             .source
             .discover()
             .await
             .map_err(|error| error as Box<dyn Error>)?;
+        let defaults = &self.settings.defaults;
+        let mut valid = Vec::new();
         for endpoint in endpoints.iter() {
-            match self.settings.defaults.health_endpoint(endpoint, "endpoint") {
-                Ok(normalized) => valid.push(normalized),
+            match defaults.effective(endpoint, "endpoint") {
+                Ok((name, compute_zone, node_group)) => {
+                    let mut labels = defaults.labels.clone();
+                    labels.extend(endpoint.labels.clone());
+                    valid.push(Endpoint {
+                        name,
+                        compute_zone,
+                        node_group,
+                        labels,
+                        ..endpoint.clone()
+                    });
+                }
                 Err(error) => {
-                    tracing::warn!(bmc_mac = %endpoint.mac, %error, "skipping invalid health endpoint");
+                    tracing::warn!(bmc_mac = %endpoint.mac, %error, "skipping invalid endpoint");
                 }
             }
         }
@@ -637,43 +650,8 @@ fn resolve_endpoints(
             }
             (String::new(), String::new())
         };
-        let normalized = defaults.health_endpoint(endpoint, &context)?;
-        let Endpoint {
-            name,
-            compute_zone,
-            node_group,
-            labels,
-            ..
-        } = normalized;
-        if !macs.insert(endpoint.mac) {
-            return Err(format!("{identity}: duplicates BMC MAC {}", endpoint.mac).into());
-        }
-        targets.push(Target {
-            kind: endpoint.kind,
-            name,
-            compute_zone,
-            node_group,
-            ip: endpoint.ip,
-            port: endpoint.port,
-            mac: endpoint.mac,
-            address: endpoint.address(),
-            credentials_profile: endpoint.credentials_profile.clone(),
-            username,
-            password,
-            labels,
-        });
-    }
-    Ok(targets)
-}
-
-impl EndpointDefaults {
-    fn health_endpoint(
-        &self,
-        endpoint: &Endpoint,
-        context: &str,
-    ) -> Result<Endpoint, Box<dyn Error>> {
-        let (name, compute_zone, node_group) = self.effective(endpoint, context)?;
-        let mut labels = self.labels.clone();
+        let (name, compute_zone, node_group) = defaults.effective(endpoint, &context)?;
+        let mut labels = defaults.labels.clone();
         labels.extend(endpoint.labels.clone());
         validate_nico_labels(&format!("{context}.labels"), &labels)?;
         let internal_label_count = 1
@@ -696,14 +674,25 @@ impl EndpointDefaults {
                 labels.insert(key.into(), value.clone());
             }
         }
-        Ok(Endpoint {
+        if !macs.insert(endpoint.mac) {
+            return Err(format!("{identity}: duplicates BMC MAC {}", endpoint.mac).into());
+        }
+        targets.push(Target {
+            kind: endpoint.kind,
             name,
             compute_zone,
             node_group,
+            ip: endpoint.ip,
+            port: endpoint.port,
+            mac: endpoint.mac,
+            address: endpoint.address(),
+            credentials_profile: endpoint.credentials_profile.clone(),
+            username,
+            password,
             labels,
-            ..endpoint.clone()
-        })
+        });
     }
+    Ok(targets)
 }
 
 fn validate_nico_labels(
@@ -742,58 +731,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn served_labels_match_static_nico_rendering_with_defaults_and_target_overrides() {
+    async fn served_endpoints_merge_shared_labels_and_skip_only_invalid_placement() {
         let path = write_test_config(
-            "health-label-parity",
+            "served-endpoint-labels",
             r#"
             compute_zone = "zone-default"
-            node_group = "group-default"
             labels = { site = "shared", owner = "default-owner" }
             [[targets]]
             name = "node-01"
             ip = "192.0.2.1"
             mac = "00:11:22:33:44:55"
-            credentials_profile = "bmc"
-            labels = { owner = "target-owner", rack = "rack-1" }
+            labels = { owner = "target-owner", "rack-id" = "r1" }
             [[targets]]
-            kind = "nvswitch"
-            name = "switch-01"
-            compute_zone = "zone-override"
             ip = "192.0.2.2"
             mac = "00:11:22:33:44:66"
-            credentials_profile = "bmc"
+            name = " "
         "#,
         );
         let _cleanup = TestFileCleanup(path.clone());
         let selected = load_provider_source_config(path.to_str().unwrap())
             .await
             .unwrap();
-        let served = selected.discover_for_health().await.unwrap();
-        let collection = load_provider_collection_config(path.to_str().unwrap())
-            .await
-            .unwrap();
-        let rendered = super::super::render_nico_config(
-            &collection,
-            &super::super::NicoConfigOptions::default(),
-        )
-        .unwrap();
-        let rendered: toml::Value = toml::from_str(&rendered).unwrap();
-        let static_targets = rendered["endpoint_sources"]["static_bmc_endpoints"]
-            .as_array()
-            .unwrap();
-        assert_eq!(served.len(), static_targets.len());
-        for (served, static_target) in served.iter().zip(static_targets) {
-            let labels: BTreeMap<String, String> =
-                static_target["labels"].clone().try_into().unwrap();
-            assert_eq!(served.labels, labels);
-        }
-        assert_eq!(served[0].labels["machine_name"], "node-01");
-        assert_eq!(served[0].labels["compute_zone"], "zone-default");
-        assert_eq!(served[0].labels["node_group"], "group-default");
-        assert_eq!(served[0].labels["oob"], "true");
-        assert_eq!(served[0].labels["site"], "shared");
-        assert_eq!(served[0].labels["owner"], "target-owner");
-        assert_eq!(served[1].labels["compute_zone"], "zone-override");
+        let served = selected.discover_endpoints().await.unwrap();
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0].name.as_deref(), Some("node-01"));
+        assert_eq!(served[0].compute_zone.as_deref(), Some("zone-default"));
+        assert_eq!(
+            served[0].labels,
+            BTreeMap::from([
+                ("owner".into(), "target-owner".into()),
+                ("rack-id".into(), "r1".into()),
+                ("site".into(), "shared".into()),
+            ])
+        );
     }
 
     #[tokio::test]
@@ -832,7 +802,7 @@ mod tests {
         let selected = load_provider_source_config(path.to_str().unwrap())
             .await
             .unwrap();
-        assert_eq!(selected.discover_for_health().await.unwrap().len(), 5);
+        assert_eq!(selected.discover_endpoints().await.unwrap().len(), 5);
         let config = load_provider_collection_config(path.to_str().unwrap())
             .await
             .unwrap();

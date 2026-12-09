@@ -20,14 +20,23 @@ pub(super) struct Endpoint {
     pub port: u16,
     pub kind: EndpointKind,
     pub name: Option<String>,
-    pub compute_zone: Option<String>,
-    pub node_group: Option<String>,
+    /// Endpoint labels plus `compute_zone` and `node_group` when set.
     pub labels: BTreeMap<String, String>,
 }
 
 impl Endpoint {
     pub(super) fn new(endpoint: &DiscoveredEndpoint, bmc_https: bool) -> Self {
         let mac = endpoint.mac.to_string().to_uppercase();
+        // Placement travels as ordinary labels and overrides same-named ones.
+        let mut labels = endpoint.labels.clone();
+        for (key, value) in [
+            ("compute_zone", &endpoint.compute_zone),
+            ("node_group", &endpoint.node_group),
+        ] {
+            if let Some(value) = value {
+                labels.insert(key.into(), value.clone());
+            }
+        }
         Self {
             id: mac.clone(),
             mac,
@@ -35,9 +44,7 @@ impl Endpoint {
             port: endpoint.port.unwrap_or(if bmc_https { 443 } else { 80 }),
             kind: endpoint.kind,
             name: endpoint.name.clone(),
-            compute_zone: endpoint.compute_zone.clone(),
-            node_group: endpoint.node_group.clone(),
-            labels: endpoint.labels.clone(),
+            labels,
         }
     }
 }

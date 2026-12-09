@@ -133,18 +133,24 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         })
         .await
         .unwrap();
-        assert_eq!(snapshot["endpoints"].as_array().unwrap().len(), 2);
+        // Only the blank-name record is skipped; label rules belong to consumers.
+        let endpoints = snapshot["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), 3);
+        assert_eq!(endpoints[2]["labels"]["rack-id"], "invalid");
         let endpoint = &snapshot["endpoints"][0];
         assert_eq!(endpoint["id"], "00:11:22:33:44:55");
         assert_eq!(endpoint["name"], "fixture-node");
-        assert_eq!(endpoint["compute_zone"], "fixture-zone");
-        assert_eq!(endpoint["node_group"], "fixture-group");
-        assert_eq!(endpoint["labels"]["rack"], "fixture-rack");
-        assert_eq!(endpoint["labels"]["site"], "shared-site");
-        assert_eq!(endpoint["labels"]["machine_name"], "fixture-node");
-        assert_eq!(endpoint["labels"]["compute_zone"], "fixture-zone");
-        assert_eq!(endpoint["labels"]["node_group"], "fixture-group");
-        assert_eq!(endpoint["labels"]["oob"], "true");
+        assert_eq!(
+            endpoint["labels"],
+            serde_json::json!({
+                "rack": "fixture-rack",
+                "site": "shared-site",
+                "compute_zone": "fixture-zone",
+                "node_group": "fixture-group",
+            }),
+            "labels are served as configured plus placement, without NICo-specific keys"
+        );
+        assert!(endpoint.get("compute_zone").is_none());
         let status = Command::new("kill")
             .args([signal, &child.id().unwrap().to_string()])
             .status()
