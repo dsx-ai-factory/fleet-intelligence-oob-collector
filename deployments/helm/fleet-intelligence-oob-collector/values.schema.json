@@ -14,6 +14,11 @@
     "otelGateway"
   ],
   "properties": {
+    "clusterDomain": {
+      "type": "string",
+      "maxLength": 254,
+      "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\\.?$"
+    },
     "endpointSource": {
       "type": "object",
       "additionalProperties": false,
