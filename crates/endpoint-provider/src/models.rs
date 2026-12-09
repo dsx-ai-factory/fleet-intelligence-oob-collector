@@ -35,7 +35,8 @@ pub struct Endpoint {
     pub mac: MacAddress,
     /// A reference into the separate credential store, never credential values.
     pub credentials_profile: Option<String>,
-    /// Provider/user labels only. Derived labels are built during finalization.
+    /// Source adapters supply user labels. Health-serving snapshots include the
+    /// effective NICo labels added by collector configuration.
     pub labels: BTreeMap<String, String>,
 }
 

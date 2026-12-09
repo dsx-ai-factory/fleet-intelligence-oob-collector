@@ -139,7 +139,7 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | --- | --- |
 | `discover` | Lists endpoints from the configured source without reading BMC passwords or querying hardware. |
 | `inventory` | Collects once and prints a table. Add `--format json` for JSON or `--detail` for more columns. |
-| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. |
+| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. Add `--server-mode unix` to serve the [endpoint API](docs/architecture.md#http-endpoint-provider) concurrently. |
 | `render-nico-config --output nico.toml` | Generates NICo configuration that references the credentials file without copying passwords. The Helm chart runs it in NICo's init container. |
 
 `inventory` and `run` share these options. The matching Helm values are in [collection settings](docs/configuration.md#collection-settings).
@@ -163,6 +163,15 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | `FLEETINT_SERVICE_KEY` or `--service-key` | Service key for Fleet Intelligence with the **Enroll Machines** scope. Prefer the environment variable. |
 | `--interval-seconds` | Wait time after a cycle ends before the next starts. Defaults to `86400`; `0` is treated as one second. |
 
+Endpoint serving is opt-in and accepts these `run` options. These settings currently have no environment variables or Helm values.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--server-mode` | `none` | `none` or `unix`. |
+| `--server-socket` | `/run/fleetint/endpoints.sock` in Unix mode | Unix socket with mode `0660`; its parent directory must exist. Rejected unless `--server-mode unix`. |
+
+Session requests use `--insecure-tls` like collection, use their own BMC client, and bypass inventory/attestation per-BMC request limits.
+
 `RUST_LOG` sets the log level and defaults to `info`.
 
 `render-nico-config` also accepts `--otlp-endpoint` (default `http://localhost:4317`), `--metrics-endpoint` (default `0.0.0.0:9009`), `--resource-status-firmware-poll-interval-seconds` (default `1800`), and `--disable-resource-status-collection`. The generated configuration omits `metrics.prefix` so NICo uses its own default. These options only configure NICo; they don't start a gateway. The interval controls FirmwareInventory status; System and Chassis use NICo's discovery cadence, and Manager uses NICo's manager cadence.
@@ -183,7 +192,7 @@ These notes describe how the collector works internally. Read them before changi
 | `crates/backend-client` | Backend URL validation, HTTP policy, enrollment transport, and typed HTTP errors |
 | `crates/http-proxy` | Independent backend, BMC, and endpoint-source proxy environment settings; no workspace crate dependencies |
 | `crates/bmc-dispatch` | Shared per-BMC concurrency, rate limiting, and fair scheduling |
-| `crates/endpoint-provider` | Endpoint discovery, source configuration, credential-file loading and Basic Auth resolution; shares only the HTTP proxy policy with other workspace crates |
+| `crates/endpoint-provider` | Endpoint discovery, source configuration, credential-file loading, Basic Auth resolution, HTTP discovery and Redfish session tokens; shares only the HTTP proxy policy with other workspace crates |
 | `crates/bmc-inventory` | Collector configuration, provider integration, NICo health rendering, Redfish inventory collection, mapping, and output |
 | `crates/bmc-attestation` | Nonce retrieval, GPU evidence collection, and upload |
 
