@@ -29,11 +29,11 @@ DEFAULT_NICO_SETTINGS = {
 }
 
 
-def render(settings, template="configmap.yaml", workload=None, *, use_ci_values=True):
+def render(settings, template="configmap.yaml", workload=None, *, use_ci_values=True, helm_args=()):
     """Render one chart template with explicit NICo setting overrides."""
     command = [
         "helm", "template", "test", str(CHART),
-        "--show-only", f"templates/{template}",
+        "--show-only", f"templates/{template}", *helm_args,
     ]
     if use_ci_values:
         command.extend(["--values", str(CHART / "ci/test-values.yaml")])
@@ -179,6 +179,31 @@ class NicoHelmTests(unittest.TestCase):
                 ], capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
+
+    def test_bundled_gateway_passes_service_name_and_pod_namespace(self):
+        gateway = render({}, "otel-gateway-service.yaml")
+        self.assertEqual(gateway.returncode, 0, gateway.stderr)
+        service_name = "test-fleet-intelligence-oob-collector-otel-gateway"
+        self.assertIn(f"metadata:\n  name: {service_name}\n", gateway.stdout)
+
+        nico = render({}, "nico-hardware-health-deployment.yaml")
+        self.assertEqual(nico.returncode, 0, nico.stderr)
+        self.assertRegex(nico.stdout, rf'- --kubernetes-gateway-service\s+- "{service_name}"')
+        self.assertRegex(nico.stdout, r'- --kubernetes-namespace\s+- "\$\(POD_NAMESPACE\)"')
+        self.assertRegex(nico.stdout,
+                         r'- name: POD_NAMESPACE\s+valueFrom:\s+fieldRef:\s+fieldPath: metadata\.namespace')
+        self.assertNotIn("--otlp-endpoint", nico.stdout)
+
+    def test_external_gateway_passes_explicit_endpoint(self):
+        endpoint = "https://collector.example.com:4317"
+        nico = render({}, "nico-hardware-health-deployment.yaml", helm_args=(
+            "--set", "otelGateway.enabled=false", "--set-string", f"telemetry.endpoint={endpoint}",
+        ))
+        self.assertEqual(nico.returncode, 0, nico.stderr)
+        self.assertRegex(nico.stdout, rf'- --otlp-endpoint\s+- "{re.escape(endpoint)}"')
+        self.assertNotIn("--kubernetes-gateway-service", nico.stdout)
+        self.assertNotIn("--kubernetes-namespace", nico.stdout)
+        self.assertNotIn("POD_NAMESPACE", nico.stdout)
 
     def test_bundle_defaults_without_collection_overrides(self):
         result = render({}, use_ci_values=False)
