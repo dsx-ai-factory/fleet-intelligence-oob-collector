@@ -36,6 +36,7 @@ use bmc_attestation::sink::{
 use bmc_dispatch::{Dispatcher, DispatcherConfig};
 use bmc_error::{SanitizedErrorMessage, bmc_log_address as format_bmc_log_address};
 use bmc_inventory::config;
+use bmc_inventory::diagnostics;
 use bmc_inventory::models::NodeInventory;
 use bmc_inventory::sink::{
     BackendBatchOutcome, BackendNodeOutcome, BackendSink as InventoryBackendSink, CollectorConfig,
@@ -940,6 +941,37 @@ pub async fn run_inventory(options: InventoryOptions) -> Result<(), Box<dyn Erro
         InventoryFormat::Table => TableSink::new(options.detail).write(&inventories)?,
         InventoryFormat::Json => JsonSink.write(&inventories)?,
     }
+    Ok(())
+}
+
+/// Reads the configured BMCs with these MACs, one at a time and the way
+/// inventory collection reads them, and prints a JSON report of each BMC's
+/// inventory and Redfish requests. Uploads nothing.
+pub async fn run_diagnose(
+    options: InventoryOptions,
+    bmc_macs: &[String],
+) -> Result<(), Box<dyn Error>> {
+    let collector_config = config::load_config_async(&options.config).await?;
+    let targets = diagnostics::select_targets(collector_config.targets, bmc_macs)?;
+    let dispatcher = Arc::new(start_dispatcher(&options, &targets)?);
+    let timeout = Duration::from_secs(options.timeout_seconds);
+    let recorder = Arc::new(diagnostics::Recorder::default());
+    let source = RedfishSource::new_with_proxy(
+        options.insecure_tls,
+        timeout,
+        dispatcher,
+        collector_config.bmc_proxy.as_ref(),
+    )?
+    .with_latency_probe(
+        LatencyProbe::for_run(options.latency_probe, TcpProbeConfig::default()).await,
+    )
+    .with_request_observer(recorder.clone());
+    let mut reports = Vec::with_capacity(targets.len());
+    for target in targets {
+        let inventory = source.collect(target).await;
+        reports.push(recorder.report(&inventory)?);
+    }
+    diagnostics::write_report(&reports, io::BufWriter::new(io::stdout().lock()))?;
     Ok(())
 }
 

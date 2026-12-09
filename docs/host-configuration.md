@@ -299,8 +299,28 @@ For password and service key rotation, follow [rotation and ownership](credentia
 | Service stops with exit status `2` | Invalid settings or an unreadable service key file. Check the service log, correct the setting, and restart the affected service. |
 | Collector repeatedly fails to enroll | Service key validity and scope, backend addresses, host connectivity, proxy, and backend certificate trust. |
 | Inventory cannot read a BMC | Target address/MAC, credential profile or MAC override, and BMC certificate trust if you enabled verification. See [proxy and TLS](host-configuration.md#proxy-and-tls). |
+| A BMC's inventory is missing or wrong, and the log doesn't say why | [Collect a diagnostics report](#collect-diagnostics-for-a-bmc) and review it. |
 | Gateway fails with `bind: address already in use` | Identify the occupied listener and follow [resolve a port conflict](#resolve-a-port-conflict). |
 | NICo fails before starting | TOML syntax, a readable credentials file, and valid `[nico_health]` settings. |
 | Services run but telemetry is absent | BMC credentials, NICo logs, the OTLP destination, all gateway URLs, and gateway enrollment/export errors. |
 
 Optional local health checks are available at `http://127.0.0.1:9009/livez` for NICo and `http://127.0.0.1:13133/` for the gateway. Confirm fresh inventory and telemetry in Fleet Intelligence to verify collection and export.
+
+### Collect diagnostics for a BMC
+
+The `diagnose` command reads a BMC once, uploads nothing, and saves a JSON report of its Redfish requests. [Collect diagnostics for a BMC](installation.md#collect-diagnostics-for-a-bmc) describes the report and how it is cleaned. Run this as a user who can use `sudo`. It saves the report in your working directory as a new file named with the current UTC time, and makes the file readable only by you:
+
+```bash
+(umask 077; set -C; sudo -u fleetint-oob /usr/bin/bmc-collector diagnose \
+  --config /etc/fleetint-oob/config.toml --insecure-tls \
+  --bmc-mac 'your-bmc-mac' > "diagnostics-$(date -u +%Y%m%dT%H%M%SZ).json")
+```
+
+`set -C` stops the command if a file with that name already exists. To read the BMC the way the service does, match the settings in `service.conf`:
+
+- Remove `--insecure-tls` if you set `FLEETINT_BMC_INSECURE_TLS=false`.
+- Add `--disable-latency-probe` if you set `FLEETINT_DISABLE_LATENCY_PROBE=true`.
+- If you changed `FLEETINT_TIMEOUT_SECONDS`, `FLEETINT_BMC_MAX_IN_FLIGHT`, or `FLEETINT_BMC_REQUESTS_PER_SECOND`, add `--timeout-seconds`, `--bmc-max-in-flight`, `--bmc-requests-per-second`, and `--bmc-burst` with the same values. The service uses the requests-per-second value as the burst.
+- If you set `FLEETINT_BMC_HTTPS_PROXY` or `FLEETINT_BMC_HTTP_PROXY`, pass them and `FLEETINT_BMC_NO_PROXY` with the same values, because `sudo` doesn't keep them: `sudo -u fleetint-oob env FLEETINT_BMC_HTTPS_PROXY='http://bmc-proxy.example.com:3128' FLEETINT_BMC_NO_PROXY='localhost,127.0.0.1' /usr/bin/bmc-collector diagnose ...`.
+
+Review the report before you share it.

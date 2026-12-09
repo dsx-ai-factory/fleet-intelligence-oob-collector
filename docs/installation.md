@@ -209,6 +209,7 @@ If the pods run but collection fails, check the collector log. Per-BMC problems 
 | `backend JWT rejected; enrolling again before retry` | An inventory upload received HTTP `401`. The collector re-enrolls and retries the upload once. If that fails, check the service key and backend URL. |
 | `backend rejected inventory node` or `inventory mini-batch export failed` | The backend rejected a node or the batch could not be uploaded. The collector continues with later batches when possible. Check the logged reason and MAC for a node rejection, or the error and backend connectivity for a batch failure. |
 | The gateway reports repeated telemetry export errors | Inspect the HTTP status or connection error in the gateway log. Check backend connectivity and certificate trust from the cluster. For HTTP `401`, the gateway attempts to re-enroll and replay the request once when it can. If enrollment fails, check the service key and backend URL. |
+| A BMC can't be read, or its inventory is missing or wrong, and the log doesn't say why | [Collect diagnostics for the BMC](#collect-diagnostics-for-a-bmc). |
 
 If `helm upgrade --install` itself fails, render the chart locally to see download, values validation, or template errors:
 
@@ -218,6 +219,31 @@ helm template fleet-intelligence-oob-collector fleet-intelligence-oob-collector 
   --version "$OOB_CHART_VERSION" --namespace "$NAMESPACE" \
   --values values.yaml --debug
 ```
+
+### Collect diagnostics for a BMC
+
+The `diagnose` command reads a BMC once, the way the collector does, and prints a JSON report with the inventory the collector would upload and every Redfish request it sent: the path, the time it took, the outcome, any error, the HTTP status of an error response, and the response body when the collector has it. The report starts with the time it was made and the collector version. It uploads nothing. The report shows only this one read. The running collector reads the BMC again every cycle, so a temporary failure in the report can be absent from what the collector uploads. Use the report to find out why a BMC can't be read or why its inventory is missing or wrong.
+
+Set `BMC_MAC` to the BMC's MAC address, then run the command in the collector pod. It saves the report in your working directory as a new file named with the current UTC time, such as `diagnostics-20261207T153000Z.json`, `umask 077` makes the file readable only by you, and `set -C` stops the command if a file with that name already exists:
+
+```bash
+BMC_MAC='00:11:22:33:44:55'
+(umask 077; set -C; kubectl -n "$NAMESPACE" exec deployment/fleet-intelligence-oob-collector --container collector -- \
+  /bmc-collector diagnose --config /etc/fleet-intelligence/config.toml \
+  --insecure-tls --bmc-mac "$BMC_MAC" > "diagnostics-$(date -u +%Y%m%dT%H%M%SZ).json")
+```
+
+Remove `--insecure-tls` if you set `bmcCollector.redfish.insecureTls` to `false`, and add `--disable-latency-probe` if you set `bmcCollector.latencyProbe.enabled` to `false`. To read more BMCs, repeat `--bmc-mac`; the command reads them one at a time. It uses the default request limits and timeout of [collection settings](configuration.md#collection-settings); if you changed them, pass the matching options listed by `/bmc-collector diagnose --help`. Its requests come on top of those of the running collector.
+
+The collector cleans the report on a best-effort basis before it prints it:
+
+- It hides the values of properties whose names suggest credentials, such as passwords, tokens, keys, cookies, and sessions.
+- It hides IP addresses, and the values of properties that hold addresses or host names, such as `Address`, `HostName`, and `NameServers`.
+- It keeps only the path and `#` fragment of each URL, and hides query values other than Redfish query options such as `$expand`. URLs inside error messages read `[URL_REDACTED]`.
+
+Hidden values read `[REDACTED]`. The report keeps hardware identifiers, such as serial numbers and MAC addresses, which the collector already uploads to Fleet Intelligence. The cleaning can miss a credential or a detail of your site, for example a host name in a description or a value quoted in an error message. Review the whole report before you share it, and remove anything you don't want to share.
+
+To limit memory use, the report keeps at most 10,000 requests and 64 MiB of response bodies, measured as compact JSON, for the whole run. `requestsLeftOut` and `bodiesLeftOut` count what it leaves out past these limits. Error messages are cut at about 4 KiB and error response bodies at about 1 MiB. A successful response that isn't JSON is listed with its decode error but without its body.
 
 ## Update an installation
 

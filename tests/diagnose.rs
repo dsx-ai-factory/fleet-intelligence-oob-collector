@@ -1,0 +1,120 @@
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::PathBuf;
+use std::process::Output;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::time::timeout;
+
+const MAC: &str = "02:00:00:00:00:01";
+const PASSWORD: &str = "diagnose-cli-secret";
+
+struct ConfigDirectory(PathBuf);
+
+impl ConfigDirectory {
+    /// A configuration with one target, whose BMC listens at `bmc_port`.
+    fn new(bmc_port: u16) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "fleetint-diagnose-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("credentials.json"),
+            format!(r#"{{"profiles":{{"bmc":{{"username":"user","password":"{PASSWORD}"}}}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("config.toml"),
+            format!("[credentials]\nfile = 'credentials.json'\n[[targets]]\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '{MAC}'\ncredentials_profile = 'bmc'\n"),
+        )
+        .unwrap();
+        Self(directory)
+    }
+
+    /// Runs `diagnose` with a backend configured in the environment, as in
+    /// the collector's pod.
+    async fn diagnose(&self, mac: &str, backend_port: u16) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
+            .arg("diagnose")
+            .arg("--config")
+            .arg(self.0.join("config.toml"))
+            .args(["--bmc-mac", mac, "--disable-latency-probe"])
+            .args(["--timeout-seconds", "2"])
+            .env(
+                "FLEETINT_BACKEND_URL",
+                format!("http://127.0.0.1:{backend_port}"),
+            )
+            .env("FLEETINT_SERVICE_KEY", "example-service-key")
+            .env("NO_PROXY", "*")
+            .output()
+            .await
+            .unwrap()
+    }
+}
+
+impl Drop for ConfigDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn assert_no_connection(listener: &TcpListener) {
+    assert!(
+        timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn diagnose_prints_a_cleaned_report_and_uploads_nothing() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let directory = ConfigDirectory::new(closed.local_addr().unwrap().port());
+    drop(closed);
+
+    let output = directory
+        .diagnose(MAC, backend.local_addr().unwrap().port())
+        .await;
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        format!(r#""bmcMac": "{MAC}""#),
+        r#""path": "/redfish/v1""#.to_string(),
+        r#""outcome": "transportError""#.to_string(),
+        r#""inventory": {"#.to_string(),
+    ] {
+        assert!(report.contains(&expected), "{expected} missing: {report}");
+    }
+    assert!(!report.contains(PASSWORD));
+    assert!(!report.contains("127.0.0.1"), "{report}");
+    assert_no_connection(&backend).await;
+}
+
+#[tokio::test]
+async fn diagnose_rejects_an_unconfigured_mac_before_reading_any_bmc() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bmc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let directory = ConfigDirectory::new(bmc.local_addr().unwrap().port());
+
+    let output = directory
+        .diagnose("02:00:00:00:00:02", backend.local_addr().unwrap().port())
+        .await;
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("02:00:00:00:00:02"));
+    assert_no_connection(&bmc).await;
+    assert_no_connection(&backend).await;
+}
