@@ -32,6 +32,9 @@ backend:
 telemetry:
   endpoint: ""
 
+# Kubernetes DNS domain used for the bundled OTLP gateway's Service name.
+clusterDomain: cluster.local
+
 # Registry pull Secrets.
 imagePullSecrets: []
 # - name: registry-pull-secret
