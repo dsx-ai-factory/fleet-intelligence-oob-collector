@@ -176,6 +176,8 @@ By default, the chart runs the collector, NICo hardware health, and a gateway th
 
 The gateway requires NICo.
 
+The chart configures NICo with the bundled gateway's full Kubernetes Service DNS name using the release namespace and the top-level `clusterDomain` value. The default is `cluster.local`. If your cluster uses a custom DNS domain, set `clusterDomain` to match it.
+
 NICo defaults to automatic log collection: it starts with Redfish SSE streaming, falls back to periodic polling when SSE is unavailable or keeps failing, and retries SSE after 30 minutes of polling. You can select fixed SSE streaming or periodic polling with `nicoHardwareHealth.config.logsMode`. NICo's discovery, manager, and firmware collectors also emit each System, Manager, Chassis, and FirmwareInventory resource's `Status` as an OTLP log. It sends metrics and logs in batches of up to 512 records, at least every two seconds.
 
 ### NICo collection controls

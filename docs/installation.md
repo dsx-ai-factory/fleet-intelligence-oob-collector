@@ -206,6 +206,7 @@ If the pods run but collection fails, check the collector log. Per-BMC problems 
 | `retrying failed inventory targets after a delay` | The collector will retry the affected BMCs once after about five minutes. Check earlier warnings for the affected MAC and the cause. If Redfish rejected the login, check the target's `credentialsProfile`, its MAC override, and the BMC account. |
 | `backend JWT rejected; enrolling again before retry` | An inventory upload received HTTP `401`. The collector re-enrolls and retries the upload once. If that fails, check the service key and backend URL. |
 | `backend rejected inventory node` or `inventory mini-batch export failed` | The backend rejected a node or the batch could not be uploaded. The collector continues with later batches when possible. Check the logged reason and MAC for a node rejection, or the error and backend connectivity for a batch failure. |
+| NICo logs `failed to connect to otlp target` with `Name does not resolve` | NICo could not resolve the OTLP endpoint hostname. See [NICo cannot resolve the telemetry gateway](#nico-cannot-resolve-the-telemetry-gateway). |
 | The gateway reports repeated telemetry export errors | Inspect the HTTP status or connection error in the gateway log. Check backend connectivity and certificate trust from the cluster. For HTTP `401`, the gateway attempts to re-enroll and replay the request once when it can. If enrollment fails, check the service key and backend URL. |
 
 If `helm upgrade --install` itself fails, render the chart locally to see download, values validation, or template errors:
@@ -216,6 +217,25 @@ helm template fleet-intelligence-oob-collector fleet-intelligence-oob-collector 
   --version "$OOB_CHART_VERSION" --namespace "$NAMESPACE" \
   --values values.yaml --debug
 ```
+
+### NICo cannot resolve the telemetry gateway
+
+NICo repeatedly logs `failed to connect to otlp target` with `Name does not resolve`. New hardware metrics and logs stop arriving at the configured destination, even though the NICo pod can still show `Running`.
+
+Check the gateway hostname in the warning. A short Kubernetes Service name depends on the NICo pod's DNS search list.
+
+With the bundled gateway, compare the hostname in the warning with the gateway Service name, the release namespace, and the cluster's DNS domain. You can identify the domain from the NICo pod's `<namespace>.svc.<cluster-domain>` DNS search entry. If the chart's [`clusterDomain` setting](configuration.md#components-and-telemetry) differs, update it in `values.yaml` and [upgrade the Helm release](#update-an-installation).
+
+When you run [your own OTLP/gRPC collector](configuration.md#components-and-telemetry) as a Kubernetes Service, set `telemetry.endpoint` to its full Service DNS name. Use your collector's Service name, namespace, cluster domain, and port. The trailing dot after the cluster domain makes the hostname absolute, so NICo can resolve it without using the search list.
+
+```yaml
+otelGateway:
+  enabled: false
+telemetry:
+  endpoint: "http://otel-collector.observability.svc.cluster.local.:4317"
+```
+
+For a collector outside the cluster, use its reachable OTLP/gRPC URL.
 
 ## Update an installation
 

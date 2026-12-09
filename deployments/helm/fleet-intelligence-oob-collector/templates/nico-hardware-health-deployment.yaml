@@ -59,7 +59,9 @@ spec:
             - /etc/nico-health/config.toml
             - --otlp-endpoint
             {{- if .Values.otelGateway.enabled }}
-            - {{ printf "http://%s:4317" (include "fleet-intelligence-oob-collector.otelGatewayName" .) | quote }}
+            {{- $service := include "fleet-intelligence-oob-collector.otelGatewayName" . }}
+            {{- $clusterDomain := .Values.clusterDomain | default "cluster.local" | trimSuffix "." }}
+            - {{ printf "http://%s.%s.svc.%s.:4317" $service .Release.Namespace $clusterDomain | quote }}
             {{- else }}
             - {{ required "telemetry.endpoint is required when the OTEL gateway is disabled" (.Values.telemetry.endpoint | trim) | quote }}
             {{- end }}
