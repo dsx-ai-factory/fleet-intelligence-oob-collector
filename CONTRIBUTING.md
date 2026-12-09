@@ -167,8 +167,6 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 
 `render-nico-config` also accepts `--otlp-endpoint` (default `http://localhost:4317`), `--metrics-endpoint` (default `0.0.0.0:9009`), `--resource-status-firmware-poll-interval-seconds` (default `1800`), and `--disable-resource-status-collection`. The generated configuration omits `metrics.prefix` so NICo uses its own default. These options only configure NICo; they don't start a gateway. The interval controls FirmwareInventory status; System and Chassis use NICo's discovery cadence, and Manager uses NICo's manager cadence.
 
-For the bundled Kubernetes gateway, the chart passes `--kubernetes-gateway-service` and `--kubernetes-namespace` together. Use `--otlp-endpoint` on its own to supply a URL. With the Kubernetes flags, the command reads the full `search` directive in `/etc/resolv.conf` and uses the first entry matching `<namespace>.svc.<cluster-domain>` to build an absolute Service name, with a trailing dot, on port `4317`.
-
 Do not commit real BMC credentials, customer data, private backend URLs, or raw hardware dumps. The repository ignores the documented local configuration and environment files by default.
 
 See the [README](README.md) for installation, configuration, and architecture guides.

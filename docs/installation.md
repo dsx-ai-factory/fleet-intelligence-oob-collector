@@ -226,7 +226,7 @@ NICo repeatedly logs `failed to connect to otlp target` with `Name does not reso
 
 Check the gateway hostname in the warning. A short Kubernetes Service name depends on the NICo pod's DNS search list.
 
-With the bundled gateway, check the `generate-nico-config` init container logs for a warning about discovering the cluster DNS domain. If discovery fell back to the short Service name, check that the NICo pod's DNS search domains include `<namespace>.svc.<cluster-domain>`.
+With the bundled gateway, compare the hostname in the warning with the gateway Service name, the release namespace, and the cluster's DNS domain. You can identify the domain from the NICo pod's `<namespace>.svc.<cluster-domain>` DNS search entry. If the chart's [`clusterDomain` setting](configuration.md#components-and-telemetry) differs, update it in `values.yaml` and [upgrade the Helm release](#update-an-installation).
 
 When you run [your own OTLP/gRPC collector](configuration.md#components-and-telemetry) as a Kubernetes Service, set `telemetry.endpoint` to its full Service DNS name. Use your collector's Service name, namespace, cluster domain, and port. The trailing dot after the cluster domain makes the hostname absolute, so NICo can resolve it without using the search list.
 

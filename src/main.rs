@@ -15,7 +15,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::error::Error;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -127,18 +127,6 @@ struct RenderNicoConfigArgs {
     #[arg(long, default_value = "http://localhost:4317")]
     otlp_endpoint: String,
 
-    /// Service name of the bundled Kubernetes OTLP gateway.
-    #[arg(
-        long,
-        requires = "kubernetes_namespace",
-        conflicts_with = "otlp_endpoint"
-    )]
-    kubernetes_gateway_service: Option<String>,
-
-    /// Namespace of the bundled gateway Service and NICo pod.
-    #[arg(long, requires = "kubernetes_gateway_service")]
-    kubernetes_namespace: Option<String>,
-
     #[arg(long, default_value = "0.0.0.0:9009")]
     metrics_endpoint: String,
 
@@ -195,28 +183,6 @@ fn write_private_file(path: &str, contents: &str) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-fn kubernetes_gateway_endpoint(service: &str, namespace: &str, resolv_conf: &str) -> String {
-    let namespace_prefix = format!("{namespace}.svc.");
-    // Read the full search directive because musl skips resolver lines over its limit.
-    let search = resolv_conf.lines().rev().find_map(|line| {
-        let mut fields = line.split(['#', ';']).next()?.split_ascii_whitespace();
-        (fields.next()? == "search").then_some(fields)
-    });
-    let suffix = search.and_then(|fields| {
-        fields
-            .map(|suffix| suffix.trim_end_matches('.'))
-            .find(|suffix| suffix.starts_with(&namespace_prefix))
-    });
-    if let Some(suffix) = suffix {
-        return format!("http://{service}.{suffix}.:4317");
-    }
-
-    tracing::warn!(
-        "could not discover Kubernetes cluster DNS domain from /etc/resolv.conf, using the short OTLP gateway name"
-    );
-    format!("http://{service}:4317")
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -256,17 +222,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         Command::RenderNicoConfig(args) => {
             let collector_config = config::load_config(&args.config)?;
-            let otlp_endpoint = match (args.kubernetes_gateway_service, args.kubernetes_namespace) {
-                (Some(service), Some(namespace)) => {
-                    let resolv_conf = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-                    kubernetes_gateway_endpoint(&service, &namespace, &resolv_conf)
-                }
-                _ => args.otlp_endpoint,
-            };
             let rendered = config::render_nico_config(
                 &collector_config,
                 &NicoConfigOptions {
-                    otlp_endpoint,
+                    otlp_endpoint: args.otlp_endpoint,
                     metrics_endpoint: args.metrics_endpoint,
                     resource_status_collection: !args.disable_resource_status_collection,
                     resource_status_firmware_poll_interval_seconds: args
@@ -277,72 +236,4 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gateway_discovery_reads_an_oversized_search_line() {
-        let node_suffix = format!(
-            "{}.{}.{}.{}.example",
-            "a".repeat(48),
-            "b".repeat(48),
-            "c".repeat(48),
-            "d".repeat(48)
-        );
-        let search =
-            format!("search qa.svc.cluster.local svc.cluster.local cluster.local {node_suffix}");
-        assert_eq!(search.len(), 263);
-        let resolv_conf = format!("{search}\nnameserver 192.0.2.53\noptions ndots:5\n");
-        assert_eq!(
-            kubernetes_gateway_endpoint("gateway", "qa", &resolv_conf),
-            "http://gateway.qa.svc.cluster.local.:4317"
-        );
-    }
-
-    #[test]
-    fn gateway_discovery_selects_the_namespace_suffix_from_the_last_search_line() {
-        let resolv_conf = "search qa.svc.old.example\n\
-            search other.svc.example qa.svc.k8s.example. qa.svc.later.example # comment\n";
-        assert_eq!(
-            kubernetes_gateway_endpoint("gateway", "qa", resolv_conf),
-            "http://gateway.qa.svc.k8s.example.:4317"
-        );
-    }
-
-    #[test]
-    fn gateway_discovery_falls_back_without_a_namespace_suffix() {
-        for resolv_conf in [
-            "",
-            "search other.svc.example svc.example # qa.svc.comment.example\n",
-            "search qa.svc.\n",
-        ] {
-            assert_eq!(
-                kubernetes_gateway_endpoint("gateway", "qa", resolv_conf),
-                "http://gateway:4317"
-            );
-        }
-    }
-
-    #[test]
-    fn gateway_discovery_flags_are_paired_and_exclude_an_explicit_endpoint() {
-        let parse = |options: &[&str]| {
-            RenderNicoConfigArgs::try_parse_from(
-                ["render-nico-config", "--output", "nico.toml"]
-                    .into_iter()
-                    .chain(options.iter().copied()),
-            )
-        };
-        let gateway = ["--kubernetes-gateway-service", "gateway"];
-        let namespace = ["--kubernetes-namespace", "qa"];
-        let external = ["--otlp-endpoint", "https://gateway.example:4317"];
-        assert!(parse(&[gateway, namespace].concat()).is_ok());
-        assert!(parse(&gateway).is_err());
-        assert!(parse(&namespace).is_err());
-        assert!(parse(&[gateway, namespace, external].concat()).is_err());
-        assert_eq!(parse(&external).unwrap().otlp_endpoint, external[1]);
-        assert_eq!(parse(&[]).unwrap().otlp_endpoint, "http://localhost:4317");
-    }
 }

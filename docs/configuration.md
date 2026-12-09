@@ -233,7 +233,7 @@ By default, the chart runs the collector, NICo hardware health, and a gateway th
 
 The gateway requires NICo.
 
-For the bundled gateway, NICo's init container uses the pod's DNS search domains to build the gateway's full Kubernetes Service name. If it cannot determine the cluster DNS domain, it logs a warning and uses the short Service name.
+The chart configures NICo with the bundled gateway's full Kubernetes Service DNS name using the release namespace and the top-level `clusterDomain` value. The default is `cluster.local`. If your cluster uses a custom DNS domain, set `clusterDomain` to match it.
 
 NICo defaults to automatic log collection: it starts with Redfish SSE streaming, falls back to periodic polling when SSE is unavailable or keeps failing, and retries SSE after 30 minutes of polling. You can select fixed SSE streaming or periodic polling with `nicoHardwareHealth.config.logsMode`. NICo's discovery, manager, and firmware collectors also emit each System, Manager, Chassis, and FirmwareInventory resource's `Status` as an OTLP log. It sends metrics and logs in batches of up to 512 records, at least every two seconds.
 
@@ -326,8 +326,6 @@ Every workload (`bmcCollector`, `nicoHardwareHealth`, and `otelGateway`) accepts
 NICo application logging defaults to `warn` to suppress routine per-reading messages. Set `nicoHardwareHealth.logLevel` to `info` or `debug` when investigating collection. This setting controls application log verbosity; BMC event log collection and telemetry export continue independently.
 
 Collector and NICo image tags default to the chart version. If you pull images through a private registry mirror, set `imagePullSecrets`.
-
-If you pin `bmcCollector.image.tag` and use the bundled gateway, select a collector image that supports gateway DNS discovery. NICo's init container uses that image even when `bmcCollector.enabled` is `false`.
 
 ## Reported collector behavior
 

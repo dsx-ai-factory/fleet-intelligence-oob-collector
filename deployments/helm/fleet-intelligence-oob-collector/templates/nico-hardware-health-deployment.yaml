@@ -51,26 +51,18 @@ spec:
               drop:
                 - ALL
             readOnlyRootFilesystem: true
-          {{- if .Values.otelGateway.enabled }}
-          env:
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-          {{- end }}
           args:
             - render-nico-config
             - --config
             - /etc/fleet-intelligence/config.toml
             - --output
             - /etc/nico-health/config.toml
-            {{- if .Values.otelGateway.enabled }}
-            - --kubernetes-gateway-service
-            - {{ include "fleet-intelligence-oob-collector.otelGatewayName" . | quote }}
-            - --kubernetes-namespace
-            - "$(POD_NAMESPACE)"
-            {{- else }}
             - --otlp-endpoint
+            {{- if .Values.otelGateway.enabled }}
+            {{- $service := include "fleet-intelligence-oob-collector.otelGatewayName" . }}
+            {{- $clusterDomain := .Values.clusterDomain | default "cluster.local" | trimSuffix "." }}
+            - {{ printf "http://%s.%s.svc.%s.:4317" $service .Release.Namespace $clusterDomain | quote }}
+            {{- else }}
             - {{ required "telemetry.endpoint is required when the OTEL gateway is disabled" (.Values.telemetry.endpoint | trim) | quote }}
             {{- end }}
             - --metrics-endpoint

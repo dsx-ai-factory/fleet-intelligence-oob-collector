@@ -180,30 +180,42 @@ class NicoHelmTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
 
-    def test_bundled_gateway_passes_service_name_and_pod_namespace(self):
+    def test_bundled_gateway_uses_absolute_service_name_with_default_domain(self):
         gateway = render({}, "otel-gateway-service.yaml")
         self.assertEqual(gateway.returncode, 0, gateway.stderr)
         service_name = "test-fleet-intelligence-oob-collector-otel-gateway"
         self.assertIn(f"metadata:\n  name: {service_name}\n", gateway.stdout)
 
-        nico = render({}, "nico-hardware-health-deployment.yaml")
+        nico = render({}, "nico-hardware-health-deployment.yaml", helm_args=("--namespace", "default"))
         self.assertEqual(nico.returncode, 0, nico.stderr)
-        self.assertRegex(nico.stdout, rf'- --kubernetes-gateway-service\s+- "{service_name}"')
-        self.assertRegex(nico.stdout, r'- --kubernetes-namespace\s+- "\$\(POD_NAMESPACE\)"')
-        self.assertRegex(nico.stdout,
-                         r'- name: POD_NAMESPACE\s+valueFrom:\s+fieldRef:\s+fieldPath: metadata\.namespace')
-        self.assertNotIn("--otlp-endpoint", nico.stdout)
+        endpoint = f"http://{service_name}.default.svc.cluster.local.:4317"
+        self.assertRegex(nico.stdout, rf'- --otlp-endpoint\s+- "{re.escape(endpoint)}"')
 
-    def test_external_gateway_passes_explicit_endpoint(self):
-        endpoint = "https://collector.example.com:4317"
+    def test_bundled_gateway_uses_custom_domain_and_namespace(self):
+        endpoint = "http://test-fleet-intelligence-oob-collector-otel-gateway.qa.svc.kube.example.:4317"
+        for domain in ("kube.example", "kube.example."):
+            with self.subTest(domain=domain):
+                nico = render({}, "nico-hardware-health-deployment.yaml", helm_args=(
+                    "--namespace", "qa", "--set-string", f"clusterDomain={domain}",
+                ))
+                self.assertEqual(nico.returncode, 0, nico.stderr)
+                self.assertRegex(nico.stdout, rf'- --otlp-endpoint\s+- "{re.escape(endpoint)}"')
+
+    def test_external_gateway_preserves_explicit_endpoint(self):
+        endpoint = "http://collector.observability.svc.cluster.local.:4317"
         nico = render({}, "nico-hardware-health-deployment.yaml", helm_args=(
             "--set", "otelGateway.enabled=false", "--set-string", f"telemetry.endpoint={endpoint}",
+            "--set-string", "clusterDomain=kube.example",
         ))
         self.assertEqual(nico.returncode, 0, nico.stderr)
         self.assertRegex(nico.stdout, rf'- --otlp-endpoint\s+- "{re.escape(endpoint)}"')
-        self.assertNotIn("--kubernetes-gateway-service", nico.stdout)
-        self.assertNotIn("--kubernetes-namespace", nico.stdout)
-        self.assertNotIn("POD_NAMESPACE", nico.stdout)
+
+    def test_invalid_cluster_domains_are_rejected(self):
+        for domain in ("kube..example", "kube.example..", "kube.example/path"):
+            with self.subTest(domain=domain):
+                result = render({}, helm_args=("--set-string", f"clusterDomain={domain}"))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("clusterDomain", result.stderr)
 
     def test_bundle_defaults_without_collection_overrides(self):
         result = render({}, use_ci_values=False)
