@@ -332,7 +332,11 @@ pub async fn load_source_config(path: &str) -> Result<SourceConfig, Box<dyn Erro
 /// explicitly empty static listing. Other loaders retain nonempty validation.
 pub async fn load_provider_source_config(path: &str) -> Result<SourceConfig, Box<dyn Error>> {
     let contents = tokio::fs::read_to_string(path).await?;
-    let parsed = parse_config_parts(&contents, path)?;
+    let parsed = prepare_config_with(
+        parse_raw_config(&contents, path)?,
+        path,
+        LabelRules::Unchecked,
+    )?;
     if matches!(parsed.source, SourceSelection::Static) && parsed.targets.is_empty() {
         let config = parsed.into_static()?;
         return Ok(SourceConfig {
@@ -349,8 +353,8 @@ pub async fn load_provider_collection_config(
     path: &str,
 ) -> Result<CollectorConfig, Box<dyn Error>> {
     let selected = load_provider_source_config(path).await?;
-    // Resolve raw records independently; served records already contain generated
-    // labels and must not pass through user-label validation a second time.
+    // Resolve raw records independently. Collection never reads target labels,
+    // so NICo label rules must not skip targets here.
     let endpoints = selected
         .source
         .discover()
@@ -375,10 +379,11 @@ pub async fn load_provider_collection_config(
             tracing::warn!(bmc_mac = %endpoint.mac, "skipping invalid or duplicate collection endpoint");
             continue;
         }
-        match resolve_endpoints(
+        match resolve_endpoints_with(
             std::slice::from_ref(endpoint),
             credentials.as_ref(),
             &selected.settings.defaults,
+            LabelRules::Unchecked,
         ) {
             Ok(resolved) => {
                 macs.insert(endpoint.mac);
@@ -544,7 +549,23 @@ fn parse_raw_config(contents: &str, path: &str) -> Result<Config, Box<dyn Error>
     })
 }
 
-fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dyn Error>> {
+/// Whether labels must satisfy NICo's rules. Only static NICo rendering needs
+/// them; the endpoint API and collection beside it leave labels to consumers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelRules {
+    Nico,
+    Unchecked,
+}
+
+fn prepare_config(config: Config, path: &str) -> Result<ParsedConfig, Box<dyn Error>> {
+    prepare_config_with(config, path, LabelRules::Nico)
+}
+
+fn prepare_config_with(
+    mut config: Config,
+    path: &str,
+    rules: LabelRules,
+) -> Result<ParsedConfig, Box<dyn Error>> {
     if matches!(config.endpoint_source, SourceSelection::Nico(_)) {
         if !config.targets.is_empty() {
             return Err("NICo REST endpoint_source cannot be combined with [[targets]]".into());
@@ -575,7 +596,9 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     }
     let nico_health = config.nico_health.unwrap_or_default();
     nico_health.validate()?;
-    validate_nico_labels("labels", &config.labels)?;
+    if rules == LabelRules::Nico {
+        validate_nico_labels("labels", &config.labels)?;
+    }
     let defaults = EndpointDefaults {
         compute_zone: normalize_config_value("compute_zone", config.compute_zone)
             .map_err(|error| error as Box<dyn Error>)?,
@@ -630,6 +653,15 @@ fn resolve_endpoints(
     credentials: Option<&CredentialStore>,
     defaults: &EndpointDefaults,
 ) -> Result<Vec<Target>, Box<dyn Error>> {
+    resolve_endpoints_with(endpoints, credentials, defaults, LabelRules::Nico)
+}
+
+fn resolve_endpoints_with(
+    endpoints: &[Endpoint],
+    credentials: Option<&CredentialStore>,
+    defaults: &EndpointDefaults,
+    rules: LabelRules,
+) -> Result<Vec<Target>, Box<dyn Error>> {
     require_endpoints(endpoints)?;
     let mut macs = HashSet::new();
     let mut targets = Vec::with_capacity(endpoints.len());
@@ -653,6 +685,26 @@ fn resolve_endpoints(
         let (name, compute_zone, node_group) = defaults.effective(endpoint, &context)?;
         let mut labels = defaults.labels.clone();
         labels.extend(endpoint.labels.clone());
+        if rules == LabelRules::Unchecked {
+            if !macs.insert(endpoint.mac) {
+                return Err(format!("{identity}: duplicates BMC MAC {}", endpoint.mac).into());
+            }
+            targets.push(Target {
+                kind: endpoint.kind,
+                name,
+                compute_zone,
+                node_group,
+                ip: endpoint.ip,
+                port: endpoint.port,
+                mac: endpoint.mac,
+                address: endpoint.address(),
+                credentials_profile: endpoint.credentials_profile.clone(),
+                username,
+                password,
+                labels,
+            });
+            continue;
+        }
         validate_nico_labels(&format!("{context}.labels"), &labels)?;
         let internal_label_count = 1
             + usize::from(name.is_some())
@@ -764,6 +816,41 @@ mod tests {
                 ("site".into(), "shared".into()),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn provider_loaders_leave_label_rules_to_consumers() {
+        let path = write_test_config(
+            "provider-label-rules",
+            r#"
+            labels = { "rack-id" = "shared", site = "s1" }
+            [[targets]]
+            ip = "192.0.2.1"
+            mac = "00:11:22:33:44:55"
+            credentials_profile = "bmc"
+            labels = { "rack-id" = "target" }
+            [[targets]]
+            ip = "192.0.2.2"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "bmc"
+        "#,
+        );
+        let _cleanup = TestFileCleanup(path.clone());
+        let path = path.to_str().unwrap();
+        assert!(
+            load_source_config(path).await.is_err(),
+            "NICo rendering keeps its label rules"
+        );
+        let served = load_provider_source_config(path)
+            .await
+            .unwrap()
+            .discover_endpoints()
+            .await
+            .unwrap();
+        assert_eq!(served[0].labels["rack-id"], "target");
+        assert_eq!(served[1].labels["rack-id"], "shared");
+        let collection = load_provider_collection_config(path).await.unwrap();
+        assert_eq!(collection.targets.len(), 2);
     }
 
     #[tokio::test]

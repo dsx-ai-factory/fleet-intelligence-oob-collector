@@ -1,14 +1,13 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderValue, StatusCode};
 use serde_json::json;
 use url::Url;
 
-use super::http::{ApiResult, ManagedEndpoint, Provider, now};
+use super::http::{ApiResult, ManagedEndpoint, Provider};
 use super::wire::SessionGrant;
 
 const SESSIONS: &str = "/redfish/v1/SessionService/Sessions";
@@ -31,14 +30,11 @@ impl Provider {
     pub(super) async fn session(
         &self,
         endpoint: &ManagedEndpoint,
-        valid_until: Instant,
         rejected: Option<&str>,
     ) -> ApiResult<SessionGrant> {
         let mut state = endpoint.session.lock().await;
-        if !endpoint.active.load(Ordering::Acquire)
-            || valid_until <= now()
+        if !self.grantable(endpoint).await
             || endpoint.credentials.is_none()
-            || !endpoint.credentials_available
             || state
                 .retry_after
                 .is_some_and(|deadline| deadline > Instant::now())
@@ -57,10 +53,21 @@ impl Provider {
             false
         };
         if replacing
-            && state
+            && let Some(last) = state
                 .last_replacement
-                .is_some_and(|last| last.elapsed() < BACKOFF)
+                .filter(|last| last.elapsed() < BACKOFF)
         {
+            // The session is confirmed invalid: stop granting it, and wait for
+            // the replacement cooldown before creating another one.
+            state.retry_after = Some(last + BACKOFF);
+            if let Some(invalid) = state.cached.take() {
+                self.delete_session(endpoint, invalid.location, Some(invalid.token))
+                    .await;
+            }
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        // Validation and cleanup can take seconds; recheck before logging in.
+        if (state.cached.is_none() || replacing) && !self.grantable(endpoint).await {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         if state.cached.is_none() || replacing {
@@ -77,7 +84,7 @@ impl Provider {
                 tracing::warn!(endpoint_id = %endpoint.record.id, %status, "BMC session creation failed");
                 StatusCode::BAD_GATEWAY
             })?;
-            if !endpoint.active.load(Ordering::Acquire) || valid_until <= now() {
+            if !self.grantable(endpoint).await {
                 self.delete_session(endpoint, session.location, Some(session.token))
                     .await;
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -190,8 +197,16 @@ impl Provider {
         } else {
             return;
         };
-        if request.send().await.is_err() {
-            tracing::warn!(endpoint_id = %endpoint.record.id, "BMC session cleanup failed");
+        match request.send().await {
+            Ok(response)
+                if response.status().is_success()
+                    || matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) => {}
+            Ok(response) => {
+                tracing::warn!(endpoint_id = %endpoint.record.id, status = %response.status(), "BMC refused session cleanup");
+            }
+            Err(_) => {
+                tracing::warn!(endpoint_id = %endpoint.record.id, "BMC session cleanup failed");
+            }
         }
     }
 }

@@ -285,11 +285,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
         .unwrap();
     assert!(!old.active.load(Ordering::Acquire));
     assert_eq!(
-        fixture
-            .provider
-            .session(&old, now() + SNAPSHOT_TTL, None)
-            .await
-            .err(),
+        fixture.provider.session(&old, None).await.err(),
         Some(StatusCode::SERVICE_UNAVAILABLE)
     );
     fixture.token(json!({})).await.error_for_status().unwrap();
@@ -675,6 +671,30 @@ async fn rejected_tokens_are_checked_before_replacing_and_permission_failures_do
             .await
             .status(),
         StatusCode::OK
+    );
+    // A token confirmed invalid within the cooldown is withdrawn, not granted.
+    fixture
+        .device
+        .validation_status
+        .store(401, Ordering::SeqCst);
+    for body in [json!({"rejected_token":"fixture-token-2"}), json!({})] {
+        assert_eq!(
+            fixture.token(body).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 2);
+    let endpoint = fixture.provider.registry.read().await.endpoints[MAC].clone();
+    assert!(endpoint.session.lock().await.expire_backoff() <= Duration::from_secs(60));
+    assert_eq!(
+        fixture
+            .token(json!({}))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()["token"],
+        "fixture-token-3"
     );
 }
 

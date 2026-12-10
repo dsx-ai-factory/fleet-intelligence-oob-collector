@@ -65,7 +65,8 @@ pub(crate) struct ManagedEndpoint {
     pub(crate) credentials: Option<Arc<BasicAuthCredentials>>,
     // Keep the last resolved account for binding identity, but disable grants
     // while its profile cannot be resolved from the current credential file.
-    pub(crate) credentials_available: bool,
+    // Shared by every object of one binding so in-flight requests see changes.
+    pub(crate) credentials_available: Arc<AtomicBool>,
     pub(crate) active: Arc<AtomicBool>,
     pub(crate) session: Arc<Mutex<session::SessionState>>,
 }
@@ -149,7 +150,8 @@ impl Provider {
             });
             let previous = binding.filter(|previous| {
                 previous.record == record
-                    && previous.credentials_available == credentials_available
+                    && previous.credentials_available.load(Ordering::Acquire)
+                        == credentials_available
                     && previous.endpoint.credentials_profile == endpoint.credentials_profile
             });
             let endpoint = previous.cloned().unwrap_or_else(|| {
@@ -159,7 +161,9 @@ impl Provider {
                     record: record.clone(),
                     endpoint,
                     credentials: resolved,
-                    credentials_available,
+                    credentials_available: binding
+                        .map(|previous| previous.credentials_available.clone())
+                        .unwrap_or_default(),
                     active: binding
                         .map(|previous| previous.active.clone())
                         .unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
@@ -168,6 +172,9 @@ impl Provider {
                         .unwrap_or_default(),
                 })
             });
+            endpoint
+                .credentials_available
+                .store(credentials_available, Ordering::Release);
             addresses.insert((record.ip, record.port));
             endpoints.insert(record.id, endpoint);
         }
@@ -187,6 +194,14 @@ impl Provider {
         registry.endpoints = endpoints;
         registry.valid_until = now() + SNAPSHOT_TTL;
         Ok(())
+    }
+
+    /// Whether a binding may issue tokens now: still live, with resolvable
+    /// credentials, under the current (not a captured) snapshot deadline.
+    pub(crate) async fn grantable(&self, endpoint: &ManagedEndpoint) -> bool {
+        endpoint.active.load(Ordering::Acquire)
+            && endpoint.credentials_available.load(Ordering::Acquire)
+            && self.registry.read().await.valid_until > now()
     }
 
     fn router(self: Arc<Self>) -> Router {
@@ -228,17 +243,16 @@ async fn get_session(
     Path(id): Path<String>,
     Json(request): Json<SessionRequest>,
 ) -> ApiResult<(HeaderMap, Json<SessionGrant>)> {
-    let (endpoint, valid_until) = {
+    let endpoint = {
         let registry = provider.registry.read().await;
         if registry.valid_until <= now() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let endpoint = registry
+        registry
             .endpoints
             .get(&id)
             .cloned()
-            .ok_or(StatusCode::NOT_FOUND)?;
-        (endpoint, registry.valid_until)
+            .ok_or(StatusCode::NOT_FOUND)?
     };
     // The worker must finish a BMC login even if its HTTP caller disconnects
     // or the wait times out, so a created session is cached or cleaned up.
@@ -246,18 +260,14 @@ async fn get_session(
     let worker_endpoint = endpoint.clone();
     let worker = tokio::spawn(async move {
         worker_provider
-            .session(
-                &worker_endpoint,
-                valid_until,
-                request.rejected_token.as_deref(),
-            )
+            .session(&worker_endpoint, request.rejected_token.as_deref())
             .await
     });
     let grant = tokio::time::timeout(SESSION_TIMEOUT, worker)
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| StatusCode::BAD_GATEWAY)??;
-    if !endpoint.active.load(Ordering::Acquire) || valid_until <= now() {
+    if !provider.grantable(&endpoint).await {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     Ok((private_headers(), Json(grant)))
@@ -334,7 +344,7 @@ pub async fn serve(
     match tokio::time::timeout(Duration::from_secs(10), server).await {
         Ok(result) => result?,
         Err(_) => {
-            tracing::warn!("endpoint server shutdown timed out; closing remaining connections")
+            tracing::warn!("endpoint server shutdown timed out; stopped accepting connections")
         }
     }
     Ok(())
