@@ -71,6 +71,30 @@ See [collection settings](configuration.md#collection-settings) to change the li
 
 **URLs in BMC data.** BMCs sometimes include full URLs in their responses. Before inventory or attestation data leaves the collector, whether as an upload, JSON, or a table, the collector strips the host, credentials, and query string from Redfish resource links and from URLs inside error and status messages. Links that can't be parsed are replaced with `[URL_REDACTED]`. Inventory fields that are meant to hold addresses, hostnames, and MACs are kept, and attestation evidence and certificates are not changed. This removes URLs only; it doesn't detect other kinds of secrets in BMC text.
 
+## HTTP endpoint provider
+
+Serve BMC endpoints and shared Redfish session tokens alongside collection:
+
+```bash
+bmc-collector run --config config.toml --backend-url https://api.example.com \
+  --server-mode unix --server-socket /run/fleetint/endpoints.sock
+```
+
+Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. For Unix serving, create the socket's parent directory and arrange shared group access for the collector and NICo health. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
+
+| Route | Request and response |
+| --- | --- |
+| `GET /v1/endpoints` | Returns `{"endpoints":[...]}` with each endpoint's canonical BMC MAC `id`, `mac`, `ip`, `port`, `kind`, optional `name`, and `labels`; excludes credentials. |
+| `POST /v1/endpoints/{id}/token` | Send `{}` to obtain `{"type":"session","token":"..."}`. Cache the token in memory and use it as the BMC's `X-Auth-Token`. |
+
+After a BMC `401`, send `{"rejected_token":"<token you used>"}` to replace it. Before replacement, the provider checks the token with a `GET` to the session’s own validated Location. A successful check returns the same token; `401`, `404` or `410` permits replacement. Other failures preserve the session and return `502`. Concurrent reports for the same invalid token share one replacement, and replacements are limited to one per 60 seconds. A BMC `403` is a permission failure. There is no periodic renewal or background keepalive. Session creation verifies BMC certificates unless you pass `--insecure-tls`, the same setting collection uses. Keep tokens out of logs and persistent storage.
+
+Discovery and credentials refresh every 30 seconds. Failed refreshes log the reason and preserve the last list for at most its original 120-second monotonic deadline; expired lists return `503`. Missing endpoint credentials leave discovery available and return `503` for that endpoint's token route. A temporarily unresolved profile preserves the existing BMC session without issuing grants or using its previous password; restoring the same account resumes token reuse. Endpoints with an invalid name or placement and duplicate endpoints are skipped with a warning. `labels` contains your shared labels merged with each target's own labels, plus `compute_zone` and `node_group` when set; labels are not checked against any consumer's rules, so a consumer such as NICo health drops labels it does not accept. With serving enabled, collection also skips unusable targets. Label changes preserve cached and in-progress sessions; account or address changes retire them and attempt to delete known BMC sessions. A login `401` backs off for 15 minutes; other failures back off for 60 seconds. A session confirmed invalid within 60 seconds of the previous replacement is deleted, and the endpoint returns `503` until that minute ends. Account or address changes reset the cooldown. Restart after changing the credential-file path. NICo endpoints can be listed, but NICo mode rejects local `[credentials]` and cannot issue tokens; proxy token exchange is outside this API.
+
+Session API traffic uses a separate BMC client and bypasses the collector’s per-BMC concurrency and rate limits. A `504` means waiting for a session exceeded 20 seconds; a login already in progress continues independently of that wait.
+
+See the [two-route API contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/endpoint-provider/openapi.yaml) for endpoint fields and response statuses.
+
 ## Host packages
 
 The experimental `fleetint-oob` host package runs the same three components as
