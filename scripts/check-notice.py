@@ -6,6 +6,7 @@
 import argparse
 from pathlib import Path
 import re
+import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +28,29 @@ def source_pins(root):
     if len(nico) != 1 or len(agent) != 1:
         raise ValueError("Expected exactly one pinned NICo and agent source revision")
     return nico[0], agent[0]
+
+
+def check_gateway_image(image, agent_ref):
+    match = re.fullmatch(r"nvcr.io/nvidia/fleet-intelligence/otel-gateway:([0-9][\w.-]*)", image)
+    if not match:
+        raise SystemExit(f"Expected one versioned FI gateway image, got {image!r}")
+    tag = "v" + match[1]
+    ref = f"refs/tags/{tag}"
+    # Annotated tags point at a tag object. Prefer its peeled commit when present.
+    peeled = ref + "^{}"
+    result = subprocess.run(
+        ["git", "ls-remote", "--tags", "https://github.com/dsx-ai-factory/fleet-intelligence-agent.git",
+         ref, peeled], capture_output=True, text=True, timeout=60)
+    if result.returncode:
+        raise SystemExit(f"Cannot look up FI agent tag {tag}: {result.stderr.strip()}")
+    refs = {name: sha for sha, name in (line.split() for line in result.stdout.splitlines())}
+    commit = refs.get(peeled, refs.get(ref))
+    if not commit:
+        raise SystemExit(f"No FI agent release tag {tag} for {image}")
+    if commit != agent_ref:
+        raise SystemExit(f"Helm gateway {tag} resolves to {commit}, but native AGENT_REF is {agent_ref}. "
+                         "Align the default image tag, Makefile and NOTICE.")
+    print(f"Helm gateway {tag} matches native AGENT_REF {commit}.")
 
 
 def dependency_entries(text, definitions, errors):
@@ -229,6 +253,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--crate-sources", action="append", type=Path, default=[], metavar="DIRECTORY",
                         help="also audit published name-version crate directories recursively; repeat for multiple registries")
+    parser.add_argument("--gateway-image", help="verify the default Helm image against the native agent pin on GitHub")
     args = parser.parse_args()
     text = (ROOT / "NOTICE").read_text(encoding="utf-8")
     errors = check_notice(text)
@@ -236,6 +261,8 @@ def main():
         errors.extend(audit_crate_sources(text, args.crate_sources))
     if errors:
         raise SystemExit("\n".join(errors))
+    if args.gateway_image is not None:
+        check_gateway_image(args.gateway_image, source_pins(ROOT)[1])
     print("NOTICE locked dependencies, components, and shared references checked.")
     if args.crate_sources:
         print("Published crate license/attribution files checked recursively against NOTICE.")

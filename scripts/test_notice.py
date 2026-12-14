@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("notice_check", Path(__file__).with_name("check-notice.py"))
 notice = importlib.util.module_from_spec(spec)
@@ -15,6 +16,29 @@ TEXT = (notice.ROOT / "NOTICE").read_text()
 class NoticeTests(unittest.TestCase):
     def test_current_notice(self):
         self.assertEqual(notice.check_notice(TEXT), [])
+
+    @patch.object(notice.subprocess, "run")
+    def test_gateway_image_tracks_the_native_commit(self, run):
+        image = "nvcr.io/nvidia/fleet-intelligence/otel-gateway:1.2.3"
+        commit = "a" * 40
+        tag_object = "b" * 40
+        ref = "refs/tags/v1.2.3"
+        run.return_value.returncode = 0
+        run.return_value.stdout = f"{commit}\t{ref}\n"
+        notice.check_gateway_image(image, commit)
+        self.assertEqual(run.call_args.args[0][-2:], [ref, ref + "^{}"])
+        run.return_value.stdout = f"{tag_object}\t{ref}\n{commit}\t{ref}^{{}}\n"
+        notice.check_gateway_image(image, commit)
+        with self.assertRaisesRegex(SystemExit, "native AGENT_REF"):
+            notice.check_gateway_image(image, tag_object)
+        run.return_value.stdout = ""
+        with self.assertRaisesRegex(SystemExit, "No FI agent release tag"):
+            notice.check_gateway_image(image, commit)
+        run.return_value.returncode = 1
+        with self.assertRaisesRegex(SystemExit, "Cannot look up"):
+            notice.check_gateway_image(image, commit)
+        with self.assertRaisesRegex(SystemExit, "Expected one versioned"):
+            notice.check_gateway_image("", commit)
 
     def copy_inputs(self, root):
         for name in ("Cargo.lock", "Makefile", ".github/workflows/release.yml"):
