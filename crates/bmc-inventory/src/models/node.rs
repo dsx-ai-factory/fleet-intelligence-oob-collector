@@ -62,6 +62,12 @@ pub struct DomainError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InventoryUuid(Uuid);
 
+impl From<Uuid> for InventoryUuid {
+    fn from(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
+}
+
 impl InventoryUuid {
     pub fn parse(value: &str) -> Option<Self> {
         Uuid::parse_str(value.trim()).ok().map(Self)
