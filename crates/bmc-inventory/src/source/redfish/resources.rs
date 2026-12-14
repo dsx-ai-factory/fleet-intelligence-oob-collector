@@ -17,6 +17,7 @@
 use bmc_error::{SanitizedErrorMessage, SanitizedUriReference};
 use nv_redfish::chassis::Chassis;
 use nv_redfish::computer_system::ComputerSystem;
+use nv_redfish::core::EdmGuid;
 use nv_redfish::fabric::{Fabric, Switch};
 use nv_redfish::oem::nvidia::NvidiaProcessor;
 use nv_redfish::oem::nvidia::schema::nvidia_processor::NvidiaGpu;
@@ -37,6 +38,11 @@ use crate::models::{
 };
 use crate::source::{RedfishReport, ServiceRootData, inventory_domain};
 
+// Redfish responses can retain malformed GUID text. Export only parsed UUIDs.
+fn valid_uuid(field: &Option<Option<EdmGuid>>) -> Option<&uuid::Uuid> {
+    field.as_ref()?.as_ref()?.as_uuid()
+}
+
 pub(super) async fn collect_report_from_root<B: Bmc>(
     root: &ServiceRoot<B>,
     bmc: &B,
@@ -44,7 +50,7 @@ pub(super) async fn collect_report_from_root<B: Bmc>(
     let raw_root = root.root.as_ref();
     let service_root = ServiceRootData {
         redfish_version: raw_root.redfish_version.clone(),
-        uuid: raw_root.uuid.flatten().map(|uuid| uuid.to_string()),
+        uuid: valid_uuid(&raw_root.uuid).map(ToString::to_string),
         vendor: raw_root.vendor.clone().flatten(),
         product: raw_root.product.clone().flatten(),
     };
@@ -117,7 +123,7 @@ async fn collect_managers<B: Bmc>(root: &ServiceRoot<B>) -> Result<Vec<ManagerIn
             description: description(raw.description.as_ref()),
             id: raw.id.to_string(),
             odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
-            uuid: raw.uuid.flatten().map(|uuid| uuid.to_string()),
+            uuid: valid_uuid(&raw.uuid).map(ToString::to_string),
             manager_type: raw.manager_type.and_then(redfish_enum_string),
             model: raw.model.clone().flatten(),
             firmware_version: raw.firmware_version.clone().flatten(),
@@ -203,10 +209,7 @@ async fn system_inventory<B: Bmc>(
         description: description(raw.description.as_ref()),
         id: system_id.clone(),
         odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
-        uuid: raw
-            .uuid
-            .flatten()
-            .and_then(|uuid| InventoryUuid::parse(&uuid.to_string())),
+        uuid: valid_uuid(&raw.uuid).copied().map(InventoryUuid::from),
         manufacturer: raw.manufacturer.clone().flatten(),
         model: raw.model.clone().flatten(),
         sku: raw.sku.clone().flatten(),
@@ -396,7 +399,7 @@ async fn collect_processors<B: Bmc>(
             description: description(raw.description.as_ref()),
             id: raw.id.to_string(),
             odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
-            uuid: raw.uuid.flatten().map(|uuid| uuid.to_string()),
+            uuid: valid_uuid(&raw.uuid).map(ToString::to_string),
             socket: raw.socket.clone().flatten(),
             processor_type: raw.processor_type.flatten().and_then(redfish_enum_string),
             processor_architecture: raw
@@ -488,7 +491,7 @@ async fn collect_pcie_devices<B: Bmc>(
             description: description(raw.description.as_ref()),
             id: raw.id.to_string(),
             odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
-            uuid: raw.uuid.flatten().map(|uuid| uuid.to_string()),
+            uuid: valid_uuid(&raw.uuid).map(ToString::to_string),
             device_type: raw.device_type.and_then(redfish_enum_string),
             manufacturer: raw.manufacturer.clone().flatten(),
             model: raw.model.clone().flatten(),
@@ -600,7 +603,7 @@ async fn collect_fabrics<B: Bmc>(
             description: description(raw.description.as_ref()),
             id: fabric_id.clone(),
             odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
-            uuid: raw.uuid.flatten().map(|uuid| uuid.to_string()),
+            uuid: valid_uuid(&raw.uuid).map(ToString::to_string),
             fabric_type: raw.fabric_type.flatten().and_then(redfish_enum_string),
             status: status_data(raw.status.as_ref()),
             switches: collect_switches(&fabric, &fabric_id, errors).await,
@@ -662,7 +665,7 @@ async fn collect_switches<B: Bmc>(
             description: description(raw.description.as_ref()),
             id: raw.id.to_string(),
             odata_id: Some(SanitizedUriReference::new(raw.odata_id.to_string())),
-            uuid: raw.uuid.flatten().map(|uuid| uuid.to_string()),
+            uuid: valid_uuid(&raw.uuid).map(ToString::to_string),
             switch_type: raw.switch_type.flatten().and_then(redfish_enum_string),
             manufacturer: raw.manufacturer.clone().flatten(),
             model: raw.model.clone().flatten(),

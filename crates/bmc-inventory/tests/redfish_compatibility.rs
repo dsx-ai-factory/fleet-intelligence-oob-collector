@@ -163,8 +163,9 @@ fn chassis() -> Value {
 }
 
 #[tokio::test]
-async fn invalid_chassis_uuids_preserve_inventory_on_affected_platforms() {
+async fn invalid_chassis_uuids_preserve_inventory() {
     for (vendor, product, uuid) in [
+        ("Contoso", "Fixture", "NA"),
         ("Dell", "Fixture", "$DEVICE_UUID"),
         ("WIWYNN", "Fixture", "STATIC:3:0"),
         ("Nvidia", "BlueField-3 DPU", ""),
@@ -195,10 +196,14 @@ async fn invalid_chassis_uuids_preserve_inventory_on_affected_platforms() {
 }
 
 #[tokio::test]
-async fn gb300_inventory_avoids_advertised_but_broken_expand() {
-    for mut root in [root("AMI"), root("NVIDIA")] {
+async fn dell_and_gb300_inventory_avoid_advertised_but_broken_expand() {
+    let [ami, nvidia] = ["AMI", "NVIDIA"].map(|vendor| {
+        let mut root = root(vendor);
         root["Product"] = json!("GB BMC");
         root["Oem"] = json!({"Ami": {"RtpVersion": "13.09.1"}});
+        root
+    });
+    for mut root in [root("Dell"), ami, nvidia] {
         root["ProtocolFeaturesSupported"] = json!({
             "ExpandQuery": {"ExpandAll": true, "NoLinks": true}
         });
@@ -596,11 +601,13 @@ async fn unreadable_system_is_reported_and_others_keep_nested_inventory() {
 }
 
 #[tokio::test]
-async fn invalid_system_uuid_does_not_hide_readable_systems() {
+async fn malformed_uuids_preserve_the_service_root_and_systems() {
+    let mut root = root_with_systems(false);
+    root["UUID"] = json!("$DEVICE_UUID");
     let mut invalid = system_with_id("invalid");
     invalid.1["UUID"] = json!("NA");
     let fixture = Fixture::new(
-        root_with_systems(false),
+        root,
         chassis(),
         BTreeMap::from([
             system_collection(&["invalid", "1"]),
@@ -610,15 +617,16 @@ async fn invalid_system_uuid_does_not_hide_readable_systems() {
     )
     .await;
     let inventory = fixture.collect().await;
-    assert_eq!(inventory.systems.len(), 1);
-    assert_eq!(inventory.systems[0].id, "1");
-    assert_eq!(inventory.domain_errors.len(), 1);
-    assert_eq!(inventory.domain_errors[0].domain, "systems");
-    assert_eq!(
-        inventory.domain_errors[0].resource.as_deref(),
-        Some("invalid")
-    );
-    assert!(inventory.domain_errors[0].message.contains("UUID"));
+    assert!(inventory.target_error.is_none());
+    assert!(inventory.domain_errors.is_empty());
+    assert_eq!(inventory.source.mac, MAC);
+    assert!(inventory.source.service_uuid.is_none());
+    assert_eq!(inventory.systems.len(), 2);
+    let systems = serde_json::to_value(&inventory.systems).unwrap();
+    assert_eq!(systems[0]["id"], "invalid");
+    assert_eq!(systems[0].get("uuid"), Some(&Value::Null));
+    assert_eq!(systems[1]["id"], "1");
+    assert_eq!(systems[1]["uuid"], "09013c33-7545-418a-a6c4-6d9143ea9118");
 }
 
 #[tokio::test]

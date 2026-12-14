@@ -68,6 +68,7 @@ Targets with `targetError` are not probed. Probe failures do not populate `domai
 ## Output Conventions
 
 - Local JSON output is an array of observations using schema `inventory.v1alpha1` and camelCase field names. Backend batches wrap observations with the collector metadata described in [Configuration](../../docs/configuration.md#reported-collector-behavior). Optional Redfish fields remain optional, and enum values use their Redfish spelling.
+- If a BMC returns a malformed UUID string, the collector keeps the resource and reports the UUID as `null` wherever inventory includes that field. A malformed UUID string alone does not cause a target or domain error.
 - Chassis location, processor summaries, and memory summaries retain their nested structure. Table output presents selected values without changing the model.
 - Resource references use `odataId`. Standard relationships appear in `links` as arrays of references; firmware `relatedItem` is separate. Linked resources are not fetched solely to populate references.
 - Exported errors are sanitized. Reference URLs omit authority and query parameters while retaining fragments.
