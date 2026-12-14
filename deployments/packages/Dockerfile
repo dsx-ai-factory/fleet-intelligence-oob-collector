@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 ARG NFPM_VERSION=2.48.0
 FROM ghcr.io/goreleaser/nfpm:v${NFPM_VERSION} AS nfpm
-FROM golang:1.26.6-bookworm AS go
+FROM golang:1.26.12-bookworm AS go
 FROM rust:1.96.0-slim-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential binutils ca-certificates git clang cmake musl-tools pkg-config protobuf-compiler libprotobuf-dev rpm && rm -rf /var/lib/apt/lists/*
 COPY --from=nfpm /usr/bin/nfpm /usr/local/bin/nfpm
