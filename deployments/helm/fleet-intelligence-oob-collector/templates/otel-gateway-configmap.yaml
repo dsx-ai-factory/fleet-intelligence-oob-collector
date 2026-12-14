@@ -40,6 +40,8 @@ data:
         metrics_endpoint: ${env:BACKEND_ENDPOINT}/metrics
         logs_endpoint: ${env:BACKEND_ENDPOINT}/logs
         compression: none
+        # Avoid stalling concurrent exports on a single TCP connection during packet loss.
+        force_attempt_http2: false
         auth:
           authenticator: sakauth
         retry_on_failure:
@@ -49,8 +51,10 @@ data:
           max_elapsed_time: 300s
         sending_queue:
           enabled: true
-          num_consumers: 4
-          queue_size: 1000
+          num_consumers: 8
+          sizer: bytes
+          queue_size: 67108864  # 64 MiB per signal
+          block_on_overflow: false
 
     service:
       extensions: [sakauth, health_check]

@@ -10,6 +10,10 @@ Build the `fleetint-oob` DEB or RPM package with standalone nFPM. It includes th
 
 Use `fleetint-oob.target` to start, stop, or restart the full stack.
 
+The gateway uses HTTP/1.1 for backend exports. Metrics and logs each have eight workers and a 64 MiB in-memory queue. A full queue drops new batches for that signal. The collector memory limiter uses a 768 MiB threshold with a 192 MiB spike allowance. This threshold does not cap process memory.
+
+On upgrade, the package manager may preserve a locally modified `/etc/fleetint-oob/gateway.yaml`. Compare it with the [packaged defaults](config/gateway.yaml) before restarting the service.
+
 ## Build
 
 Install the nFPM version pinned in `nfpm.version` using an [official installation method](https://nfpm.goreleaser.com/docs/install/). Confirm that `nfpm --version` matches the pinned version before building.

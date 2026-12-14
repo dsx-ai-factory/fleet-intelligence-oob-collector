@@ -616,6 +616,22 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
         config = self.helm(service_key, "otel-gateway-configmap.yaml")
         self.assertIn("sak_token: ${env:FLEETINT_SERVICE_KEY}", config)
 
+    def test_gateway_export_and_memory(self):
+        native = (PACKAGE / "config/gateway.yaml").read_text()
+        helm = self.helm(template="otel-gateway-configmap.yaml")
+        for config in (native, helm):
+            backend = config.split("otlp_http/backend:", 1)[1]
+            self.assertIn("force_attempt_http2: false", backend)
+            queue = backend.split("sending_queue:", 1)[1].split("service:", 1)[0]
+            for setting in ("enabled: true", "num_consumers: 8", "sizer: bytes",
+                            "queue_size: 67108864", "block_on_overflow: false"):
+                self.assertIn(setting, queue)
+        self.assertIn("limit_mib: 768", native)
+        self.assertIn("spike_limit_mib: 192", native)
+        deployment = self.helm(template="otel-gateway-deployment.yaml")
+        self.assertIn("memory: 1Gi", deployment)
+        self.assertIn("memory: 256Mi", deployment)
+
     def test_empty_collector_settings_use_defaults(self):
         self.compare_collector({name: "" for name in (
             "FLEETINT_INTERVAL_SECONDS", "FLEETINT_TARGET_CONCURRENCY",
