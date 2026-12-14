@@ -8711,7 +8711,7 @@ DEALINGS IN THE SOFTWARE.
 
 =========================================================
 
-nv-redfish (0.23.1)
+nv-redfish (0.24.0)
 License: Apache-2.0
 URL: https://crates.io/crates/nv-redfish
 
@@ -8721,7 +8721,7 @@ Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 =========================================================
 
-nv-redfish-bmc-http (0.23.1)
+nv-redfish-bmc-http (0.24.0)
 License: Apache-2.0
 URL: https://crates.io/crates/nv-redfish-bmc-http
 
@@ -8731,7 +8731,7 @@ Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 =========================================================
 
-nv-redfish-bmc-mock (0.23.1)
+nv-redfish-bmc-mock (0.24.0)
 License: Apache-2.0
 URL: https://crates.io/crates/nv-redfish-bmc-mock
 
@@ -8741,7 +8741,7 @@ Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 =========================================================
 
-nv-redfish-core (0.23.1)
+nv-redfish-core (0.24.0)
 License: Apache-2.0
 URL: https://crates.io/crates/nv-redfish-core
 
@@ -8751,7 +8751,7 @@ Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 =========================================================
 
-nv-redfish-csdl-compiler (0.23.1)
+nv-redfish-csdl-compiler (0.24.0)
 License: Apache-2.0
 URL: https://crates.io/crates/nv-redfish-csdl-compiler
 
@@ -8761,7 +8761,7 @@ Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 =========================================================
 
-nv-redfish-dispatcher (0.23.1)
+nv-redfish-dispatcher (0.24.0)
 License: Apache-2.0
 URL: https://crates.io/crates/nv-redfish-dispatcher
 
@@ -8771,7 +8771,7 @@ Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 =========================================================
 
-nv-redfish-quirks (0.23.1)
+nv-redfish-quirks (0.24.0)
 License: Apache-2.0
 URL: https://crates.io/crates/nv-redfish-quirks
 
@@ -8781,7 +8781,7 @@ Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 =========================================================
 
-nv-redfish-schema (0.23.1)
+nv-redfish-schema (0.24.0)
 License: Apache-2.0
 URL: https://crates.io/crates/nv-redfish-schema
 
