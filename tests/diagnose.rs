@@ -162,6 +162,8 @@ async fn diagnose_attestation_reports_a_bmc_connection_failure_without_contactin
         r#""success": false"#.to_string(),
         r#""checks": ["#.to_string(),
         r#""stage": "componentIntegrity""#.to_string(),
+        r#""method": "GET""#.to_string(),
+        r#""path": "/redfish/v1/ComponentIntegrity""#.to_string(),
         r#""outcome": "connectionError""#.to_string(),
     ] {
         assert!(report.contains(&expected), "{expected} missing: {report}");

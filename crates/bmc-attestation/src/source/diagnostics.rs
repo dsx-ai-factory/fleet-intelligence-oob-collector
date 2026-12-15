@@ -8,9 +8,11 @@ use std::time::Duration;
 use bmc_dispatch::DispatchError;
 use bmc_error::SanitizedUriReference;
 use serde::Serialize;
+use url::Url;
 
 const MAX_CHECKS: usize = 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_REQUEST_PATH_BYTES: usize = 1024;
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -81,10 +83,54 @@ pub(super) struct ResponseFacts {
 }
 
 #[derive(Serialize)]
+pub(super) struct RequestFacts {
+    method: &'static str,
+    path: SanitizedUriReference,
+}
+
+impl RequestFacts {
+    pub(super) fn new(method: &'static str, reference: &str, url: &Url) -> Self {
+        let reference_path = reference.split(['?', '#']).next().unwrap_or_default();
+        // The attestation URL builder treats references as path segments. An
+        // absolute reference could put its authority and userinfo in the path.
+        let path = if reference_path.starts_with("//")
+            || reference_path.contains("://")
+            || reference_path.contains('\\')
+            || reference_path
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            || Url::parse(reference_path).is_ok()
+        {
+            ""
+        } else {
+            let path = url.path();
+            // The builder percent-encodes query and fragment delimiters when
+            // they appear in a reference. Leave those suffixes out as well.
+            let end = ["%3F", "%23"]
+                .into_iter()
+                .filter_map(|delimiter| path.find(delimiter))
+                .min()
+                .unwrap_or(path.len());
+            if end <= MAX_REQUEST_PATH_BYTES {
+                &path[..end]
+            } else {
+                ""
+            }
+        };
+        Self {
+            method,
+            path: SanitizedUriReference::new(path),
+        }
+    }
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Check {
     stage: Stage,
     pub(super) outcome: Outcome,
+    #[serde(flatten)]
+    request: Option<RequestFacts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     component_id: Option<SanitizedUriReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,6 +166,7 @@ impl AttestationDiagnostics {
         stage: Stage,
         outcome: Outcome,
         elapsed: Option<Duration>,
+        request: Option<RequestFacts>,
         response: ResponseFacts,
     ) {
         let action = matches!(stage, Stage::SignedMeasurementAction);
@@ -133,6 +180,7 @@ impl AttestationDiagnostics {
         self.checks.push(Check {
             stage,
             outcome,
+            request,
             component_id: self.component_id.clone(),
             elapsed_ms: elapsed.map(|elapsed| elapsed.as_millis()),
             http_status: response.status,

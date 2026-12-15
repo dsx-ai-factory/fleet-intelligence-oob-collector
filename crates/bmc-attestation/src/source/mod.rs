@@ -30,7 +30,7 @@ use url::Url;
 mod diagnostics;
 
 pub use diagnostics::{AttestationDiagnostics, write_diagnostics_report};
-use diagnostics::{Check, Outcome, ResponseFacts, Stage};
+use diagnostics::{Check, Outcome, RequestFacts, ResponseFacts, Stage};
 
 const DEFAULT_SPDM_SLOT_ID: u8 = 0;
 /// Identifies collector traffic in BMC access logs.
@@ -154,10 +154,21 @@ impl BmcSession<'_> {
         }
     }
 
+    fn describe_request(
+        &self,
+        method: &'static str,
+        reference: &str,
+        url: &Url,
+    ) -> Option<RequestFacts> {
+        self.diagnostics.as_ref()?;
+        Some(RequestFacts::new(method, reference, url))
+    }
+
     async fn request_json<T: serde::de::DeserializeOwned>(
         &mut self,
         stage: Stage,
         idempotency: Idempotency,
+        request_facts: Option<RequestFacts>,
         request: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<T, Box<dyn Error>> {
         let started = self.diagnostics.as_ref().map(|_| Instant::now());
@@ -173,7 +184,13 @@ impl BmcSession<'_> {
             let facts = response
                 .and_then(|response| response.into_inner().ok())
                 .unwrap_or_default();
-            diagnostics.record(stage, outcome, started.map(|time| time.elapsed()), facts);
+            diagnostics.record(
+                stage,
+                outcome,
+                started.map(|time| time.elapsed()),
+                request_facts,
+                facts,
+            );
         }
         result
     }
@@ -394,6 +411,7 @@ impl RedfishAttestationSource {
                 Stage::Configuration,
                 Outcome::RequestRejected,
                 None,
+                None,
                 ResponseFacts::default(),
             );
             return diagnostics;
@@ -452,6 +470,7 @@ impl RedfishAttestationSource {
                 diagnostics.record(
                     Stage::ComponentIntegrity,
                     Outcome::NoQualifyingGpuIrot,
+                    None,
                     None,
                     ResponseFacts::default(),
                 );
@@ -680,6 +699,7 @@ impl RedfishAttestationSource {
                         Stage::Task,
                         Outcome::Timeout,
                         Some(started.elapsed()),
+                        None,
                         ResponseFacts::default(),
                     );
                 }
@@ -718,8 +738,11 @@ impl RedfishAttestationSource {
         path: &str,
     ) -> Result<T, Box<dyn Error>> {
         let url = join_redfish_path(&session.base_url, path)?;
+        let request = session.describe_request("GET", path, &url);
         session
-            .request_json(stage, Idempotency::Retry, || self.client.get(url.clone()))
+            .request_json(stage, Idempotency::Retry, request, || {
+                self.client.get(url.clone())
+            })
             .await
     }
 
@@ -730,10 +753,12 @@ impl RedfishAttestationSource {
         body: &B,
     ) -> Result<T, Box<dyn Error>> {
         let url = join_redfish_path(&session.base_url, path)?;
+        let request = session.describe_request("POST", path, &url);
         session
             .request_json(
                 Stage::SignedMeasurementAction,
                 Idempotency::SendOnce,
+                request,
                 || self.client.post(url.clone()).json(body),
             )
             .await
@@ -1072,6 +1097,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn diagnostic_request_path_keeps_resource_path_and_omits_credentials() {
+        let base = Url::parse("https://bmc.example").unwrap();
+        for (reference, expected) in [
+            (
+                "/redfish/v1/Chassis/Shelf:1/Certificates/CertChain",
+                "/redfish/v1/Chassis/Shelf:1/Certificates/CertChain",
+            ),
+            (
+                "redfish/v1/TaskService/Tasks/1?token=private#private",
+                "/redfish/v1/TaskService/Tasks/1",
+            ),
+            (
+                "/redfish/v1/TaskService/Tasks/1#private",
+                "/redfish/v1/TaskService/Tasks/1",
+            ),
+            (
+                "https://user:password@bmc.example/redfish/v1/TaskService/Tasks/1",
+                "[URL_REDACTED]",
+            ),
+            (
+                "//user:password@bmc.example/redfish/v1/TaskService/Tasks/1",
+                "[URL_REDACTED]",
+            ),
+        ] {
+            let url = join_redfish_path(&base, reference).unwrap();
+            let facts = RequestFacts::new("GET", reference, &url);
+            let json = serde_json::to_value(facts).unwrap();
+            assert_eq!(json, serde_json::json!({"method": "GET", "path": expected}));
+        }
+    }
+
     // Private HTTP fixtures exercise retry behavior; public collection still requires HTTPS.
     async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
         read_request_or_eof(socket)
@@ -1281,14 +1338,20 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing {component} {stage} {outcome} in {output}"))
         };
-        assert_eq!(check("GPU_IRoT_0", "task", "ok")["taskState"], "Completed");
+        let completed = check("GPU_IRoT_0", "task", "ok");
+        assert_eq!(completed["taskState"], "Completed");
+        assert_eq!(completed["method"], "GET");
+        assert_eq!(completed["path"], "/redfish/v1/TaskService/Tasks/1");
         assert_eq!(
             check("GPU_IRoT_0", "certificateChain", "ok")["httpStatus"],
             200
         );
+        let denied = check("GPU_IRoT_1", "certificateChain", "httpError");
+        assert_eq!(denied["httpStatus"], 403);
+        assert_eq!(denied["method"], "GET");
         assert_eq!(
-            check("GPU_IRoT_1", "certificateChain", "httpError")["httpStatus"],
-            403
+            denied["path"],
+            "/redfish/v1/Chassis/GPU_IRoT_1/Certificates/CertChain"
         );
         let header_only = check(
             "GPU_IRoT_2",
@@ -1296,6 +1359,11 @@ mod tests {
             "missingTaskReference",
         );
         assert_eq!(header_only["httpStatus"], 202);
+        assert_eq!(header_only["method"], "POST");
+        assert_eq!(
+            header_only["path"],
+            "/redfish/v1/ComponentIntegrity/GPU_IRoT_2/Actions/ComponentIntegrity.SPDMGetSignedMeasurements"
+        );
         assert_eq!(header_only["locationPresent"], true);
         assert_eq!(header_only["taskReferencePresent"], false);
         assert_eq!(check("GPU_IRoT_3", "task", "ok")["taskState"], "Running");
@@ -1651,6 +1719,7 @@ mod tests {
                 .request_json::<serde_json::Value>(
                     Stage::ComponentIntegrity,
                     Idempotency::Retry,
+                    None,
                     || client.get(format!("http://{address}/redfish/v1")),
                 )
                 .await
@@ -1770,6 +1839,7 @@ mod tests {
                 .request_json::<serde_json::Value>(
                     Stage::ComponentIntegrity,
                     Idempotency::Retry,
+                    None,
                     || client.get(format!("http://{address}/redfish/v1")),
                 )
                 .await;

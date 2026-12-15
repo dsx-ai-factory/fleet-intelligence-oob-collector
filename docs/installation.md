@@ -281,7 +281,7 @@ BMC_MAC='00:11:22:33:44:55'
   --insecure-tls --bmc-mac "$BMC_MAC" --attestation > "attestation-diagnostics-$(date -u +%Y%m%dT%H%M%SZ).json")
 ```
 
-The report shows the outcome, elapsed time, and HTTP status when available for each step, including discovery, the signed-measurement request, task polling, and reads of the signed measurements and certificate chain. An HTTP `403` on the certificate read means the request was denied. Check the BMC account's certificate access and any proxy authorization. If the signed-measurement request returns HTTP `202`, check `taskReferencePresent` to see whether the body included a task path. The report includes Redfish error codes when available. Fleet Intelligence verification and upload are outside this check. Review the report before sharing it with support.
+The report shows the stage, outcome, elapsed time, and HTTP status when available for each step, including discovery, the signed-measurement request, task polling, and reads of the signed measurements and certificate chain. Redfish requests also include the HTTP `method` and a sanitized request `path` that omits the host, query, and fragment. Use these fields to confirm the endpoint the collector tried to access. For example, if `GET /redfish/v1/Chassis/<component-id>/Certificates/CertChain` returns HTTP `403`, check the BMC account's certificate access and any proxy authorization. If the signed-measurement request returns HTTP `202`, check `taskReferencePresent` to see whether the body included a task path. The report includes Redfish error codes when available. Fleet Intelligence verification and upload are outside this check. Review the report before sharing it with support.
 
 ## Update an installation
 
