@@ -82,8 +82,8 @@ async fn assert_no_connection(listener: &TcpListener) {
 #[tokio::test]
 async fn diagnose_prints_a_cleaned_report_and_uploads_nothing() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unavailable = unavailable_bmc();
-    let directory = ConfigDirectory::new(unavailable.local_addr().unwrap().port());
+    let unavailable = unavailable_bmc().await;
+    let directory = ConfigDirectory::new(unavailable.port());
 
     let output = directory
         .diagnose(
@@ -123,8 +123,8 @@ async fn diagnose_prints_a_cleaned_report_and_uploads_nothing() {
 #[tokio::test]
 async fn diagnose_attestation_reports_a_bmc_connection_failure_without_contacting_backend() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unavailable = unavailable_bmc();
-    let directory = ConfigDirectory::new(unavailable.local_addr().unwrap().port());
+    let unavailable = unavailable_bmc().await;
+    let directory = ConfigDirectory::new(unavailable.port());
 
     let output = directory
         .diagnose(
