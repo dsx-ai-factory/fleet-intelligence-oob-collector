@@ -245,6 +245,8 @@ For a collector outside the cluster, use its reachable OTLP/gRPC URL.
 
 The `diagnose` command reads a BMC once, the way the collector does, and prints a JSON report with the inventory the collector would upload and every Redfish request it sent: the path, the time it took, the outcome, any error, the HTTP status of an error response, and the response body when the collector has it. The report starts with the time it was made and the collector version. It uploads nothing. The report shows only this one read. The running collector reads the BMC again every cycle, so a temporary failure in the report can be absent from what the collector uploads. Use the report to find out why a BMC can't be read or why its inventory is missing or wrong.
 
+The command below uses the config and BMC access already available in the collector pod. For a Linux machine with access to the BMC, see [standalone diagnostics setup](host-configuration.md#run-diagnostics-from-a-standalone-linux-host).
+
 Set `BMC_MAC` to the BMC's MAC address, then run the command in the collector pod. It saves the report in your working directory as a new file named with the current UTC time, such as `diagnostics-20261207T153000Z.json`, `umask 077` makes the file readable only by you, and `set -C` stops the command if a file with that name already exists:
 
 ```bash
