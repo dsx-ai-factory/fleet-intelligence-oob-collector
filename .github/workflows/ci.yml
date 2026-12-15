@@ -32,11 +32,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check static NOTICE against locked dependencies
-        run: |
-          python3 scripts/check-notice.py
-          python3 -m unittest discover -s scripts -p 'test_notice.py'
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - name: Check NOTICE and compare the default Helm gateway with the native source pin
+        shell: bash
+        run: |
+          gateway_image=$(helm template test deployments/helm/fleet-intelligence-oob-collector \
+            --set-json 'inventory.targets=[{"address":"192.0.2.10","mac":"02:00:00:00:00:01"}]' \
+            --show-only templates/otel-gateway-deployment.yaml | sed -n 's/^[[:space:]]*image: "\([^"]*\)"$/\1/p')
+          python3 scripts/check-notice.py --gateway-image "$gateway_image"
+          python3 -m unittest discover -s scripts -p 'test_notice.py'
       - name: Lint Helm chart
         run: helm lint deployments/helm/fleet-intelligence-oob-collector --values deployments/helm/fleet-intelligence-oob-collector/ci/test-values.yaml
       - name: Render Helm chart

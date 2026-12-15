@@ -27,9 +27,10 @@ RUST_TARGET = $(if $(filter amd64,$(ARCH)),x86_64-unknown-linux-musl,$(if $(filt
 export CC_x86_64_unknown_linux_musl = $(MUSL_CC)
 export CC_aarch64_unknown_linux_musl = $(MUSL_CC)
 GO ?= go
-OCB_VERSION ?= v0.156.0
+OCB_VERSION ?= v0.166.0
 NICO_REF ?= $(shell sed -n 's/^  NICO_SOURCE_REF: //p' .github/workflows/release.yml)
-AGENT_REF ?= 6eace17c3c19adf1524ba71c9cbd0450266a61f1
+# FI agent v1.6.1, matching the default otelGateway image in the Helm chart.
+AGENT_REF ?= 7094483a72cb78b598657aa50d7ae3d8a437c1dc
 PACKAGE_SOURCEDIR ?= dist/package-sources
 NICO_SOURCE ?= $(PACKAGE_SOURCEDIR)/infra-controller-$(NICO_REF)
 AGENT_SOURCE ?= $(PACKAGE_SOURCEDIR)/fleet-intelligence-agent-$(AGENT_REF)

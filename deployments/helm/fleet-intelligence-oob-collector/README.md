@@ -42,6 +42,8 @@ Configure backend egress with `proxy`, optional static-target BMC forward proxie
 
 The gateway requires NICo. NICo's init container uses the collector image even when the collector is disabled.
 
+The gateway requests 256 MiB of memory per pod and defaults to a 1 GiB limit. Override these values under `otelGateway.resources`. Backend exports use HTTP/1.1 so concurrent requests can use separate TCP connections. Metrics and logs each have 16 workers and a 192 MiB in-memory queue. The two queues can hold up to 384 MiB of serialized payloads combined. A full queue drops new batches for that signal. Allow additional memory for in-flight requests and processing.
+
 ## How it works
 
 With release name `fleet-intelligence-oob-collector`, the workloads are named `fleet-intelligence-oob-collector`, `nico-hardware-health`, and `fleet-intelligence-oob-collector-otel-gateway`.

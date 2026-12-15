@@ -16,8 +16,8 @@ receivers:
 processors:
   memory_limiter:
     check_interval: 5s
-    limit_mib: 256
-    spike_limit_mib: 64
+    limit_mib: 768
+    spike_limit_mib: 192
   batch:
     timeout: 10s
     send_batch_size: 1000
@@ -26,6 +26,8 @@ exporters:
     metrics_endpoint: ${env:BACKEND_ENDPOINT}/metrics
     logs_endpoint: ${env:BACKEND_ENDPOINT}/logs
     compression: none
+    # Avoid stalling concurrent exports on a single TCP connection during packet loss.
+    force_attempt_http2: false
     auth:
       authenticator: sakauth
     retry_on_failure:
@@ -35,8 +37,10 @@ exporters:
       max_elapsed_time: 300s
     sending_queue:
       enabled: true
-      num_consumers: 4
-      queue_size: 1000
+      num_consumers: 16
+      sizer: bytes
+      queue_size: 201326592  # 192 MiB per signal
+      block_on_overflow: false
 service:
   extensions: [sakauth, health_check]
   pipelines:
