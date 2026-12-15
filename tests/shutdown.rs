@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #![cfg(unix)]
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
+
+use support::unavailable_bmc;
 
 static NEXT_CONFIG: AtomicU64 = AtomicU64::new(0);
 
@@ -231,9 +235,8 @@ async fn sigterm_cancels_pending_nico_discovery_before_enrollment() {
 #[tokio::test]
 async fn inventory_reports_nico_overrides_from_each_configuration_snapshot() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable = unavailable_bmc();
     let bmc_port = unavailable.local_addr().unwrap().port();
-    drop(unavailable);
     let mut runtime =
         Runtime::start_with_interval(backend.local_addr().unwrap().port(), bmc_port, 1);
     let original = std::fs::read_to_string(&runtime.config).unwrap();
@@ -546,9 +549,8 @@ async fn check_proxy_routes(
 #[tokio::test]
 async fn startup_and_collection_failure_are_visible_before_retry_and_upload() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable = unavailable_bmc();
     let bmc_port = unavailable.local_addr().unwrap().port();
-    drop(unavailable);
     let mut runtime =
         Runtime::start_with_target_retry(backend.local_addr().unwrap().port(), bmc_port, 300);
     let mut stderr = BufReader::new(runtime.child.stderr.take().unwrap());
@@ -717,9 +719,8 @@ async fn sigterm_during_attestation_retry_pass_exits_promptly() {
     let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
     // An unreachable BMC fails every request transiently, so both workflows
     // retry it after the one-second delay.
-    let unavailable = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
+    let unavailable = unavailable_bmc();
     let bmc_port = unavailable.local_addr().unwrap().port();
-    drop(unavailable);
     let mut runtime =
         Runtime::start_with_target_retry(backend.local_addr().unwrap().port(), bmc_port, 1);
     let (mut enrollment, _) = accept_request(&backend).await;
@@ -745,9 +746,8 @@ async fn nonce_unauthorized_in_attestation_retry_pass_reenrolls_before_collectin
     let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
     // An unreachable BMC fails every request transiently, so attestation
     // retries it after the one-second delay.
-    let unavailable = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
+    let unavailable = unavailable_bmc();
     let bmc_port = unavailable.local_addr().unwrap().port();
-    drop(unavailable);
     let mut runtime =
         Runtime::start_with_target_retry(backend.local_addr().unwrap().port(), bmc_port, 1);
     let (mut enrollment, _) = accept_request(&backend).await;
@@ -819,9 +819,8 @@ async fn complete_attestation(backend: &TcpListener, mac: &str, upload_status: &
 #[tokio::test]
 async fn cycle_uses_one_target_and_credential_snapshot_without_inventory_uuid() {
     let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
-    let unavailable = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
+    let unavailable = unavailable_bmc();
     let bmc_port = unavailable.local_addr().unwrap().port();
-    drop(unavailable);
     let mut runtime = Runtime::start(backend.local_addr().unwrap().port(), bmc_port);
     let (mut enrollment, _) = accept_request(&backend).await;
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
@@ -845,9 +844,8 @@ async fn cycle_uses_one_target_and_credential_snapshot_without_inventory_uuid() 
 async fn inventory_reenrollment_failure_does_not_skip_attestation_for_existing_sources() {
     for status in [403, 503] {
         let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
-        let unavailable = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
+        let unavailable = unavailable_bmc();
         let bmc_port = unavailable.local_addr().unwrap().port();
-        drop(unavailable);
         let mut runtime = Runtime::start(backend.local_addr().unwrap().port(), bmc_port);
         let (mut enrollment, _) = accept_request(&backend).await;
         reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
@@ -883,9 +881,8 @@ async fn inventory_reenrollment_failure_does_not_skip_attestation_for_existing_s
 #[tokio::test]
 async fn next_cycle_reloads_targets_and_dispatcher_membership() {
     let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
-    let unavailable = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
+    let unavailable = unavailable_bmc();
     let bmc_port = unavailable.local_addr().unwrap().port();
-    drop(unavailable);
     let mut runtime =
         Runtime::start_with_interval(backend.local_addr().unwrap().port(), bmc_port, 1);
     let (mut enrollment, _) = accept_request(&backend).await;
@@ -913,9 +910,8 @@ async fn next_cycle_reloads_targets_and_dispatcher_membership() {
 #[tokio::test]
 async fn rejected_attestation_item_is_not_logged_as_successful_sync() {
     let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
-    let unavailable = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
+    let unavailable = unavailable_bmc();
     let bmc_port = unavailable.local_addr().unwrap().port();
-    drop(unavailable);
     let mut runtime = Runtime::start(backend.local_addr().unwrap().port(), bmc_port);
     let (mut enrollment, _) = accept_request(&backend).await;
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
@@ -976,9 +972,8 @@ async fn rejected_attestation_item_is_not_logged_as_successful_sync() {
 async fn partial_uploads_report_each_target_and_continue_later_batches() {
     for malformed in [false, true] {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unavailable = unavailable_bmc();
         let bmc_port = unavailable.local_addr().unwrap().port();
-        drop(unavailable);
         let mut runtime = Runtime::start_with_targets(
             backend.local_addr().unwrap().port(),
             bmc_port,
@@ -1105,9 +1100,8 @@ async fn partial_uploads_report_each_target_and_continue_later_batches() {
 async fn nonce_errors_skip_uploads_and_targets_are_retried_next_cycle() {
     for all_skipped in [false, true] {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unavailable = unavailable_bmc();
         let bmc_port = unavailable.local_addr().unwrap().port();
-        drop(unavailable);
         let mut runtime =
             Runtime::start_with_targets(backend.local_addr().unwrap().port(), bmc_port, 1, 6, 6);
         let (mut enrollment, _) = accept_request(&backend).await;
@@ -1211,9 +1205,8 @@ async fn nonce_errors_skip_uploads_and_targets_are_retried_next_cycle() {
 #[tokio::test]
 async fn nonce_unauthorized_reenrolls_once_for_multiple_targets() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable = unavailable_bmc();
     let bmc_port = unavailable.local_addr().unwrap().port();
-    drop(unavailable);
     let mut runtime =
         Runtime::start_with_targets(backend.local_addr().unwrap().port(), bmc_port, 86400, 3, 3);
     let (mut enrollment, _) = accept_request(&backend).await;
@@ -1280,9 +1273,8 @@ async fn nonce_unauthorized_reenrolls_once_for_multiple_targets() {
 #[tokio::test]
 async fn shared_transport_recovers_jwt_and_accepts_inventory_without_uuid() {
     let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");
-    let unavailable = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
+    let unavailable = unavailable_bmc();
     let bmc_port = unavailable.local_addr().unwrap().port();
-    drop(unavailable);
     let mut runtime = Runtime::start(backend.local_addr().unwrap().port(), bmc_port);
 
     let (mut enrollment, _) = accept_request(&backend).await;

@@ -1,6 +1,8 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +11,8 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::time::timeout;
+
+use support::unavailable_bmc;
 
 const MAC: &str = "02:00:00:00:00:01";
 const PASSWORD: &str = "diagnose-cli-secret";
@@ -78,9 +82,8 @@ async fn assert_no_connection(listener: &TcpListener) {
 #[tokio::test]
 async fn diagnose_prints_a_cleaned_report_and_uploads_nothing() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let directory = ConfigDirectory::new(closed.local_addr().unwrap().port());
-    drop(closed);
+    let unavailable = unavailable_bmc();
+    let directory = ConfigDirectory::new(unavailable.local_addr().unwrap().port());
 
     let output = directory
         .diagnose(
@@ -120,9 +123,8 @@ async fn diagnose_prints_a_cleaned_report_and_uploads_nothing() {
 #[tokio::test]
 async fn diagnose_attestation_reports_a_bmc_connection_failure_without_contacting_backend() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let directory = ConfigDirectory::new(closed.local_addr().unwrap().port());
-    drop(closed);
+    let unavailable = unavailable_bmc();
+    let directory = ConfigDirectory::new(unavailable.local_addr().unwrap().port());
 
     let output = directory
         .diagnose(
