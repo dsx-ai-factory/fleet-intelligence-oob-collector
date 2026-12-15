@@ -140,6 +140,7 @@ async fn diagnose_attestation_reports_a_bmc_connection_failure_without_contactin
     let mut lines = logs.lines();
     for progress in [
         "attestation diagnostics started",
+        "checking BMC Redfish access via ComponentIntegrity",
         "attestation diagnostics finished",
     ] {
         assert!(
@@ -150,6 +151,10 @@ async fn diagnose_attestation_reports_a_bmc_connection_failure_without_contactin
     }
     assert!(
         !logs.contains("GPU IRoT attestation check started"),
+        "{logs}"
+    );
+    assert!(
+        !logs.contains("checking ComponentIntegrity members for GPU IRoTs"),
         "{logs}"
     );
     for expected in [

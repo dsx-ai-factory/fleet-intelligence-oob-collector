@@ -144,6 +144,16 @@ impl BmcSession<'_> {
         self.diagnostics.as_mut()?.last_check()
     }
 
+    fn log_diagnostic_step(&self, message: &str) {
+        if let Some(diagnostics) = &self.diagnostics {
+            tracing::info!(
+                bmc_mac = %self.target.bmc_mac,
+                component_id = diagnostics.component_id(),
+                "{message}"
+            );
+        }
+    }
+
     async fn request_json<T: serde::de::DeserializeOwned>(
         &mut self,
         stage: Stage,
@@ -462,6 +472,7 @@ impl RedfishAttestationSource {
                     component_id = diagnostics.component_id(),
                     component_number,
                     component_count,
+                    action = "SPDMGetSignedMeasurements",
                     "GPU IRoT attestation check started"
                 );
                 Instant::now()
@@ -505,6 +516,7 @@ impl RedfishAttestationSource {
         &self,
         session: &mut BmcSession<'_>,
     ) -> Result<Vec<ComponentCandidate>, Box<dyn Error>> {
+        session.log_diagnostic_step("checking BMC Redfish access via ComponentIntegrity");
         let collection = self
             .get_json::<ComponentIntegrityCollection>(
                 session,
@@ -512,6 +524,13 @@ impl RedfishAttestationSource {
                 "/redfish/v1/ComponentIntegrity",
             )
             .await?;
+        if session.diagnostics.is_some() {
+            tracing::info!(
+                bmc_mac = %session.target.bmc_mac,
+                member_count = collection.members.len(),
+                "checking ComponentIntegrity members for GPU IRoTs and measurement actions"
+            );
+        }
         let mut out = Vec::new();
         for member in collection.members {
             if let Some(diagnostics) = &mut session.diagnostics {
@@ -575,6 +594,7 @@ impl RedfishAttestationSource {
         }
 
         let data_path = format!("{}/data", component.action_target.trim_end_matches('/'));
+        session.log_diagnostic_step("reading GPU IRoT signed measurements");
         let data = self
             .get_json::<SpdmMeasurementData>(session, Stage::SignedMeasurements, &data_path)
             .await?;
@@ -585,6 +605,7 @@ impl RedfishAttestationSource {
             return Err("SPDM measurement data missing SignedMeasurements".into());
         }
 
+        session.log_diagnostic_step("checking GPU IRoT certificate chain access");
         let cert = self
             .get_json::<CertificateChain>(
                 session,
@@ -602,6 +623,7 @@ impl RedfishAttestationSource {
             return Err("certificate chain missing CertificateString".into());
         }
         let certificate = base64::engine::general_purpose::STANDARD.encode(cert.certificate_string);
+        session.log_diagnostic_step("reading GPU IRoT chassis metadata");
         let gpu_context = self.gpu_context(session, &component.id).await;
 
         Ok(AttestationEvidenceData {
