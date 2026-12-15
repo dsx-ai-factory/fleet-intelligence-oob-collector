@@ -1052,12 +1052,22 @@ mod tests {
 
     // Private HTTP fixtures exercise retry behavior; public collection still requires HTTPS.
     async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        read_request_or_eof(socket)
+            .await
+            .expect("incomplete request")
+    }
+
+    async fn read_request_or_eof(socket: &mut tokio::net::TcpStream) -> Option<String> {
         use tokio::io::AsyncReadExt;
         let mut request = Vec::new();
         loop {
             let mut bytes = [0; 4096];
-            let count = socket.read(&mut bytes).await.unwrap();
-            assert!(count > 0, "incomplete request");
+            let count = match socket.read(&mut bytes).await {
+                Ok(0) => return None,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => return None,
+                Err(error) => panic!("failed to read test request: {error}"),
+            };
             request.extend_from_slice(&bytes[..count]);
             if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
                 let headers = String::from_utf8_lossy(&request[..end]);
@@ -1067,7 +1077,7 @@ mod tests {
                     .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
                     .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
                 if request.len() >= end + 4 + length {
-                    return String::from_utf8(request).unwrap();
+                    return Some(String::from_utf8(request).unwrap());
                 }
             }
         }
@@ -1090,7 +1100,10 @@ mod tests {
                 "GPU_IRoT_5",
             ];
             while let Ok((mut socket, _)) = listener.accept().await {
-                let request = read_request(&mut socket).await;
+                // The task deadline can cancel a poll before the request arrives.
+                let Some(request) = read_request_or_eof(&mut socket).await else {
+                    continue;
+                };
                 let mut words = request.split_whitespace();
                 let method = words.next().unwrap();
                 let path = words.next().unwrap();
@@ -1166,6 +1179,8 @@ mod tests {
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
+        // Exercise the same early close as a cancelled task poll.
+        drop(tokio::net::TcpStream::connect(address).await.unwrap());
         let mac = "00:11:22:33:44:55";
         let dispatcher = Dispatcher::start(
             DispatcherConfig {
