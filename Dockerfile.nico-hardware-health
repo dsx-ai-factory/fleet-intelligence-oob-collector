@@ -5,7 +5,7 @@
 
 # Build context: a versioned checkout of NVIDIA/infra-controller. The release
 # workflow supplies VERSION and REVISION from the Fleet Intelligence release.
-FROM --platform=$TARGETPLATFORM rust:1.97.1-alpine AS builder
+FROM --platform=$TARGETPLATFORM rust:1.100.0-alpine AS builder
 
 ARG VERSION=dev
 ARG REVISION=unknown
