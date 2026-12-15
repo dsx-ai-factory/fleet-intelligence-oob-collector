@@ -623,8 +623,8 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
             backend = config.split("otlp_http/backend:", 1)[1]
             self.assertIn("force_attempt_http2: false", backend)
             queue = backend.split("sending_queue:", 1)[1].split("service:", 1)[0]
-            for setting in ("enabled: true", "num_consumers: 8", "sizer: bytes",
-                            "queue_size: 67108864", "block_on_overflow: false"):
+            for setting in ("enabled: true", "num_consumers: 16", "sizer: bytes",
+                            "queue_size: 201326592", "block_on_overflow: false"):
                 self.assertIn(setting, queue)
         self.assertIn("limit_mib: 768", native)
         self.assertIn("spike_limit_mib: 192", native)
