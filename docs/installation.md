@@ -272,7 +272,7 @@ To limit memory use, the report keeps at most 10,000 requests and 64 MiB of resp
 
 Run `diagnose --attestation` for an affected BMC when Fleet Intelligence or the collector log reports an evidence collection error. The check uses the collector's BMC connection settings and generates a local nonce. It requests signed measurements from each GPU integrated root of trust (IRoT) that advertises the signed-measurement action. The request can start a BMC task, so run the check between scheduled attestation attempts for the same BMC.
 
-Set `BMC_MAC` to the affected BMC's MAC address and use the same TLS, timeout, and request limits as the collector. See [Collect diagnostics for a BMC](#collect-diagnostics-for-a-bmc) for the matching options. The command saves a private JSON report in your working directory.
+Set `BMC_MAC` to the affected BMC's MAC address and use the same TLS, timeout, and request limits as the collector. See [Collect diagnostics for a BMC](#collect-diagnostics-for-a-bmc) for the matching options. At the default log level, the command logs when it starts and finishes checking each BMC to stderr. It writes the JSON report to stdout after collection finishes, and the example saves it to a private file.
 
 ```bash
 BMC_MAC='00:11:22:33:44:55'

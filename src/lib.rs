@@ -1023,8 +1023,9 @@ pub async fn run_attestation_diagnose(
         reload_attestation_credentials(credentials_file, target)
     };
     let mut random = std::fs::File::open("/dev/urandom")?;
-    let mut reports = Vec::with_capacity(targets.len());
-    for target in build_attestation_targets(&targets) {
+    let bmc_count = targets.len();
+    let mut reports = Vec::with_capacity(bmc_count);
+    for (index, target) in build_attestation_targets(&targets).into_iter().enumerate() {
         let gate = dispatcher
             .attestation_gate(&target.name)
             .ok_or("no dispatcher endpoint configured for attestation")?;
@@ -1038,9 +1039,24 @@ pub async fn run_attestation_diagnose(
             nonce,
             nonce_refresh_timestamp: None,
         };
+        let bmc_number = index + 1;
+        let started_at = std::time::Instant::now();
+        tracing::info!(
+            bmc_mac = %target.bmc_mac,
+            bmc_number,
+            bmc_count,
+            "attestation diagnostics started"
+        );
         let report = source
             .diagnose(&target, &nonce, &request, gate, &reload_credentials)
             .await;
+        tracing::info!(
+            bmc_mac = %target.bmc_mac,
+            bmc_number,
+            bmc_count,
+            elapsed_seconds = started_at.elapsed().as_secs_f64(),
+            "attestation diagnostics finished"
+        );
         reports.push((target.bmc_mac, report));
     }
     write_diagnostics_report(

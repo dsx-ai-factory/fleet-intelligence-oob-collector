@@ -134,12 +134,20 @@ async fn diagnose_attestation_reports_a_bmc_connection_failure_without_contactin
         )
         .await;
 
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let logs = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{logs}");
     let report = String::from_utf8(output.stdout).unwrap();
+    let mut lines = logs.lines();
+    for progress in [
+        "attestation diagnostics started",
+        "attestation diagnostics finished",
+    ] {
+        assert!(
+            lines.any(|line| line.contains(progress) && line.contains(MAC)),
+            "missing progress for {MAC}: {progress}\n{logs}"
+        );
+        assert!(!report.contains(progress), "{report}");
+    }
     for expected in [
         format!(r#""bmcMac": "{MAC}""#),
         r#""success": false"#.to_string(),
