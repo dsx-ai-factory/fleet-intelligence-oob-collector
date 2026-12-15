@@ -15,7 +15,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::error::Error;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use bmc_dispatch::{DispatchError, FailureKind, RequestGate};
@@ -25,6 +26,11 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::time::sleep;
 use url::Url;
+
+mod diagnostics;
+
+pub use diagnostics::{AttestationDiagnostics, write_diagnostics_report};
+use diagnostics::{Check, Outcome, ResponseFacts, Stage};
 
 const DEFAULT_SPDM_SLOT_ID: u8 = 0;
 /// Identifies collector traffic in BMC access logs.
@@ -122,6 +128,7 @@ struct BmcSession<'a> {
     reload_credentials: &'a CredentialReloader<'a>,
     credentials_reloaded: bool,
     proxy: bool,
+    diagnostics: Option<AttestationDiagnostics>,
 }
 
 /// Whether a request may be sent again after a transient failure.
@@ -133,10 +140,39 @@ enum Idempotency {
 }
 
 impl BmcSession<'_> {
+    fn last_check(&mut self) -> Option<&mut Check> {
+        self.diagnostics.as_mut()?.last_check()
+    }
+
     async fn request_json<T: serde::de::DeserializeOwned>(
+        &mut self,
+        stage: Stage,
+        idempotency: Idempotency,
+        request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<T, Box<dyn Error>> {
+        let started = self.diagnostics.as_ref().map(|_| Instant::now());
+        let response = started.map(|_| Mutex::new(ResponseFacts::default()));
+        let result = self
+            .send_json(idempotency, request, response.as_ref())
+            .await;
+        if let Some(diagnostics) = &mut self.diagnostics {
+            let outcome = match &result {
+                Ok(_) => Outcome::Ok,
+                Err(error) => Outcome::from_error(error.as_ref()),
+            };
+            let facts = response
+                .and_then(|response| response.into_inner().ok())
+                .unwrap_or_default();
+            diagnostics.record(stage, outcome, started.map(|time| time.elapsed()), facts);
+        }
+        result
+    }
+
+    async fn send_json<T: serde::de::DeserializeOwned>(
         &mut self,
         idempotency: Idempotency,
         request: impl Fn() -> reqwest::RequestBuilder,
+        response_facts: Option<&Mutex<ResponseFacts>>,
     ) -> Result<T, Box<dyn Error>> {
         loop {
             let credentials = if self.proxy {
@@ -159,7 +195,38 @@ impl BmcSession<'_> {
                         request().basic_auth(&self.target.username, Some(&self.target.password))
                     }
                 };
-                request.send().await?.error_for_status()?.json::<T>().await
+                let mut response = request.send().await;
+                if let Some(facts) = response_facts {
+                    let facts_from_response = match &mut response {
+                        Ok(response) => {
+                            let status = response.status();
+                            ResponseFacts {
+                                status: Some(status.as_u16()),
+                                location_present: response
+                                    .headers()
+                                    .contains_key(reqwest::header::LOCATION),
+                                redfish_error_code: if status.is_client_error()
+                                    || status.is_server_error()
+                                {
+                                    tokio::time::timeout(
+                                        Duration::from_secs(1),
+                                        diagnostics::redfish_error_code(response),
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                } else {
+                                    None
+                                },
+                            }
+                        }
+                        Err(_) => ResponseFacts::default(),
+                    };
+                    *facts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = facts_from_response;
+                }
+                response?.error_for_status()?.json::<T>().await
             };
             let classify = |error: &reqwest::Error| classify_error(error, self.proxy);
             let result = match idempotency {
@@ -296,7 +363,57 @@ impl RedfishAttestationSource {
         gate: RequestGate,
         reload_credentials: &CredentialReloader<'_>,
     ) -> Result<(RedfishAttestationReport, bool), Box<dyn Error>> {
-        let mut session = BmcSession {
+        let mut session = self.session(target, gate, reload_credentials)?;
+        self.collect_session_report(&mut session, nonce, request)
+            .await
+    }
+
+    /// Exercise the normal collection path and return bounded diagnostic facts.
+    /// The caller supplies a local nonce and controls which BMCs to check.
+    pub async fn diagnose(
+        &self,
+        target: &crate::config::Target,
+        nonce: &NonceData,
+        request: &MeasurementRequest,
+        gate: RequestGate,
+        reload_credentials: &CredentialReloader<'_>,
+    ) -> AttestationDiagnostics {
+        let mut diagnostics = AttestationDiagnostics::default();
+        let Ok(mut session) = self.session(target, gate, reload_credentials) else {
+            diagnostics.record(
+                Stage::Configuration,
+                Outcome::RequestRejected,
+                None,
+                ResponseFacts::default(),
+            );
+            return diagnostics;
+        };
+        session.diagnostics = Some(diagnostics);
+        let result = self
+            .collect_session_report(&mut session, nonce, request)
+            .await;
+        let mut diagnostics = session
+            .diagnostics
+            .take()
+            .expect("diagnostics were enabled");
+        if let Ok((report, _)) = result {
+            diagnostics.collected_components = report.evidences.len();
+            diagnostics.failed_components = report.errors.len();
+            diagnostics.success = !report.evidences.is_empty()
+                && report.errors.is_empty()
+                && diagnostics.missing_actions == 0
+                && diagnostics.missing_task_references == 0;
+        }
+        diagnostics
+    }
+
+    fn session<'a>(
+        &self,
+        target: &crate::config::Target,
+        gate: RequestGate,
+        reload_credentials: &'a CredentialReloader<'a>,
+    ) -> Result<BmcSession<'a>, Box<dyn Error>> {
+        Ok(BmcSession {
             target: target.clone(),
             base_url: match &self.proxy_url {
                 Some(url) => url.clone(),
@@ -306,9 +423,8 @@ impl RedfishAttestationSource {
             reload_credentials,
             credentials_reloaded: false,
             proxy: self.proxy_url.is_some(),
-        };
-        self.collect_session_report(&mut session, nonce, request)
-            .await
+            diagnostics: None,
+        })
     }
 
     /// Also reports whether any component failed in a way a later attempt
@@ -321,6 +437,15 @@ impl RedfishAttestationSource {
     ) -> Result<(RedfishAttestationReport, bool), Box<dyn Error>> {
         let components = self.discover_gpu_irot_components(session).await?;
         if components.is_empty() {
+            if let Some(diagnostics) = &mut session.diagnostics {
+                diagnostics.set_component(None);
+                diagnostics.record(
+                    Stage::ComponentIntegrity,
+                    Outcome::NoQualifyingGpuIrot,
+                    None,
+                    ResponseFacts::default(),
+                );
+            }
             return Err("no GPU IRoT ComponentIntegrity resources found".into());
         }
 
@@ -328,6 +453,9 @@ impl RedfishAttestationSource {
         let mut component_errors = Vec::new();
         let mut retryable = false;
         for component in components {
+            if let Some(diagnostics) = &mut session.diagnostics {
+                diagnostics.set_component(Some(&component.id));
+            }
             match self
                 .collect_component(session, &component, nonce, request)
                 .await
@@ -357,15 +485,35 @@ impl RedfishAttestationSource {
         session: &mut BmcSession<'_>,
     ) -> Result<Vec<ComponentCandidate>, Box<dyn Error>> {
         let collection = self
-            .get_json::<ComponentIntegrityCollection>(session, "/redfish/v1/ComponentIntegrity")
+            .get_json::<ComponentIntegrityCollection>(
+                session,
+                Stage::ComponentIntegrity,
+                "/redfish/v1/ComponentIntegrity",
+            )
             .await?;
         let mut out = Vec::new();
         for member in collection.members {
+            if let Some(diagnostics) = &mut session.diagnostics {
+                diagnostics.set_component(Some(component_id_from_uri(&member.odata_id)));
+            }
             let resource = self
-                .get_json::<ComponentIntegrityResource>(session, &member.odata_id)
+                .get_json::<ComponentIntegrityResource>(
+                    session,
+                    Stage::ComponentMember,
+                    &member.odata_id,
+                )
                 .await?;
-            if let Some(candidate) = component_candidate(member.odata_id, resource) {
-                out.push(candidate);
+            match component_candidate(member.odata_id, resource) {
+                Ok(Some(candidate)) => out.push(candidate),
+                Ok(None) => {}
+                Err(()) => {
+                    if let Some(diagnostics) = &mut session.diagnostics {
+                        diagnostics.missing_actions += 1;
+                        if let Some(check) = diagnostics.last_check() {
+                            check.outcome = Outcome::MissingAction;
+                        }
+                    }
+                }
             }
         }
         Ok(out)
@@ -389,21 +537,29 @@ impl RedfishAttestationSource {
                 },
             )
             .await?;
+        if let Some(diagnostics) = &mut session.diagnostics {
+            diagnostics
+                .note_task_reference(task.odata_id.as_ref().is_some_and(|path| !path.is_empty()));
+        }
         if let Some(task_path) = task.odata_id.as_deref() {
             self.wait_for_task(session, task_path).await?;
         }
 
         let data_path = format!("{}/data", component.action_target.trim_end_matches('/'));
         let data = self
-            .get_json::<SpdmMeasurementData>(session, &data_path)
+            .get_json::<SpdmMeasurementData>(session, Stage::SignedMeasurements, &data_path)
             .await?;
         if data.signed_measurements.is_empty() {
+            if let Some(check) = session.last_check() {
+                check.outcome = Outcome::MissingField;
+            }
             return Err("SPDM measurement data missing SignedMeasurements".into());
         }
 
         let cert = self
             .get_json::<CertificateChain>(
                 session,
+                Stage::CertificateChain,
                 &format!(
                     "/redfish/v1/Chassis/{}/Certificates/CertChain",
                     component.id
@@ -411,6 +567,9 @@ impl RedfishAttestationSource {
             )
             .await?;
         if cert.certificate_string.is_empty() {
+            if let Some(check) = session.last_check() {
+                check.outcome = Outcome::MissingField;
+            }
             return Err("certificate chain missing CertificateString".into());
         }
         let certificate = base64::engine::general_purpose::STANDARD.encode(cert.certificate_string);
@@ -432,38 +591,60 @@ impl RedfishAttestationSource {
         session: &mut BmcSession<'_>,
         task_path: &str,
     ) -> Result<(), Box<dyn Error>> {
-        let deadline = std::time::Instant::now() + self.task_timeout;
-        loop {
-            let remaining = deadline
-                .checked_duration_since(std::time::Instant::now())
-                .ok_or_else(|| format!("SPDM task {task_path} timed out"))?;
-            let task =
-                tokio::time::timeout(remaining, self.get_json::<TaskResponse>(session, task_path))
-                    .await
-                    .map_err(|_| format!("SPDM task {task_path} timed out"))??;
-            if let Some(state) = task.task_state.as_deref() {
-                if is_success_task_state(state) {
-                    return Ok(());
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + self.task_timeout;
+        let result = tokio::time::timeout_at(deadline, async {
+            loop {
+                let task = self
+                    .get_json::<TaskResponse>(session, Stage::Task, task_path)
+                    .await?;
+                if let Some(check) = session.last_check() {
+                    check.task_state = task.task_state.as_deref().map(task_state_label);
+                    check.task_status = task.task_status.as_deref().map(task_status_label);
                 }
-                if is_failed_task_state(state) {
-                    return Err(format!(
-                        "SPDM task {task_path} ended with state {state} and status {:?}",
-                        task.task_status
-                    )
-                    .into());
+                if let Some(state) = task.task_state.as_deref() {
+                    if is_success_task_state(state) {
+                        return Ok(());
+                    }
+                    if is_failed_task_state(state) {
+                        if let Some(check) = session.last_check() {
+                            check.outcome = Outcome::TaskFailed;
+                        }
+                        return Err(format!(
+                            "SPDM task {task_path} ended with state {state} and status {:?}",
+                            task.task_status
+                        )
+                        .into());
+                    }
                 }
+                sleep(self.task_poll_interval).await;
             }
-            let remaining = deadline
-                .checked_duration_since(std::time::Instant::now())
-                .ok_or_else(|| format!("SPDM task {task_path} timed out"))?;
-            sleep(self.task_poll_interval.min(remaining)).await;
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(diagnostics) = &mut session.diagnostics {
+                    diagnostics.record(
+                        Stage::Task,
+                        Outcome::Timeout,
+                        Some(started.elapsed()),
+                        ResponseFacts::default(),
+                    );
+                }
+                Err(format!("SPDM task {task_path} timed out").into())
+            }
         }
     }
 
     async fn gpu_context(&self, session: &mut BmcSession<'_>, component_id: &str) -> GpuContext {
         let mut context = GpuContext::default();
         let chassis = self
-            .get_json::<ChassisContext>(session, &format!("/redfish/v1/Chassis/{component_id}"))
+            .get_json::<ChassisContext>(
+                session,
+                Stage::GpuContext,
+                &format!("/redfish/v1/Chassis/{component_id}"),
+            )
             .await
             .ok();
         if let Some(chassis) = chassis {
@@ -482,11 +663,12 @@ impl RedfishAttestationSource {
     async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
         session: &mut BmcSession<'_>,
+        stage: Stage,
         path: &str,
     ) -> Result<T, Box<dyn Error>> {
         let url = join_redfish_path(&session.base_url, path)?;
         session
-            .request_json(Idempotency::Retry, || self.client.get(url.clone()))
+            .request_json(stage, Idempotency::Retry, || self.client.get(url.clone()))
             .await
     }
 
@@ -498,9 +680,11 @@ impl RedfishAttestationSource {
     ) -> Result<T, Box<dyn Error>> {
         let url = join_redfish_path(&session.base_url, path)?;
         session
-            .request_json(Idempotency::SendOnce, || {
-                self.client.post(url.clone()).json(body)
-            })
+            .request_json(
+                Stage::SignedMeasurementAction,
+                Idempotency::SendOnce,
+                || self.client.post(url.clone()).json(body),
+            )
             .await
     }
 }
@@ -591,7 +775,7 @@ struct TaskResponse {
 
 #[derive(Debug, Deserialize)]
 struct SpdmMeasurementData {
-    #[serde(rename = "SignedMeasurements")]
+    #[serde(rename = "SignedMeasurements", default)]
     signed_measurements: String,
     #[serde(rename = "Version")]
     version: Option<String>,
@@ -599,7 +783,7 @@ struct SpdmMeasurementData {
 
 #[derive(Debug, Deserialize)]
 struct CertificateChain {
-    #[serde(rename = "CertificateString")]
+    #[serde(rename = "CertificateString", default)]
     certificate_string: String,
 }
 
@@ -620,21 +804,32 @@ struct ChassisContext {
 fn component_candidate(
     member_odata_id: String,
     resource: ComponentIntegrityResource,
-) -> Option<ComponentCandidate> {
+) -> Result<Option<ComponentCandidate>, ()> {
     let id = resource
         .id
-        .clone()
-        .or_else(|| member_odata_id.rsplit('/').next().map(ToString::to_string))?;
+        .unwrap_or_else(|| component_id_from_uri(&member_odata_id).to_owned());
     let odata_id = resource.odata_id.unwrap_or(member_odata_id);
     if !contains_gpu_irot([
         Some(id.as_str()),
         resource.name.as_deref(),
         Some(odata_id.as_str()),
     ]) {
-        return None;
+        return Ok(None);
     }
-    let action_target = resource.actions?.spdm_get_signed_measurements?.target;
-    Some(ComponentCandidate { id, action_target })
+    let action_target = resource
+        .actions
+        .and_then(|actions| actions.spdm_get_signed_measurements)
+        .ok_or(())?
+        .target;
+    Ok(Some(ComponentCandidate { id, action_target }))
+}
+
+fn component_id_from_uri(uri: &str) -> &str {
+    let path = uri.split(['?', '#']).next().unwrap_or_default();
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
 }
 
 fn contains_gpu_irot<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> bool {
@@ -661,6 +856,32 @@ fn infer_arch<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Option<S
         return Some("HOPPER".to_string());
     }
     None
+}
+
+fn task_state_label(state: &str) -> &'static str {
+    match state.to_ascii_lowercase().as_str() {
+        "new" => "New",
+        "starting" => "Starting",
+        "running" => "Running",
+        "suspended" => "Suspended",
+        "interrupted" => "Interrupted",
+        "pending" => "Pending",
+        "stopping" => "Stopping",
+        "completed" => "Completed",
+        "killed" => "Killed",
+        "exception" => "Exception",
+        "cancelled" | "canceled" => "Cancelled",
+        _ => "Unknown",
+    }
+}
+
+fn task_status_label(status: &str) -> &'static str {
+    match status.to_ascii_lowercase().as_str() {
+        "ok" => "OK",
+        "warning" => "Warning",
+        "critical" => "Critical",
+        _ => "Unknown",
+    }
 }
 
 fn is_success_task_state(state: &str) -> bool {
@@ -749,12 +970,22 @@ mod tests {
                 }),
             },
         )
-        .expect("candidate");
+        .expect("measurement action").expect("candidate");
 
         assert_eq!(candidate.id, "Custom_0");
         assert_eq!(
             candidate.action_target,
             "/redfish/v1/ComponentIntegrity/Custom_0/Actions/ComponentIntegrity.SPDMGetSignedMeasurements"
+        );
+    }
+
+    #[test]
+    fn component_member_id_excludes_query_and_fragment() {
+        assert_eq!(
+            component_id_from_uri(
+                "/redfish/v1/ComponentIntegrity/GPU_IRoT_0?token=fixture/private#link"
+            ),
+            "GPU_IRoT_0"
         );
     }
 
@@ -811,6 +1042,206 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_keep_per_gpu_results_without_retaining_evidence() {
+        use serde_json::json;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let gpu_ids = [
+                "GPU_IRoT_0",
+                "GPU_IRoT_1",
+                "GPU_IRoT_2",
+                "GPU_IRoT_3",
+                "GPU_IRoT_4",
+                "GPU_IRoT_5",
+            ];
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let request = read_request(&mut socket).await;
+                let mut words = request.split_whitespace();
+                let method = words.next().unwrap();
+                let path = words.next().unwrap();
+                let mut location = "";
+                let (status, body) = match path {
+                    "/redfish/v1/ComponentIntegrity" => {
+                        let members: Vec<_> = gpu_ids.iter().map(|id| {
+                            json!({"@odata.id": format!("/redfish/v1/ComponentIntegrity/{id}")})
+                        }).collect();
+                        (200, json!({"Members": members}))
+                    }
+                    "/redfish/v1/TaskService/Tasks/1" => {
+                        (200, json!({"TaskState": "Completed", "TaskStatus": "OK"}))
+                    }
+                    "/redfish/v1/TaskService/Tasks/3" => {
+                        (200, json!({"TaskState": "Running", "TaskStatus": "OK"}))
+                    }
+                    "/redfish/v1/Chassis/GPU_IRoT_1/Certificates/CertChain" => (
+                        403,
+                        json!({"error": {"code": "Base.1.16.InsufficientPrivilege", "message": "fixture-private-error-body"}}),
+                    ),
+                    _ if path.ends_with("/Certificates/CertChain") => (
+                        200,
+                        json!({"CertificateString": "fixture-certificate-value"}),
+                    ),
+                    _ if path.starts_with("/redfish/v1/Chassis/") => (200, json!({})),
+                    _ if path.ends_with("/data") && path.contains("GPU_IRoT_5") => (200, json!({})),
+                    _ if path.ends_with("/data") => (
+                        200,
+                        json!({"SignedMeasurements": "fixture-signed-measurements"}),
+                    ),
+                    _ if method == "POST" => {
+                        assert!(request.contains(r#""Nonce":"fixture-local-nonce""#));
+                        if path.contains("GPU_IRoT_2") {
+                            location = "Location: /redfish/v1/TaskService/Tasks/2/Monitor\r\n";
+                            (202, json!({}))
+                        } else if path.contains("GPU_IRoT_5") {
+                            (200, json!({}))
+                        } else {
+                            let task = if path.contains("GPU_IRoT_3") { 3 } else { 1 };
+                            (
+                                202,
+                                json!({"@odata.id": format!("/redfish/v1/TaskService/Tasks/{task}")}),
+                            )
+                        }
+                    }
+                    _ => {
+                        let id = path.rsplit('/').next().unwrap();
+                        assert!(gpu_ids.contains(&id), "unexpected route {path}");
+                        if id == "GPU_IRoT_4" {
+                            (200, json!({"Id": id}))
+                        } else {
+                            (
+                                200,
+                                json!({
+                                    "Id": id,
+                                    "Actions": {
+                                        "#ComponentIntegrity.SPDMGetSignedMeasurements": {
+                                            "target": format!("{path}/Actions/ComponentIntegrity.SPDMGetSignedMeasurements")
+                                        }
+                                    }
+                                }),
+                            )
+                        }
+                    }
+                };
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} Fixture\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                // The task deadline may cancel the final poll while writing.
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let mac = "00:11:22:33:44:55";
+        let dispatcher = Dispatcher::start(
+            DispatcherConfig {
+                global_max_in_flight: 1,
+                bmc_max_in_flight: 1,
+                bmc_requests_per_second: 100,
+                bmc_burst: 100,
+                workflow_queue_capacity: 8,
+            },
+            [mac.to_string()],
+        )
+        .unwrap();
+        let mut source = RedfishAttestationSource::new(
+            443,
+            false,
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        source.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        source.proxy_url = Some(format!("http://{address}").parse().unwrap());
+        let report = source
+            .diagnose(
+                &crate::config::Target {
+                    name: mac.into(),
+                    bmc_mac: mac.into(),
+                    address: "192.0.2.1".into(),
+                    credentials_profile: None,
+                    username: "fixture-user".into(),
+                    password: "fixture-password".into(),
+                },
+                &NonceData {
+                    nonce: "fixture-local-nonce".into(),
+                    nonce_refresh_timestamp: None,
+                },
+                &MeasurementRequest {
+                    measurement_indices: vec![255],
+                },
+                dispatcher.attestation_gate(mac).unwrap(),
+                &|_| panic!("proxy requests must not reload BMC credentials"),
+            )
+            .await;
+        server.abort();
+
+        let mut bytes = Vec::new();
+        write_diagnostics_report(&[(mac.into(), report)], "fixture-version", &mut bytes).unwrap();
+        let output = String::from_utf8(bytes).unwrap();
+        for absent in [
+            "fixture-user",
+            "fixture-password",
+            "fixture-local-nonce",
+            "fixture-signed-measurements",
+            "fixture-certificate-value",
+            "fixture-private-error-body",
+            "192.0.2.1",
+        ] {
+            assert!(!output.contains(absent), "{output}");
+        }
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let bmc = &json["bmcs"][0];
+        assert_eq!(bmc["bmcMac"], mac);
+        assert_eq!(bmc["success"], false);
+        assert_eq!(bmc["collectedComponents"], 2);
+        assert_eq!(bmc["failedComponents"], 3);
+        assert_eq!(bmc["missingActions"], 1);
+        assert_eq!(bmc["missingTaskReferences"], 1);
+        let checks = bmc["checks"].as_array().unwrap();
+        let check = |component, stage, outcome| {
+            checks
+                .iter()
+                .find(|check| {
+                    check["componentId"] == component
+                        && check["stage"] == stage
+                        && check["outcome"] == outcome
+                })
+                .unwrap_or_else(|| panic!("missing {component} {stage} {outcome} in {output}"))
+        };
+        assert_eq!(check("GPU_IRoT_0", "task", "ok")["taskState"], "Completed");
+        assert_eq!(
+            check("GPU_IRoT_0", "certificateChain", "ok")["httpStatus"],
+            200
+        );
+        assert_eq!(
+            check("GPU_IRoT_1", "certificateChain", "httpError")["httpStatus"],
+            403
+        );
+        let header_only = check(
+            "GPU_IRoT_2",
+            "signedMeasurementAction",
+            "missingTaskReference",
+        );
+        assert_eq!(header_only["httpStatus"], 202);
+        assert_eq!(header_only["locationPresent"], true);
+        assert_eq!(header_only["taskReferencePresent"], false);
+        assert_eq!(check("GPU_IRoT_3", "task", "ok")["taskState"], "Running");
+        assert!(check("GPU_IRoT_3", "task", "timeout")["elapsedMs"].is_number());
+        assert_eq!(
+            check("GPU_IRoT_4", "componentMember", "missingAction")["httpStatus"],
+            200
+        );
+        assert_eq!(
+            check("GPU_IRoT_5", "signedMeasurements", "missingField")["httpStatus"],
+            200
+        );
     }
 
     #[tokio::test]
@@ -1042,6 +1473,7 @@ mod tests {
             reload_credentials: &reload,
             credentials_reloaded: false,
             proxy: false,
+            diagnostics: None,
         };
         let mut source = RedfishAttestationSource::new(
             443,
@@ -1077,7 +1509,7 @@ mod tests {
         assert_eq!(evidence.evidence, "signed");
         assert!(
             source
-                .get_json::<serde_json::Value>(&mut session, "/later")
+                .get_json::<serde_json::Value>(&mut session, Stage::ComponentIntegrity, "/later")
                 .await
                 .is_err()
         );
@@ -1142,6 +1574,7 @@ mod tests {
                 reload_credentials: &reload,
                 credentials_reloaded: false,
                 proxy: false,
+                diagnostics: None,
             };
             let client = reqwest::Client::builder()
                 .no_proxy()
@@ -1149,9 +1582,11 @@ mod tests {
                 .build()
                 .unwrap();
             let error = session
-                .request_json::<serde_json::Value>(Idempotency::Retry, || {
-                    client.get(format!("http://{address}/redfish/v1"))
-                })
+                .request_json::<serde_json::Value>(
+                    Stage::ComponentIntegrity,
+                    Idempotency::Retry,
+                    || client.get(format!("http://{address}/redfish/v1")),
+                )
                 .await
                 .unwrap_err();
             assert!(!error.to_string().contains("private-credential-detail"));
@@ -1258,6 +1693,7 @@ mod tests {
                 reload_credentials: &reload,
                 credentials_reloaded: false,
                 proxy: false,
+                diagnostics: None,
             };
             let client = reqwest::Client::builder()
                 .no_proxy()
@@ -1265,9 +1701,11 @@ mod tests {
                 .build()
                 .unwrap();
             let result = session
-                .request_json::<serde_json::Value>(Idempotency::Retry, || {
-                    client.get(format!("http://{address}/redfish/v1"))
-                })
+                .request_json::<serde_json::Value>(
+                    Stage::ComponentIntegrity,
+                    Idempotency::Retry,
+                    || client.get(format!("http://{address}/redfish/v1")),
+                )
                 .await;
             assert_eq!(result.is_ok(), sent == 1, "{reloaded}");
             assert_eq!(reloads.load(Ordering::Relaxed), 1, "{reloaded}");
@@ -1333,6 +1771,7 @@ mod tests {
                 reload_credentials: &reload,
                 credentials_reloaded: false,
                 proxy,
+                diagnostics: None,
             };
             let mut source = RedfishAttestationSource::new(
                 443,
@@ -1421,10 +1860,15 @@ mod tests {
                 reload_credentials: &reload,
                 credentials_reloaded: false,
                 proxy: false,
+                diagnostics: None,
             };
 
             let error = source
-                .get_json::<serde_json::Value>(&mut session, "/redfish/v1/ComponentIntegrity")
+                .get_json::<serde_json::Value>(
+                    &mut session,
+                    Stage::ComponentIntegrity,
+                    "/redfish/v1/ComponentIntegrity",
+                )
                 .await
                 .expect_err("BMC refuses the request");
             assert_eq!(is_retryable(error.as_ref(), false), retryable, "{status}");
@@ -1494,6 +1938,7 @@ mod tests {
             reload_credentials: &|_| panic!("no HTTP request should start"),
             credentials_reloaded: false,
             proxy: false,
+            diagnostics: None,
         };
         let started_at = std::time::Instant::now();
         let error = source

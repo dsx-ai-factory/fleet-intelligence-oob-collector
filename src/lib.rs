@@ -17,8 +17,8 @@
 mod backend;
 
 use std::error::Error;
-use std::fmt;
-use std::io;
+use std::fmt::{self, Write as _};
+use std::io::{self, Read as _};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -32,6 +32,9 @@ use bmc_attestation::retry::{MAX_BACKEND_RETRIES, backend_retry_delay_with_jitte
 use bmc_attestation::sink::{
     BackendSink as AttestationBackendSink, BatchUploadOutcome,
     HttpBackendClient as AttestationBackendClient, TargetUploadOutcome,
+};
+use bmc_attestation::source::{
+    MeasurementRequest, NonceData, RedfishAttestationSource, write_diagnostics_report,
 };
 use bmc_dispatch::{Dispatcher, DispatcherConfig};
 use bmc_error::{SanitizedErrorMessage, bmc_log_address as format_bmc_log_address};
@@ -868,15 +871,20 @@ async fn collect_attestation(
         attestation_settings,
         &backend,
         dispatcher,
-        &|target| {
-            config::load_target_credentials(
-                credentials_file.ok_or("NICo proxy mode has no BMC credentials")?,
-                &target.bmc_mac,
-                target.credentials_profile.as_deref(),
-            )
-        },
+        &|target| reload_attestation_credentials(credentials_file, target),
     )
     .await
+}
+
+fn reload_attestation_credentials(
+    credentials_file: Option<&Path>,
+    target: &attestation_config::Target,
+) -> Result<(String, String), Box<dyn Error>> {
+    config::load_target_credentials(
+        credentials_file.ok_or("NICo proxy mode has no BMC credentials")?,
+        &target.bmc_mac,
+        target.credentials_profile.as_deref(),
+    )
 }
 
 async fn upload_attestation(
@@ -986,6 +994,60 @@ pub async fn run_diagnose(
         reports.push(recorder.report(&inventory)?);
     }
     diagnostics::write_report(&reports, io::BufWriter::new(io::stdout().lock()))?;
+    Ok(())
+}
+
+/// Runs the attestation Redfish workflow for each selected BMC and writes a
+/// local JSON report. Each BMC gets a fresh diagnostic nonce.
+pub async fn run_attestation_diagnose(
+    options: InventoryOptions,
+    bmc_macs: &[String],
+) -> Result<(), Box<dyn Error>> {
+    let collector_config = config::load_config_async(&options.config).await?;
+    let targets = diagnostics::select_targets(collector_config.targets, bmc_macs)?;
+    let dispatcher = start_dispatcher(&options, &targets)?;
+    let settings = attestation_config::defaults::attestation_config();
+    let source = RedfishAttestationSource::new_with_proxy(
+        settings.port,
+        options.insecure_tls,
+        Duration::from_secs(options.timeout_seconds),
+        settings.task_timeout,
+        settings.task_poll_interval,
+        collector_config.bmc_proxy.as_ref(),
+    )?;
+    let request = MeasurementRequest {
+        measurement_indices: settings.measurement_indices,
+    };
+    let credentials_file = collector_config.credentials_file.as_deref();
+    let reload_credentials = |target: &attestation_config::Target| {
+        reload_attestation_credentials(credentials_file, target)
+    };
+    let mut random = std::fs::File::open("/dev/urandom")?;
+    let mut reports = Vec::with_capacity(targets.len());
+    for target in build_attestation_targets(&targets) {
+        let gate = dispatcher
+            .attestation_gate(&target.name)
+            .ok_or("no dispatcher endpoint configured for attestation")?;
+        let mut nonce_bytes = [0_u8; 32];
+        random.read_exact(&mut nonce_bytes)?;
+        let mut nonce = String::with_capacity(nonce_bytes.len() * 2);
+        for byte in nonce_bytes {
+            write!(nonce, "{byte:02X}").expect("writing to a String cannot fail");
+        }
+        let nonce = NonceData {
+            nonce,
+            nonce_refresh_timestamp: None,
+        };
+        let report = source
+            .diagnose(&target, &nonce, &request, gate, &reload_credentials)
+            .await;
+        reports.push((target.bmc_mac, report));
+    }
+    write_diagnostics_report(
+        &reports,
+        bmc_inventory::COLLECTOR_VERSION,
+        io::BufWriter::new(io::stdout().lock()),
+    )?;
     Ok(())
 }
 

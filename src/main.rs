@@ -26,7 +26,8 @@ use fleet_intelligence_oob::{
     DEFAULT_BMC_BURST, DEFAULT_BMC_MAX_IN_FLIGHT, DEFAULT_BMC_REQUESTS_PER_SECOND,
     DEFAULT_INVENTORY_INTERVAL_SECONDS, DEFAULT_REDFISH_TIMEOUT_SECONDS,
     DEFAULT_TARGET_CONCURRENCY, DEFAULT_TARGET_RETRY_DELAY_SECONDS, InventoryFormat,
-    InventoryOptions, RuntimeOptions, run_diagnose, run_inventory, run_runtime,
+    InventoryOptions, RuntimeOptions, run_attestation_diagnose, run_diagnose, run_inventory,
+    run_runtime,
 };
 
 #[derive(Debug, Parser)]
@@ -48,8 +49,8 @@ enum Command {
     #[command(about = "Generate NICo static configuration from the collector config")]
     RenderNicoConfig(RenderNicoConfigArgs),
     #[command(
-        about = "Read BMCs without uploading and print a JSON diagnostics report",
-        long_about = "Read BMCs once without uploading, and print a JSON report of their inventory and every Redfish request, with its outcome and, when available, its status and response body.\n\nThe report is cleaned on a best-effort basis: credentials, IP addresses, host names, and URL hosts are hidden where the collector recognizes them. Review the report before you share it."
+        about = "Run BMC diagnostics and print a local JSON report",
+        long_about = "Run BMC diagnostics once and print a local JSON report. The default mode collects inventory and records Redfish requests, including response bodies when available. Review the inventory report before sharing it because redaction is best effort.\n\nUse --attestation to request signed GPU measurements and check each GPU IRoT's evidence collection. This starts Redfish tasks on the selected BMCs."
     )]
     Diagnose(DiagnoseArgs),
 }
@@ -109,6 +110,10 @@ struct DiagnoseArgs {
     #[arg(long = "bmc-mac", value_name = "MAC", required = true)]
     bmc_macs: Vec<String>,
 
+    /// Collect GPU attestation diagnostics. Starts signed-measurement tasks on the BMC.
+    #[arg(long)]
+    attestation: bool,
+
     #[arg(long)]
     insecure_tls: bool,
 
@@ -124,7 +129,7 @@ struct DiagnoseArgs {
     #[arg(long, default_value_t = DEFAULT_REDFISH_TIMEOUT_SECONDS)]
     timeout_seconds: u64,
 
-    /// Skip the per-BMC TCP connect latency probe.
+    /// Skip the per-BMC TCP connect latency probe in inventory mode.
     #[arg(long, env = "FLEETINT_DISABLE_LATENCY_PROBE")]
     disable_latency_probe: bool,
 }
@@ -282,7 +287,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 timeout_seconds: args.timeout_seconds,
                 latency_probe: !args.disable_latency_probe,
             };
-            run_diagnose(options, &args.bmc_macs).await?
+            if args.attestation {
+                run_attestation_diagnose(options, &args.bmc_macs).await?
+            } else {
+                run_diagnose(options, &args.bmc_macs).await?
+            }
         }
     }
     Ok(())

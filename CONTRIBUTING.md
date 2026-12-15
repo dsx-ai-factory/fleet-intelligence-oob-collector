@@ -142,6 +142,7 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. |
 | `render-nico-config --output nico.toml` | Generates NICo configuration that references the credentials file without copying passwords. The Helm chart runs it in NICo's init container. |
 | `diagnose --bmc-mac <MAC>` | Reads the named BMCs once without uploading and prints a JSON report of their inventory and Redfish requests. See [Collect diagnostics for a BMC](docs/installation.md#collect-diagnostics-for-a-bmc). |
+| `diagnose --bmc-mac <MAC> --attestation` | Runs the Redfish attestation evidence collection check and prints a local JSON report. See [Check attestation evidence collection](docs/installation.md#check-attestation-evidence-collection). |
 
 `inventory` and `run` share these options. The matching Helm values are in [collection settings](docs/configuration.md#collection-settings). `diagnose` takes them too, except `--target-concurrency`, because it reads one BMC at a time.
 

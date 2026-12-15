@@ -300,6 +300,7 @@ For password and service key rotation, follow [rotation and ownership](credentia
 | Collector repeatedly fails to enroll | Service key validity and scope, backend addresses, host connectivity, proxy, and backend certificate trust. |
 | Inventory cannot read a BMC | Target address/MAC, credential profile or MAC override, and BMC certificate trust if you enabled verification. See [proxy and TLS](host-configuration.md#proxy-and-tls). |
 | A BMC's inventory is missing or wrong, and the log doesn't say why | [Collect a diagnostics report](#collect-diagnostics-for-a-bmc) and review it. |
+| Fleet Intelligence or the collector log reports an attestation evidence collection error | [Check attestation evidence collection](#check-attestation-evidence-collection). |
 | Gateway fails with `bind: address already in use` | Identify the occupied listener and follow [resolve a port conflict](#resolve-a-port-conflict). |
 | NICo fails before starting | TOML syntax, a readable credentials file, and valid `[nico_health]` settings. |
 | Services run but telemetry is absent | BMC credentials, NICo logs, the OTLP destination, all gateway URLs, and gateway enrollment/export errors. |
@@ -324,3 +325,7 @@ The `diagnose` command reads a BMC once, uploads nothing, and saves a JSON repor
 - If you set `FLEETINT_BMC_HTTPS_PROXY` or `FLEETINT_BMC_HTTP_PROXY`, pass them and `FLEETINT_BMC_NO_PROXY` with the same values, because `sudo` doesn't keep them: `sudo -u fleetint-oob env FLEETINT_BMC_HTTPS_PROXY='http://bmc-proxy.example.com:3128' FLEETINT_BMC_NO_PROXY='localhost,127.0.0.1' /usr/bin/bmc-collector diagnose ...`.
 
 Review the report before you share it.
+
+### Check attestation evidence collection
+
+Use the command in [Collect diagnostics for a BMC](#collect-diagnostics-for-a-bmc) with `--attestation` after the BMC MAC. Match the service's TLS, timeout, proxy, and request limits. The signed-measurement request can start a BMC task, so run the check between scheduled attestation attempts for the same BMC. See [Check attestation evidence collection](installation.md#check-attestation-evidence-collection) for what to look for in the report.

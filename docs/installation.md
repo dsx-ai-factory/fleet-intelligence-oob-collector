@@ -211,6 +211,7 @@ If the pods run but collection fails, check the collector log. Per-BMC problems 
 | NICo logs `failed to connect to otlp target` with `Name does not resolve` | NICo could not resolve the OTLP endpoint hostname. See [NICo cannot resolve the telemetry gateway](#nico-cannot-resolve-the-telemetry-gateway). |
 | The gateway reports repeated telemetry export errors | Inspect the HTTP status or connection error in the gateway log. Check backend connectivity and certificate trust from the cluster. For HTTP `401`, the gateway attempts to re-enroll and replay the request once when it can. If enrollment fails, check the service key and backend URL. |
 | A BMC can't be read, or its inventory is missing or wrong, and the log doesn't say why | [Collect diagnostics for the BMC](#collect-diagnostics-for-a-bmc). |
+| Fleet Intelligence or the collector log reports an attestation evidence collection error | [Check attestation evidence collection](#check-attestation-evidence-collection). |
 
 If `helm upgrade --install` itself fails, render the chart locally to see download, values validation, or template errors:
 
@@ -264,6 +265,21 @@ The collector cleans the report on a best-effort basis before it prints it:
 Hidden values read `[REDACTED]`. An error response body that isn't JSON, such as a proxy's HTML error page, or that is over 1 MiB, is kept as text. The same URL, query value, and IP address rules apply to text bodies, so passwords and other sensitive details can still appear in the text. Read those bodies before you share the report. The report keeps hardware identifiers, such as serial numbers and MAC addresses, which the collector already uploads to Fleet Intelligence. The cleaning can miss a credential or a detail of your site, for example a host name in a description or a value quoted in an error message. Review the whole report before you share it, and remove anything you don't want to share.
 
 To limit memory use, the report keeps at most 10,000 requests and 64 MiB of response bodies, measured as compact JSON, for the whole run. `requestsLeftOut` and `bodiesLeftOut` count what it leaves out past these limits. Error messages are cut at about 4 KiB and error response bodies at about 1 MiB. A successful response that isn't JSON is listed with its decode error but without its body.
+
+### Check attestation evidence collection
+
+Run `diagnose --attestation` for an affected BMC when Fleet Intelligence or the collector log reports an evidence collection error. The check uses the collector's BMC connection settings and generates a local nonce. It requests signed measurements from each GPU integrated root of trust (IRoT) that advertises the signed-measurement action. The request can start a BMC task, so run the check between scheduled attestation attempts for the same BMC.
+
+Set `BMC_MAC` to the affected BMC's MAC address and use the same TLS, timeout, and request limits as the collector. See [Collect diagnostics for a BMC](#collect-diagnostics-for-a-bmc) for the matching options. The command saves a private JSON report in your working directory.
+
+```bash
+BMC_MAC='00:11:22:33:44:55'
+(umask 077; set -C; kubectl -n "$NAMESPACE" exec deployment/fleet-intelligence-oob-collector --container collector -- \
+  /bmc-collector diagnose --config /etc/fleet-intelligence/config.toml \
+  --insecure-tls --bmc-mac "$BMC_MAC" --attestation > "attestation-diagnostics-$(date -u +%Y%m%dT%H%M%SZ).json")
+```
+
+The report shows the outcome, elapsed time, and HTTP status when available for each step, including discovery, the signed-measurement request, task polling, and reads of the signed measurements and certificate chain. An HTTP `403` on the certificate read means the request was denied. Check the BMC account's certificate access and any proxy authorization. If the signed-measurement request returns HTTP `202`, check `taskReferencePresent` to see whether the body included a task path. The report includes Redfish error codes when available. Fleet Intelligence verification and upload are outside this check. Review the report before sharing it with support.
 
 ## Update an installation
 
