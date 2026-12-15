@@ -26,9 +26,10 @@ env:
   IMAGE: nvcr.io/1070195845945670/fleet-intelligence/oob-collector
   NICO_IMAGE: nvcr.io/1070195845945670/fleet-intelligence/nico-hardware-health
   # Pin the NICo hardware-health source used for release images.
-  # Includes Redfish resource-status OTLP logs from
-  # dsx-ai-factory/infra-controller#9084.
-  NICO_SOURCE_REF: f5969b486a527d80c60ffc744cd3cad9eebda9c6
+  # Includes malformed Redfish UUID handling from
+  # dsx-ai-factory/infra-controller#10434 (nv-redfish v0.24.0).
+  # Also includes TCP probe duration metrics from #10334.
+  NICO_SOURCE_REF: 0579664c877fff110970c0a2615da3f692673c85
 
 jobs:
   validate:
