@@ -179,7 +179,8 @@ class NicoHelmTests(unittest.TestCase):
                     "--show-only", "templates/configmap.yaml",
                 ], capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, expected)
+                # Helm 4 retains trailing document newlines that Helm 3 removes.
+                self.assertEqual(result.stdout.rstrip("\n"), expected.rstrip("\n"))
 
     def test_bundled_gateway_uses_absolute_service_name_with_default_domain(self):
         gateway = render({}, "otel-gateway-service.yaml")
