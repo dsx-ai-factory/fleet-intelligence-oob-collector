@@ -111,6 +111,10 @@ impl AttestationDiagnostics {
         });
     }
 
+    pub(super) fn component_id(&self) -> Option<&str> {
+        self.component_id.as_deref()
+    }
+
     pub(super) fn record(
         &mut self,
         stage: Stage,

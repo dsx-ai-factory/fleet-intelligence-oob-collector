@@ -452,14 +452,35 @@ impl RedfishAttestationSource {
         let mut evidences = Vec::new();
         let mut component_errors = Vec::new();
         let mut retryable = false;
-        for component in components {
-            if let Some(diagnostics) = &mut session.diagnostics {
+        let component_count = components.len();
+        for (index, component) in components.into_iter().enumerate() {
+            let component_number = index + 1;
+            let started = session.diagnostics.as_mut().map(|diagnostics| {
                 diagnostics.set_component(Some(&component.id));
-            }
-            match self
+                tracing::info!(
+                    bmc_mac = %session.target.bmc_mac,
+                    component_id = diagnostics.component_id(),
+                    component_number,
+                    component_count,
+                    "GPU IRoT attestation check started"
+                );
+                Instant::now()
+            });
+            let result = self
                 .collect_component(session, &component, nonce, request)
-                .await
-            {
+                .await;
+            if let (Some(diagnostics), Some(started)) = (&session.diagnostics, started) {
+                tracing::info!(
+                    bmc_mac = %session.target.bmc_mac,
+                    component_id = diagnostics.component_id(),
+                    component_number,
+                    component_count,
+                    evidence_collected = result.is_ok(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "GPU IRoT attestation check finished"
+                );
+            }
+            match result {
                 Ok(evidence) => evidences.push(evidence),
                 Err(err) => {
                     retryable |= is_retryable(err.as_ref(), session.proxy);
@@ -542,6 +563,14 @@ impl RedfishAttestationSource {
                 .note_task_reference(task.odata_id.as_ref().is_some_and(|path| !path.is_empty()));
         }
         if let Some(task_path) = task.odata_id.as_deref() {
+            if let Some(diagnostics) = &session.diagnostics {
+                tracing::info!(
+                    bmc_mac = %session.target.bmc_mac,
+                    component_id = diagnostics.component_id(),
+                    timeout_seconds = self.task_timeout.as_secs(),
+                    "waiting for GPU IRoT measurement task"
+                );
+            }
             self.wait_for_task(session, task_path).await?;
         }
 

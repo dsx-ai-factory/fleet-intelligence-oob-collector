@@ -148,6 +148,10 @@ async fn diagnose_attestation_reports_a_bmc_connection_failure_without_contactin
         );
         assert!(!report.contains(progress), "{report}");
     }
+    assert!(
+        !logs.contains("GPU IRoT attestation check started"),
+        "{logs}"
+    );
     for expected in [
         format!(r#""bmcMac": "{MAC}""#),
         r#""success": false"#.to_string(),
