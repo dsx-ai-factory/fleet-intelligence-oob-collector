@@ -111,7 +111,8 @@ nicoHardwareHealth:
     discoveryRefreshIntervalSeconds: 3600
     discoveryConcurrency: null
     sensorsEnabled: null
-    includeSensorThresholds: null
+    # Export sensor range min/max metrics and threshold attributes when true.
+    includeSensorThresholds: false
     metricsEnabled: null
     metricsFetchIntervalSeconds: null
     telemetryEnabled: null

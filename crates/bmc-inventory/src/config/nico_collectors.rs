@@ -89,7 +89,7 @@ impl NicoHealthSettings {
         set(
             &mut table,
             "include_sensor_thresholds",
-            self.include_sensor_thresholds,
+            Some(self.include_sensor_thresholds.unwrap_or(false)),
         );
         add_group(&mut collectors, "sensors", table, Some(true));
         let mut table = Table::new();
