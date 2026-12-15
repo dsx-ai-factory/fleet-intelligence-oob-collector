@@ -344,6 +344,12 @@ mod tests {
         let collectors = &rendered["collectors"];
         assert_eq!(collectors["sensors"]["enabled"].as_bool(), Some(true));
         assert_eq!(
+            collectors["sensors"]
+                .get("include_sensor_thresholds")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
             collectors["sensors"]["sensor_fetch_interval"].as_str(),
             Some("60s")
         );
@@ -367,6 +373,7 @@ mod tests {
             [nico_health]
             bmc_request_concurrency = 1
             sensor_fetch_interval_seconds = 120
+            include_sensor_thresholds = true
             discovery_refresh_interval_seconds = 86400
             reachability_enabled = false
             reachability_interval_seconds = 90
@@ -385,6 +392,10 @@ mod tests {
         let rendered: toml::Value = toml::from_str(&rendered).unwrap();
         assert_eq!(rendered["bmc_request_concurrency"].as_integer(), Some(1));
         let collectors = &rendered["collectors"];
+        assert_eq!(
+            collectors["sensors"]["include_sensor_thresholds"].as_bool(),
+            Some(true)
+        );
         assert_eq!(
             collectors["sensors"]["sensor_fetch_interval"].as_str(),
             Some("120s")
@@ -470,7 +481,12 @@ mod tests {
                 sensors["sensor_fetch_interval"].as_str(),
                 Some(format!("{}s", interval.unwrap_or(60)).as_str())
             );
-            assert!(sensors.get("include_sensor_thresholds").is_none());
+            assert_eq!(
+                sensors
+                    .get("include_sensor_thresholds")
+                    .and_then(Value::as_bool),
+                Some(false)
+            );
             assert_eq!(
                 rendered["collectors"]["logs"]["mode"].as_str(),
                 Some("auto")

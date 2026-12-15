@@ -24,6 +24,7 @@ data:
     [nico_health]
     bmc_request_concurrency = 2
     discovery_refresh_interval_seconds = 3600
+    include_sensor_thresholds = false
     logs_auto_retry_sse_after_downgrade = true
     logs_mode = "auto"
     reachability_enabled = true
@@ -52,5 +53,3 @@ data:
     mac = "00:11:22:33:44:57"
     name = "shelf-01"
     labels = {  }
-
-

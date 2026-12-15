@@ -249,7 +249,7 @@ Set these optional values under `nicoHardwareHealth.config`. Workload settings s
 | `discoveryConcurrency` | `discovery_concurrency` | `4` | Concurrent endpoint identity resolutions. |
 | `sensorFetchIntervalSeconds` | `sensor_fetch_interval_seconds` | `60` | Interval between sensor fetch iterations. |
 | `sensorsEnabled` | `sensors_enabled` | `true` | Collect sensor readings. |
-| `includeSensorThresholds` | `include_sensor_thresholds` | `true` | Include thresholds in sensor attributes. |
+| `includeSensorThresholds` | `include_sensor_thresholds` | `false` | Export sensor range min/max metrics and critical-threshold attributes. |
 | `leakDetectorEnabled` | `leak_detector_enabled` | `true` | Query thermal-subsystem leak detectors. |
 | `leakDetectorPollIntervalSeconds` | `leak_detector_poll_interval_seconds` | `60` | Interval between leak-detector polls. |
 | `leakDetectorStateRefreshIntervalSeconds` | `leak_detector_state_refresh_interval_seconds` | `1800` | Interval between leak-detector discovery refreshes. |
@@ -281,6 +281,8 @@ Set these optional values under `nicoHardwareHealth.config`. Workload settings s
 | `rateLimitBucketBurst` | `rate_limit_bucket_burst` | `100` | Collector iterations admitted in a burst. |
 | `rateLimitBucketReplenishMilliseconds` | `rate_limit_bucket_replenish_milliseconds` | `30` | Interval between token replenishments. |
 | `rateLimitMaxJitterMilliseconds` | `rate_limit_max_jitter_milliseconds` | `50` | Maximum token-bucket jitter; `0` disables this jitter. |
+
+Sensor range metrics (`*_hw_sensor_*_range_min_*` and `*_hw_sensor_*_range_max_*`) are omitted by default to reduce telemetry cardinality. NICo keeps reading ranges and thresholds for local health evaluation, and emitted sensor alerts include the reading and available ranges and thresholds in their detail message. Set `nicoHardwareHealth.config.includeSensorThresholds: true` to export range metrics and critical-threshold attributes for dashboards or rules that use them. On native installations, set `include_sensor_thresholds = true` under `[nico_health]`.
 
 For example:
 

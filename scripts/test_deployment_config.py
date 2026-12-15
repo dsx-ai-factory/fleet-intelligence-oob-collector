@@ -22,6 +22,7 @@ DEFAULT_NICO_SETTINGS = {
     "bmc_request_concurrency": 2,
     "sensor_fetch_interval_seconds": 60,
     "discovery_refresh_interval_seconds": 3600,
+    "include_sensor_thresholds": False,
     "logs_mode": "auto",
     "logs_auto_retry_sse_after_downgrade": True,
     "reachability_enabled": True,
@@ -241,6 +242,15 @@ class NicoHelmTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("--insecure-tls", result.stdout)
 
+    def test_sensor_range_export_override(self):
+        """Allow opting into ranges and leaving the decision to the renderer."""
+        for value in (True, False, None):
+            with self.subTest(value=value):
+                result = render({"includeSensorThresholds": value}, use_ci_values=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                config = tomllib.loads(textwrap.dedent(result.stdout.split("  collector.toml: |\n", 1)[1]))
+                self.assertEqual(config["nico_health"].get("include_sensor_thresholds"), value)
+
     def test_optional_settings_render_as_top_level_toml(self):
         """Preserve independent overrides, defaults, and shared target configuration."""
         for interval, concurrency in [(None, None), (120, None), (None, 2), (300, 1), (4294967295, 4294967295)]:
@@ -365,16 +375,17 @@ class NicoHelmTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(key, result.stderr)
 
-    def test_either_setting_changes_nico_pod_checksum(self):
-        """Restart NICo when either collection setting changes."""
+    def test_collection_settings_change_nico_pod_checksum(self):
+        """Restart NICo when collection timing or range export changes."""
         checksums = []
-        for settings in [{}, {"sensorFetchIntervalSeconds": 300}, {"bmcRequestConcurrency": 1}]:
+        for settings in [{}, {"sensorFetchIntervalSeconds": 300}, {"bmcRequestConcurrency": 1},
+                         {"includeSensorThresholds": True}]:
             result = render(settings, "nico-hardware-health-deployment.yaml")
             self.assertEqual(result.returncode, 0, result.stderr)
             checksum = re.search(r"checksum/config: ([0-9a-f]{64})", result.stdout)
             self.assertIsNotNone(checksum)
             checksums.append(checksum.group(1))
-        self.assertEqual(len(set(checksums)), 3)
+        self.assertEqual(len(set(checksums)), 4)
 
 
 class HostConfigTests(unittest.TestCase):
