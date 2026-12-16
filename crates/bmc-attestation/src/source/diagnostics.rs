@@ -4,12 +4,19 @@
 use std::borrow::Cow;
 use std::error::Error;
 use std::io::{self, Write};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use bmc_dispatch::DispatchError;
+use bmc_dispatch::{DispatchError, RequestGate};
 use bmc_error::SanitizedUriReference;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use url::Url;
+
+use super::{
+    BmcSession, CredentialReloader, Idempotency, MeasurementRequest, NonceData,
+    RedfishAttestationSource, TaskResponse,
+};
 
 const MAX_CHECKS: usize = 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
@@ -31,6 +38,8 @@ pub struct AttestationDiagnostics {
     component_id: Option<SanitizedUriReference>,
     #[serde(skip)]
     awaiting_task_reference: bool,
+    #[serde(skip)]
+    pending_check: Option<PendingCheck>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -79,11 +88,51 @@ impl Outcome {
 }
 
 #[derive(Default)]
-pub(super) struct ResponseFacts {
-    pub(super) status: Option<u16>,
-    pub(super) location_present: bool,
-    pub(super) redfish_error_code: Option<String>,
-    pub(super) redfish_message_ids: Vec<String>,
+struct ResponseFacts {
+    status: Option<u16>,
+    location_present: bool,
+    redfish_error_code: Option<String>,
+    redfish_message_ids: Vec<String>,
+}
+
+struct PendingCheck {
+    stage: Stage,
+    request: Option<RequestFacts>,
+    started: Instant,
+    response: Arc<ResponseCapture>,
+}
+
+#[derive(Default)]
+pub(super) struct ResponseCapture(Mutex<ResponseFacts>);
+
+impl ResponseCapture {
+    pub(super) async fn send_json<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, reqwest::Error> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = ResponseFacts::default();
+        let mut response = request.send().await?;
+        let status = response.status();
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = ResponseFacts {
+            status: Some(status.as_u16()),
+            location_present: response.headers().contains_key(reqwest::header::LOCATION),
+            ..ResponseFacts::default()
+        };
+        if (status.is_client_error() || status.is_server_error())
+            && let Ok((code, message_ids)) =
+                tokio::time::timeout(Duration::from_secs(1), redfish_error_details(&mut response))
+                    .await
+        {
+            let mut facts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            facts.redfish_error_code = code;
+            facts.redfish_message_ids = message_ids;
+        }
+        response.error_for_status()?.json::<T>().await
+    }
+
+    fn take(&self) -> ResponseFacts {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 #[derive(Serialize)]
@@ -160,6 +209,7 @@ pub(super) struct Check {
 impl AttestationDiagnostics {
     pub(super) fn set_component(&mut self, component_id: Option<&str>) {
         self.component_id = component_id.map(|id| {
+            let id = id.split(['?', '#']).next().unwrap_or_default();
             let id = SanitizedUriReference::new(id);
             SanitizedUriReference::new(id.chars().take(128).collect::<String>())
         });
@@ -169,7 +219,68 @@ impl AttestationDiagnostics {
         self.component_id.as_deref()
     }
 
-    pub(super) fn record(
+    fn start_request(
+        &mut self,
+        stage: Stage,
+        request: Option<RequestFacts>,
+    ) -> Arc<ResponseCapture> {
+        let response = Arc::new(ResponseCapture::default());
+        // Keep the response capture with the report. The task timer can drop
+        // an in-flight request after it has already received HTTP headers.
+        self.pending_check = Some(PendingCheck {
+            stage,
+            request,
+            started: Instant::now(),
+            response: Arc::clone(&response),
+        });
+        response
+    }
+
+    fn finish_request(&mut self, outcome: Outcome) {
+        if let Some(check) = self.pending_check.take() {
+            let response = check.response.take();
+            let outcome = if matches!(outcome, Outcome::Timeout)
+                && matches!(response.status, Some(400..=599))
+            {
+                Outcome::HttpError
+            } else {
+                outcome
+            };
+            self.record(
+                check.stage,
+                outcome,
+                Some(check.started.elapsed()),
+                check.request,
+                response,
+            );
+        }
+    }
+
+    pub(super) fn note_task_timeout(&mut self, elapsed: Duration) {
+        if self.pending_check.is_some() {
+            self.finish_request(Outcome::Timeout);
+        } else {
+            self.record_summary(Stage::Task, Outcome::Timeout, Some(elapsed));
+        }
+    }
+
+    pub(super) fn note_task_state(&mut self, task: &TaskResponse) {
+        if let Some(check) = self.last_check() {
+            check.task_state = task.task_state.as_deref().map(task_state_label);
+            check.task_status = task.task_status.as_deref().map(task_status_label);
+        }
+    }
+
+    pub(super) fn record_summary(
+        &mut self,
+        stage: Stage,
+        outcome: Outcome,
+        elapsed: Option<Duration>,
+    ) {
+        self.record(stage, outcome, elapsed, None, ResponseFacts::default());
+    }
+
+    fn record(
         &mut self,
         stage: Stage,
         outcome: Outcome,
@@ -222,10 +333,178 @@ impl AttestationDiagnostics {
     }
 }
 
+impl RedfishAttestationSource {
+    /// Exercise the normal collection path and return bounded diagnostic facts.
+    /// The caller supplies a local nonce and controls which BMCs to check.
+    pub async fn diagnose(
+        &self,
+        target: &crate::config::Target,
+        nonce: &NonceData,
+        request: &MeasurementRequest,
+        gate: RequestGate,
+        reload_credentials: &CredentialReloader<'_>,
+    ) -> AttestationDiagnostics {
+        let mut diagnostics = AttestationDiagnostics::default();
+        let Ok(mut session) = self.session(target, gate, reload_credentials) else {
+            diagnostics.record_summary(Stage::Configuration, Outcome::RequestRejected, None);
+            return diagnostics;
+        };
+        session.diagnostics = Some(diagnostics);
+        let result = self
+            .collect_session_report(&mut session, nonce, request)
+            .await;
+        let mut diagnostics = session
+            .diagnostics
+            .take()
+            .expect("diagnostics were enabled");
+        if let Ok((report, _)) = result {
+            diagnostics.collected_components = report.evidences.len();
+            diagnostics.failed_components = report.errors.len();
+            diagnostics.success = !report.evidences.is_empty()
+                && report.errors.is_empty()
+                && diagnostics.missing_actions == 0
+                && diagnostics.missing_task_references == 0;
+        }
+        diagnostics
+    }
+}
+
+impl BmcSession<'_> {
+    pub(super) fn last_check(&mut self) -> Option<&mut Check> {
+        self.diagnostics.as_mut()?.last_check()
+    }
+
+    pub(super) fn log_diagnostic_step(&self, message: &str) {
+        if let Some(diagnostics) = &self.diagnostics {
+            tracing::info!(
+                bmc_mac = %self.target.bmc_mac,
+                component_id = diagnostics.component_id(),
+                "{message}"
+            );
+        }
+    }
+
+    pub(super) fn describe_request(
+        &self,
+        method: &'static str,
+        reference: &str,
+        url: &Url,
+    ) -> Option<RequestFacts> {
+        self.diagnostics.as_ref()?;
+        Some(RequestFacts::new(method, reference, url))
+    }
+
+    pub(super) fn start_component_check(
+        &mut self,
+        component_id: &str,
+        component_number: usize,
+        component_count: usize,
+    ) -> Option<Instant> {
+        let diagnostics = self.diagnostics.as_mut()?;
+        diagnostics.set_component(Some(component_id));
+        tracing::info!(
+            bmc_mac = %self.target.bmc_mac,
+            component_id = diagnostics.component_id(),
+            component_number,
+            component_count,
+            action = "SPDMGetSignedMeasurements",
+            "GPU IRoT attestation check started"
+        );
+        Some(Instant::now())
+    }
+
+    pub(super) fn finish_component_check(
+        &self,
+        started: Option<Instant>,
+        component_number: usize,
+        component_count: usize,
+        evidence_collected: bool,
+    ) {
+        if let (Some(diagnostics), Some(started)) = (&self.diagnostics, started) {
+            tracing::info!(
+                bmc_mac = %self.target.bmc_mac,
+                component_id = diagnostics.component_id(),
+                component_number,
+                component_count,
+                evidence_collected,
+                elapsed_ms = started.elapsed().as_millis(),
+                "GPU IRoT attestation check finished"
+            );
+        }
+    }
+
+    pub(super) fn log_component_member_count(&self, member_count: usize) {
+        if self.diagnostics.is_some() {
+            tracing::info!(
+                bmc_mac = %self.target.bmc_mac,
+                member_count,
+                "checking ComponentIntegrity members for GPU IRoTs and measurement actions"
+            );
+        }
+    }
+
+    pub(super) fn log_task_wait(&self, timeout: Duration) {
+        if let Some(diagnostics) = &self.diagnostics {
+            tracing::info!(
+                bmc_mac = %self.target.bmc_mac,
+                component_id = diagnostics.component_id(),
+                timeout_seconds = timeout.as_secs(),
+                "waiting for GPU IRoT measurement task"
+            );
+        }
+    }
+
+    pub(super) async fn request_json<T: DeserializeOwned>(
+        &mut self,
+        stage: Stage,
+        idempotency: Idempotency,
+        request_facts: Option<RequestFacts>,
+        request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<T, Box<dyn Error>> {
+        let Some(diagnostics) = &mut self.diagnostics else {
+            return self.send_json(idempotency, request, None).await;
+        };
+        let capture = diagnostics.start_request(stage, request_facts);
+        let result = self.send_json(idempotency, request, Some(&capture)).await;
+        if let Some(diagnostics) = &mut self.diagnostics {
+            let outcome = match &result {
+                Ok(_) => Outcome::Ok,
+                Err(error) => Outcome::from_error(error.as_ref()),
+            };
+            diagnostics.finish_request(outcome);
+        }
+        result
+    }
+}
+
+fn task_state_label(state: &str) -> &'static str {
+    match state.to_ascii_lowercase().as_str() {
+        "new" => "New",
+        "starting" => "Starting",
+        "running" => "Running",
+        "suspended" => "Suspended",
+        "interrupted" => "Interrupted",
+        "pending" => "Pending",
+        "stopping" => "Stopping",
+        "completed" => "Completed",
+        "killed" => "Killed",
+        "exception" => "Exception",
+        "cancelled" | "canceled" => "Cancelled",
+        _ => "Unknown",
+    }
+}
+
+fn task_status_label(status: &str) -> &'static str {
+    match status.to_ascii_lowercase().as_str() {
+        "ok" => "OK",
+        "warning" => "Warning",
+        "critical" => "Critical",
+        _ => "Unknown",
+    }
+}
+
 /// Keep only registry IDs from a small Redfish error response.
-pub(super) async fn redfish_error_details(
-    response: &mut reqwest::Response,
-) -> (Option<String>, Vec<String>) {
+async fn redfish_error_details(response: &mut reqwest::Response) -> (Option<String>, Vec<String>) {
     let mut body = Vec::new();
     loop {
         let chunk = match response.chunk().await {

@@ -15,7 +15,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::error::Error;
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -24,13 +23,13 @@ use http_proxy::{ProxyScope, client_builder};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::time::{Instant as TokioInstant, error::Elapsed, sleep_until, timeout_at};
+use tokio::time::{sleep, timeout};
 use url::Url;
 
 mod diagnostics;
 
 pub use diagnostics::{AttestationDiagnostics, write_diagnostics_report};
-use diagnostics::{Check, Outcome, RequestFacts, ResponseFacts, Stage};
+use diagnostics::{Outcome, ResponseCapture, Stage};
 
 const DEFAULT_SPDM_SLOT_ID: u8 = 0;
 /// Identifies collector traffic in BMC access logs.
@@ -140,78 +139,11 @@ enum Idempotency {
 }
 
 impl BmcSession<'_> {
-    fn last_check(&mut self) -> Option<&mut Check> {
-        self.diagnostics.as_mut()?.last_check()
-    }
-
-    fn log_diagnostic_step(&self, message: &str) {
-        if let Some(diagnostics) = &self.diagnostics {
-            tracing::info!(
-                bmc_mac = %self.target.bmc_mac,
-                component_id = diagnostics.component_id(),
-                "{message}"
-            );
-        }
-    }
-
-    fn describe_request(
-        &self,
-        method: &'static str,
-        reference: &str,
-        url: &Url,
-    ) -> Option<RequestFacts> {
-        self.diagnostics.as_ref()?;
-        Some(RequestFacts::new(method, reference, url))
-    }
-
-    async fn request_json<T: serde::de::DeserializeOwned>(
-        &mut self,
-        stage: Stage,
-        idempotency: Idempotency,
-        request_facts: Option<RequestFacts>,
-        deadline: Option<TokioInstant>,
-        request: impl Fn() -> reqwest::RequestBuilder,
-    ) -> Result<T, Box<dyn Error>> {
-        let started = self.diagnostics.as_ref().map(|_| Instant::now());
-        let response = started.map(|_| Mutex::new(ResponseFacts::default()));
-        let send = self.send_json(idempotency, request, response.as_ref());
-        // Cancel the request inside the recorder so a task deadline cannot
-        // discard the path or response headers the collector already saw.
-        let result = if let Some(deadline) = deadline {
-            timeout_at(deadline, send)
-                .await
-                .unwrap_or_else(|error| Err(error.into()))
-        } else {
-            send.await
-        };
-        if let Some(diagnostics) = &mut self.diagnostics {
-            let facts = response
-                .and_then(|response| response.into_inner().ok())
-                .unwrap_or_default();
-            let outcome = match &result {
-                Ok(_) => Outcome::Ok,
-                Err(error) if error.is::<Elapsed>() => match facts.status {
-                    Some(400..=599) => Outcome::HttpError,
-                    _ => Outcome::Timeout,
-                },
-                Err(error) => Outcome::from_error(error.as_ref()),
-            };
-            diagnostics.record(
-                stage,
-                outcome,
-                started.map(|time| time.elapsed()),
-                request_facts,
-                facts,
-            );
-        }
-        result
-    }
-
     async fn send_json<T: serde::de::DeserializeOwned>(
         &mut self,
         idempotency: Idempotency,
         request: impl Fn() -> reqwest::RequestBuilder,
-        response_facts: Option<&Mutex<ResponseFacts>>,
+        response_capture: Option<&ResponseCapture>,
     ) -> Result<T, Box<dyn Error>> {
         loop {
             let credentials = if self.proxy {
@@ -234,33 +166,10 @@ impl BmcSession<'_> {
                         request().basic_auth(&self.target.username, Some(&self.target.password))
                     }
                 };
-                if let Some(facts) = response_facts {
-                    *facts.lock().unwrap_or_else(PoisonError::into_inner) =
-                        ResponseFacts::default();
+                match response_capture {
+                    Some(capture) => capture.send_json(request).await,
+                    None => request.send().await?.error_for_status()?.json::<T>().await,
                 }
-                let mut response = request.send().await?;
-                if let Some(facts) = response_facts {
-                    let status = response.status();
-                    *facts.lock().unwrap_or_else(PoisonError::into_inner) = ResponseFacts {
-                        status: Some(status.as_u16()),
-                        location_present: response
-                            .headers()
-                            .contains_key(reqwest::header::LOCATION),
-                        ..ResponseFacts::default()
-                    };
-                    if (status.is_client_error() || status.is_server_error())
-                        && let Ok((code, message_ids)) = tokio::time::timeout(
-                            Duration::from_secs(1),
-                            diagnostics::redfish_error_details(&mut response),
-                        )
-                        .await
-                    {
-                        let mut facts = facts.lock().unwrap_or_else(PoisonError::into_inner);
-                        facts.redfish_error_code = code;
-                        facts.redfish_message_ids = message_ids;
-                    }
-                }
-                response.error_for_status()?.json::<T>().await
             };
             let classify = |error: &reqwest::Error| classify_error(error, self.proxy);
             let result = match idempotency {
@@ -402,46 +311,6 @@ impl RedfishAttestationSource {
             .await
     }
 
-    /// Exercise the normal collection path and return bounded diagnostic facts.
-    /// The caller supplies a local nonce and controls which BMCs to check.
-    pub async fn diagnose(
-        &self,
-        target: &crate::config::Target,
-        nonce: &NonceData,
-        request: &MeasurementRequest,
-        gate: RequestGate,
-        reload_credentials: &CredentialReloader<'_>,
-    ) -> AttestationDiagnostics {
-        let mut diagnostics = AttestationDiagnostics::default();
-        let Ok(mut session) = self.session(target, gate, reload_credentials) else {
-            diagnostics.record(
-                Stage::Configuration,
-                Outcome::RequestRejected,
-                None,
-                None,
-                ResponseFacts::default(),
-            );
-            return diagnostics;
-        };
-        session.diagnostics = Some(diagnostics);
-        let result = self
-            .collect_session_report(&mut session, nonce, request)
-            .await;
-        let mut diagnostics = session
-            .diagnostics
-            .take()
-            .expect("diagnostics were enabled");
-        if let Ok((report, _)) = result {
-            diagnostics.collected_components = report.evidences.len();
-            diagnostics.failed_components = report.errors.len();
-            diagnostics.success = !report.evidences.is_empty()
-                && report.errors.is_empty()
-                && diagnostics.missing_actions == 0
-                && diagnostics.missing_task_references == 0;
-        }
-        diagnostics
-    }
-
     fn session<'a>(
         &self,
         target: &crate::config::Target,
@@ -474,12 +343,10 @@ impl RedfishAttestationSource {
         if components.is_empty() {
             if let Some(diagnostics) = &mut session.diagnostics {
                 diagnostics.set_component(None);
-                diagnostics.record(
+                diagnostics.record_summary(
                     Stage::ComponentIntegrity,
                     Outcome::NoQualifyingGpuIrot,
                     None,
-                    None,
-                    ResponseFacts::default(),
                 );
             }
             return Err("no GPU IRoT ComponentIntegrity resources found".into());
@@ -490,33 +357,11 @@ impl RedfishAttestationSource {
         let mut retryable = false;
         let component_count = components.len();
         for (index, component) in components.into_iter().enumerate() {
-            let component_number = index + 1;
-            let started = session.diagnostics.as_mut().map(|diagnostics| {
-                diagnostics.set_component(Some(&component.id));
-                tracing::info!(
-                    bmc_mac = %session.target.bmc_mac,
-                    component_id = diagnostics.component_id(),
-                    component_number,
-                    component_count,
-                    action = "SPDMGetSignedMeasurements",
-                    "GPU IRoT attestation check started"
-                );
-                Instant::now()
-            });
+            let started = session.start_component_check(&component.id, index + 1, component_count);
             let result = self
                 .collect_component(session, &component, nonce, request)
                 .await;
-            if let (Some(diagnostics), Some(started)) = (&session.diagnostics, started) {
-                tracing::info!(
-                    bmc_mac = %session.target.bmc_mac,
-                    component_id = diagnostics.component_id(),
-                    component_number,
-                    component_count,
-                    evidence_collected = result.is_ok(),
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "GPU IRoT attestation check finished"
-                );
-            }
+            session.finish_component_check(started, index + 1, component_count, result.is_ok());
             match result {
                 Ok(evidence) => evidences.push(evidence),
                 Err(err) => {
@@ -550,13 +395,7 @@ impl RedfishAttestationSource {
                 "/redfish/v1/ComponentIntegrity",
             )
             .await?;
-        if session.diagnostics.is_some() {
-            tracing::info!(
-                bmc_mac = %session.target.bmc_mac,
-                member_count = collection.members.len(),
-                "checking ComponentIntegrity members for GPU IRoTs and measurement actions"
-            );
-        }
+        session.log_component_member_count(collection.members.len());
         let mut out = Vec::new();
         for member in collection.members {
             if let Some(diagnostics) = &mut session.diagnostics {
@@ -613,23 +452,30 @@ impl RedfishAttestationSource {
             return Err("SPDM measurement action accepted without a task URI".into());
         }
         if let Some(task_path) = task.odata_id.as_deref() {
-            if let Some(diagnostics) = &session.diagnostics {
-                tracing::info!(
-                    bmc_mac = %session.target.bmc_mac,
-                    component_id = diagnostics.component_id(),
-                    timeout_seconds = self.task_timeout.as_secs(),
-                    "waiting for GPU IRoT measurement task"
-                );
-            }
+            session.log_task_wait(self.task_timeout);
             self.wait_for_task(session, task_path).await?;
         }
 
         let data_path = format!("{}/data", component.action_target.trim_end_matches('/'));
         session.log_diagnostic_step("reading GPU IRoT signed measurements");
-        let data = self
-            .get_json::<SpdmMeasurementData>(session, Stage::SignedMeasurements, &data_path)
-            .await?;
-        if data.signed_measurements.is_empty() {
+        // Diagnostics record missing fields explicitly. Scheduled reads keep
+        // the required-field decoder for measurements and certificates.
+        let (signed_measurements, version) = if session.diagnostics.is_some() {
+            let data = self
+                .get_json::<SpdmMeasurementData<Option<String>>>(
+                    session,
+                    Stage::SignedMeasurements,
+                    &data_path,
+                )
+                .await?;
+            (data.signed_measurements.unwrap_or_default(), data.version)
+        } else {
+            let data = self
+                .get_json::<SpdmMeasurementData>(session, Stage::SignedMeasurements, &data_path)
+                .await?;
+            (data.signed_measurements, data.version)
+        };
+        if signed_measurements.is_empty() {
             if let Some(check) = session.last_check() {
                 check.outcome = Outcome::MissingField;
             }
@@ -637,23 +483,31 @@ impl RedfishAttestationSource {
         }
 
         session.log_diagnostic_step("checking GPU IRoT certificate chain access");
-        let cert = self
-            .get_json::<CertificateChain>(
+        let cert_path = format!(
+            "/redfish/v1/Chassis/{}/Certificates/CertChain",
+            component.id
+        );
+        let certificate_string = if session.diagnostics.is_some() {
+            self.get_json::<CertificateChain<Option<String>>>(
                 session,
                 Stage::CertificateChain,
-                &format!(
-                    "/redfish/v1/Chassis/{}/Certificates/CertChain",
-                    component.id
-                ),
+                &cert_path,
             )
-            .await?;
-        if cert.certificate_string.is_empty() {
+            .await?
+            .certificate_string
+            .unwrap_or_default()
+        } else {
+            self.get_json::<CertificateChain>(session, Stage::CertificateChain, &cert_path)
+                .await?
+                .certificate_string
+        };
+        if certificate_string.is_empty() {
             if let Some(check) = session.last_check() {
                 check.outcome = Outcome::MissingField;
             }
             return Err("certificate chain missing CertificateString".into());
         }
-        let certificate = base64::engine::general_purpose::STANDARD.encode(cert.certificate_string);
+        let certificate = base64::engine::general_purpose::STANDARD.encode(certificate_string);
         session.log_diagnostic_step("reading GPU IRoT chassis metadata");
         let gpu_context = self.gpu_context(session, &component.id).await;
 
@@ -662,9 +516,9 @@ impl RedfishAttestationSource {
             arch: gpu_context.arch,
             vbios_version: gpu_context.vbios_version,
             nonce: nonce.nonce.clone(),
-            evidence: data.signed_measurements,
+            evidence: signed_measurements,
             certificate,
-            version: data.version,
+            version,
         })
     }
 
@@ -674,28 +528,19 @@ impl RedfishAttestationSource {
         task_path: &str,
     ) -> Result<(), Box<dyn Error>> {
         let started = Instant::now();
-        let deadline = TokioInstant::now() + self.task_timeout;
-        let url = join_redfish_path(&session.base_url, task_path)?;
-        while TokioInstant::now() < deadline {
-            let request = session.describe_request("GET", task_path, &url);
-            let result = session
-                .request_json::<TaskResponse>(
-                    Stage::Task,
-                    Idempotency::Retry,
-                    request,
-                    Some(deadline),
-                    || self.client.get(url.clone()),
-                )
-                .await;
-            let task = match result {
-                Err(error) if error.is::<Elapsed>() => {
-                    return Err(format!("SPDM task {task_path} timed out").into());
-                }
-                result => result?,
+        let deadline = started + self.task_timeout;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(task) = timeout(
+                remaining,
+                self.get_json::<TaskResponse>(session, Stage::Task, task_path),
+            )
+            .await
+            else {
+                break;
             };
-            if let Some(check) = session.last_check() {
-                check.task_state = task.task_state.as_deref().map(task_state_label);
-                check.task_status = task.task_status.as_deref().map(task_status_label);
+            let task = task?;
+            if let Some(diagnostics) = &mut session.diagnostics {
+                diagnostics.note_task_state(&task);
             }
             if let Some(state) = task.task_state.as_deref() {
                 if is_success_task_state(state) {
@@ -712,16 +557,13 @@ impl RedfishAttestationSource {
                     .into());
                 }
             }
-            sleep_until((TokioInstant::now() + self.task_poll_interval).min(deadline)).await;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            sleep(self.task_poll_interval.min(remaining)).await;
         }
         if let Some(diagnostics) = &mut session.diagnostics {
-            diagnostics.record(
-                Stage::Task,
-                Outcome::Timeout,
-                Some(started.elapsed()),
-                None,
-                ResponseFacts::default(),
-            );
+            diagnostics.note_task_timeout(started.elapsed());
         }
         Err(format!("SPDM task {task_path} timed out").into())
     }
@@ -758,7 +600,7 @@ impl RedfishAttestationSource {
         let url = join_redfish_path(&session.base_url, path)?;
         let request = session.describe_request("GET", path, &url);
         session
-            .request_json(stage, Idempotency::Retry, request, None, || {
+            .request_json(stage, Idempotency::Retry, request, || {
                 self.client.get(url.clone())
             })
             .await
@@ -777,7 +619,6 @@ impl RedfishAttestationSource {
                 Stage::SignedMeasurementAction,
                 Idempotency::SendOnce,
                 request,
-                None,
                 || self.client.post(url.clone()).json(body),
             )
             .await
@@ -869,17 +710,17 @@ struct TaskResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct SpdmMeasurementData {
-    #[serde(rename = "SignedMeasurements", default)]
-    signed_measurements: String,
+struct SpdmMeasurementData<T = String> {
+    #[serde(rename = "SignedMeasurements")]
+    signed_measurements: T,
     #[serde(rename = "Version")]
     version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct CertificateChain {
-    #[serde(rename = "CertificateString", default)]
-    certificate_string: String,
+struct CertificateChain<T = String> {
+    #[serde(rename = "CertificateString")]
+    certificate_string: T,
 }
 
 #[derive(Debug, Deserialize)]
@@ -900,9 +741,13 @@ fn component_candidate(
     member_odata_id: String,
     resource: ComponentIntegrityResource,
 ) -> Result<Option<ComponentCandidate>, ()> {
-    let id = resource
-        .id
-        .unwrap_or_else(|| component_id_from_uri(&member_odata_id).to_owned());
+    let id = resource.id.unwrap_or_else(|| {
+        member_odata_id
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    });
     let odata_id = resource.odata_id.unwrap_or(member_odata_id);
     if !contains_gpu_irot([
         Some(id.as_str()),
@@ -951,32 +796,6 @@ fn infer_arch<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Option<S
         return Some("HOPPER".to_string());
     }
     None
-}
-
-fn task_state_label(state: &str) -> &'static str {
-    match state.to_ascii_lowercase().as_str() {
-        "new" => "New",
-        "starting" => "Starting",
-        "running" => "Running",
-        "suspended" => "Suspended",
-        "interrupted" => "Interrupted",
-        "pending" => "Pending",
-        "stopping" => "Stopping",
-        "completed" => "Completed",
-        "killed" => "Killed",
-        "exception" => "Exception",
-        "cancelled" | "canceled" => "Cancelled",
-        _ => "Unknown",
-    }
-}
-
-fn task_status_label(status: &str) -> &'static str {
-    match status.to_ascii_lowercase().as_str() {
-        "ok" => "OK",
-        "warning" => "Warning",
-        "critical" => "Critical",
-        _ => "Unknown",
-    }
 }
 
 fn is_success_task_state(state: &str) -> bool {
@@ -1034,6 +853,7 @@ pub fn now_rfc3339() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::diagnostics::RequestFacts;
     use std::convert::Infallible;
 
     use bmc_dispatch::{Dispatcher, DispatcherConfig};
@@ -1072,6 +892,45 @@ mod tests {
             candidate.action_target,
             "/redfish/v1/ComponentIntegrity/Custom_0/Actions/ComponentIntegrity.SPDMGetSignedMeasurements"
         );
+    }
+
+    #[test]
+    fn component_candidate_fallback_keeps_the_original_last_segment() {
+        for (uri, expected_id) in [
+            (
+                "/redfish/v1/ComponentIntegrity/GPU_IRoT_0?token=fixture#fragment",
+                "GPU_IRoT_0?token=fixture#fragment",
+            ),
+            ("/redfish/v1/ComponentIntegrity/GPU_IRoT_0/", ""),
+        ] {
+            let resource = serde_json::from_value(serde_json::json!({
+                "Actions": {
+                    "#ComponentIntegrity.SPDMGetSignedMeasurements": {
+                        "target": "/redfish/v1/measurement"
+                    }
+                }
+            }))
+            .unwrap();
+            let candidate = component_candidate(uri.to_owned(), resource)
+                .unwrap()
+                .unwrap();
+            assert_eq!(candidate.id, expected_id);
+        }
+    }
+
+    #[test]
+    fn evidence_fields_are_required_for_scheduled_collection() {
+        let measurement = r#"{"Version":"1.0"}"#;
+        let certificate = "{}";
+        assert!(serde_json::from_str::<SpdmMeasurementData>(measurement).is_err());
+        assert!(serde_json::from_str::<CertificateChain>(certificate).is_err());
+
+        let diagnostic_measurement =
+            serde_json::from_str::<SpdmMeasurementData<Option<String>>>(measurement).unwrap();
+        let diagnostic_certificate =
+            serde_json::from_str::<CertificateChain<Option<String>>>(certificate).unwrap();
+        assert_eq!(diagnostic_measurement.signed_measurements, None);
+        assert_eq!(diagnostic_certificate.certificate_string, None);
     }
 
     #[test]
@@ -1308,26 +1167,36 @@ mod tests {
         .unwrap();
         source.client = reqwest::Client::builder().no_proxy().build().unwrap();
         source.proxy_url = Some(format!("http://{address}").parse().unwrap());
+        let target = crate::config::Target {
+            name: mac.into(),
+            bmc_mac: mac.into(),
+            address: "192.0.2.1".into(),
+            credentials_profile: None,
+            username: "fixture-user".into(),
+            password: "fixture-password".into(),
+        };
+        let nonce = NonceData {
+            nonce: "fixture-local-nonce".into(),
+            nonce_refresh_timestamp: None,
+        };
+        let request = MeasurementRequest {
+            measurement_indices: vec![255],
+        };
+        let gate = dispatcher.attestation_gate(mac).unwrap();
+        let reload =
+            |_: &crate::config::Target| panic!("proxy requests must not reload BMC credentials");
+        let (scheduled, _) = source
+            .collect_report(&target, &nonce, &request, gate.clone(), &reload)
+            .await
+            .unwrap();
+        assert!(
+            scheduled
+                .evidences
+                .iter()
+                .any(|item| item.component_id == "GPU_IRoT_2")
+        );
         let report = source
-            .diagnose(
-                &crate::config::Target {
-                    name: mac.into(),
-                    bmc_mac: mac.into(),
-                    address: "192.0.2.1".into(),
-                    credentials_profile: None,
-                    username: "fixture-user".into(),
-                    password: "fixture-password".into(),
-                },
-                &NonceData {
-                    nonce: "fixture-local-nonce".into(),
-                    nonce_refresh_timestamp: None,
-                },
-                &MeasurementRequest {
-                    measurement_indices: vec![255],
-                },
-                dispatcher.attestation_gate(mac).unwrap(),
-                &|_| panic!("proxy requests must not reload BMC credentials"),
-            )
+            .diagnose(&target, &nonce, &request, gate, &reload)
             .await;
         server.abort();
 
@@ -1760,7 +1629,6 @@ mod tests {
                     Stage::ComponentIntegrity,
                     Idempotency::Retry,
                     None,
-                    None,
                     || client.get(format!("http://{address}/redfish/v1")),
                 )
                 .await
@@ -1880,7 +1748,6 @@ mod tests {
                 .request_json::<serde_json::Value>(
                     Stage::ComponentIntegrity,
                     Idempotency::Retry,
-                    None,
                     None,
                     || client.get(format!("http://{address}/redfish/v1")),
                 )
@@ -2063,27 +1930,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn diagnostic_task_poll_retains_denial_when_error_body_misses_deadline() {
+    async fn task_poll_preserves_denial_in_both_modes_when_error_body_stalls() {
         use tokio::io::AsyncWriteExt;
 
         let task_path = "/redfish/v1/TaskService/Tasks/1";
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let serve = async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            assert!(
-                read_request(&mut socket)
-                    .await
-                    .starts_with(&format!("GET {task_path} "))
-            );
-            socket
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
-                .await
-                .unwrap();
-            // Keep the connection open without sending the optional error body.
-            std::future::pending::<()>().await;
-        };
-
         let mac = "00:11:22:33:44:55";
         let dispatcher = Dispatcher::start(
             DispatcherConfig {
@@ -2105,7 +1955,6 @@ mod tests {
         )
         .unwrap();
         source.client = reqwest::Client::builder().no_proxy().build().unwrap();
-        source.proxy_url = Some(format!("http://{address}").parse().unwrap());
         let target = crate::config::Target {
             name: mac.to_string(),
             bmc_mac: mac.to_string(),
@@ -2114,28 +1963,59 @@ mod tests {
             username: String::new(),
             password: String::new(),
         };
-        let mut session = source
-            .session(&target, dispatcher.attestation_gate(mac).unwrap(), &|_| {
-                panic!("proxy requests must not reload BMC credentials")
-            })
-            .unwrap();
-        session.diagnostics = Some(AttestationDiagnostics::default());
+        for diagnose in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let serve = async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(
+                    read_request(&mut socket)
+                        .await
+                        .starts_with(&format!("GET {task_path} "))
+                );
+                socket
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+                    .await
+                    .unwrap();
+                // Keep the connection open without sending the optional error body.
+                std::future::pending::<()>().await;
+            };
 
-        tokio::select! {
-            result = source.wait_for_task(&mut session, task_path) => {
-                result.expect_err("task poll was denied");
+            source.proxy_url = Some(format!("http://{address}").parse().unwrap());
+            let mut session = source
+                .session(&target, dispatcher.attestation_gate(mac).unwrap(), &|_| {
+                    panic!("proxy requests must not reload BMC credentials")
+                })
+                .unwrap();
+            session.diagnostics = diagnose.then(AttestationDiagnostics::default);
+
+            let error = tokio::select! {
+                result = source.wait_for_task(&mut session, task_path) => {
+                    result.expect_err("task poll was denied")
+                }
+                () = serve => unreachable!("the error body stays pending until the poll deadline"),
+            };
+
+            if let Some(diagnostics) = session.diagnostics {
+                let report = serde_json::to_value(diagnostics).unwrap();
+                let checks = report["checks"].as_array().unwrap();
+                assert_eq!(checks.len(), 1, "{report}");
+                let denied = &checks[0];
+                assert_eq!(denied["outcome"], "httpError", "{report}");
+                assert_eq!(denied["method"], "GET", "{report}");
+                assert_eq!(denied["path"], task_path, "{report}");
+                assert_eq!(denied["httpStatus"], 403, "{report}");
+            } else {
+                assert!(
+                    matches!(
+                        error.downcast_ref::<DispatchError<reqwest::Error>>(),
+                        Some(DispatchError::Transport(error))
+                            if error.status() == Some(reqwest::StatusCode::FORBIDDEN)
+                    ),
+                    "{error}"
+                );
             }
-            () = serve => unreachable!("the error body stays pending until the poll deadline"),
         }
-
-        let report = serde_json::to_value(session.diagnostics.unwrap()).unwrap();
-        let checks = report["checks"].as_array().unwrap();
-        assert_eq!(checks.len(), 1, "{report}");
-        let denied = &checks[0];
-        assert_eq!(denied["outcome"], "httpError", "{report}");
-        assert_eq!(denied["method"], "GET", "{report}");
-        assert_eq!(denied["path"], task_path, "{report}");
-        assert_eq!(denied["httpStatus"], 403, "{report}");
     }
 
     #[tokio::test]
