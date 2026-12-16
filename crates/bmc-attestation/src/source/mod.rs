@@ -15,7 +15,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::error::Error;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -24,7 +24,7 @@ use http_proxy::{ProxyScope, client_builder};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::time::sleep;
+use tokio::time::{Instant as TokioInstant, error::Elapsed, sleep_until, timeout_at};
 use url::Url;
 
 mod diagnostics;
@@ -169,21 +169,33 @@ impl BmcSession<'_> {
         stage: Stage,
         idempotency: Idempotency,
         request_facts: Option<RequestFacts>,
+        deadline: Option<TokioInstant>,
         request: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<T, Box<dyn Error>> {
         let started = self.diagnostics.as_ref().map(|_| Instant::now());
         let response = started.map(|_| Mutex::new(ResponseFacts::default()));
-        let result = self
-            .send_json(idempotency, request, response.as_ref())
-            .await;
+        let send = self.send_json(idempotency, request, response.as_ref());
+        // Cancel the request inside the recorder so a task deadline cannot
+        // discard the path or response headers the collector already saw.
+        let result = if let Some(deadline) = deadline {
+            timeout_at(deadline, send)
+                .await
+                .unwrap_or_else(|error| Err(error.into()))
+        } else {
+            send.await
+        };
         if let Some(diagnostics) = &mut self.diagnostics {
-            let outcome = match &result {
-                Ok(_) => Outcome::Ok,
-                Err(error) => Outcome::from_error(error.as_ref()),
-            };
             let facts = response
                 .and_then(|response| response.into_inner().ok())
                 .unwrap_or_default();
+            let outcome = match &result {
+                Ok(_) => Outcome::Ok,
+                Err(error) if error.is::<Elapsed>() => match facts.status {
+                    Some(400..=599) => Outcome::HttpError,
+                    _ => Outcome::Timeout,
+                },
+                Err(error) => Outcome::from_error(error.as_ref()),
+            };
             diagnostics.record(
                 stage,
                 outcome,
@@ -222,38 +234,33 @@ impl BmcSession<'_> {
                         request().basic_auth(&self.target.username, Some(&self.target.password))
                     }
                 };
-                let mut response = request.send().await;
                 if let Some(facts) = response_facts {
-                    let facts_from_response = match &mut response {
-                        Ok(response) => {
-                            let status = response.status();
-                            ResponseFacts {
-                                status: Some(status.as_u16()),
-                                location_present: response
-                                    .headers()
-                                    .contains_key(reqwest::header::LOCATION),
-                                redfish_error_code: if status.is_client_error()
-                                    || status.is_server_error()
-                                {
-                                    tokio::time::timeout(
-                                        Duration::from_secs(1),
-                                        diagnostics::redfish_error_code(response),
-                                    )
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                } else {
-                                    None
-                                },
-                            }
-                        }
-                        Err(_) => ResponseFacts::default(),
-                    };
-                    *facts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = facts_from_response;
+                    *facts.lock().unwrap_or_else(PoisonError::into_inner) =
+                        ResponseFacts::default();
                 }
-                response?.error_for_status()?.json::<T>().await
+                let mut response = request.send().await?;
+                if let Some(facts) = response_facts {
+                    let status = response.status();
+                    *facts.lock().unwrap_or_else(PoisonError::into_inner) = ResponseFacts {
+                        status: Some(status.as_u16()),
+                        location_present: response
+                            .headers()
+                            .contains_key(reqwest::header::LOCATION),
+                        ..ResponseFacts::default()
+                    };
+                    if (status.is_client_error() || status.is_server_error())
+                        && let Ok((code, message_ids)) = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            diagnostics::redfish_error_details(&mut response),
+                        )
+                        .await
+                    {
+                        let mut facts = facts.lock().unwrap_or_else(PoisonError::into_inner);
+                        facts.redfish_error_code = code;
+                        facts.redfish_message_ids = message_ids;
+                    }
+                }
+                response.error_for_status()?.json::<T>().await
             };
             let classify = |error: &reqwest::Error| classify_error(error, self.proxy);
             let result = match idempotency {
@@ -596,9 +603,14 @@ impl RedfishAttestationSource {
                 },
             )
             .await?;
-        if let Some(diagnostics) = &mut session.diagnostics {
-            diagnostics
-                .note_task_reference(task.odata_id.as_ref().is_some_and(|path| !path.is_empty()));
+        if let Some(diagnostics) = &mut session.diagnostics
+            && diagnostics.note_task_reference(
+                task.odata_id
+                    .as_deref()
+                    .is_some_and(|path| !path.trim().is_empty()),
+            )
+        {
+            return Err("SPDM measurement action accepted without a task URI".into());
         }
         if let Some(task_path) = task.odata_id.as_deref() {
             if let Some(diagnostics) = &session.diagnostics {
@@ -662,50 +674,56 @@ impl RedfishAttestationSource {
         task_path: &str,
     ) -> Result<(), Box<dyn Error>> {
         let started = Instant::now();
-        let deadline = tokio::time::Instant::now() + self.task_timeout;
-        let result = tokio::time::timeout_at(deadline, async {
-            loop {
-                let task = self
-                    .get_json::<TaskResponse>(session, Stage::Task, task_path)
-                    .await?;
-                if let Some(check) = session.last_check() {
-                    check.task_state = task.task_state.as_deref().map(task_state_label);
-                    check.task_status = task.task_status.as_deref().map(task_status_label);
+        let deadline = TokioInstant::now() + self.task_timeout;
+        let url = join_redfish_path(&session.base_url, task_path)?;
+        while TokioInstant::now() < deadline {
+            let request = session.describe_request("GET", task_path, &url);
+            let result = session
+                .request_json::<TaskResponse>(
+                    Stage::Task,
+                    Idempotency::Retry,
+                    request,
+                    Some(deadline),
+                    || self.client.get(url.clone()),
+                )
+                .await;
+            let task = match result {
+                Err(error) if error.is::<Elapsed>() => {
+                    return Err(format!("SPDM task {task_path} timed out").into());
                 }
-                if let Some(state) = task.task_state.as_deref() {
-                    if is_success_task_state(state) {
-                        return Ok(());
-                    }
-                    if is_failed_task_state(state) {
-                        if let Some(check) = session.last_check() {
-                            check.outcome = Outcome::TaskFailed;
-                        }
-                        return Err(format!(
-                            "SPDM task {task_path} ended with state {state} and status {:?}",
-                            task.task_status
-                        )
-                        .into());
-                    }
-                }
-                sleep(self.task_poll_interval).await;
+                result => result?,
+            };
+            if let Some(check) = session.last_check() {
+                check.task_state = task.task_state.as_deref().map(task_state_label);
+                check.task_status = task.task_status.as_deref().map(task_status_label);
             }
-        })
-        .await;
-        match result {
-            Ok(result) => result,
-            Err(_) => {
-                if let Some(diagnostics) = &mut session.diagnostics {
-                    diagnostics.record(
-                        Stage::Task,
-                        Outcome::Timeout,
-                        Some(started.elapsed()),
-                        None,
-                        ResponseFacts::default(),
-                    );
+            if let Some(state) = task.task_state.as_deref() {
+                if is_success_task_state(state) {
+                    return Ok(());
                 }
-                Err(format!("SPDM task {task_path} timed out").into())
+                if is_failed_task_state(state) {
+                    if let Some(check) = session.last_check() {
+                        check.outcome = Outcome::TaskFailed;
+                    }
+                    return Err(format!(
+                        "SPDM task {task_path} ended with state {state} and status {:?}",
+                        task.task_status
+                    )
+                    .into());
+                }
             }
+            sleep_until((TokioInstant::now() + self.task_poll_interval).min(deadline)).await;
         }
+        if let Some(diagnostics) = &mut session.diagnostics {
+            diagnostics.record(
+                Stage::Task,
+                Outcome::Timeout,
+                Some(started.elapsed()),
+                None,
+                ResponseFacts::default(),
+            );
+        }
+        Err(format!("SPDM task {task_path} timed out").into())
     }
 
     async fn gpu_context(&self, session: &mut BmcSession<'_>, component_id: &str) -> GpuContext {
@@ -740,7 +758,7 @@ impl RedfishAttestationSource {
         let url = join_redfish_path(&session.base_url, path)?;
         let request = session.describe_request("GET", path, &url);
         session
-            .request_json(stage, Idempotency::Retry, request, || {
+            .request_json(stage, Idempotency::Retry, request, None, || {
                 self.client.get(url.clone())
             })
             .await
@@ -759,6 +777,7 @@ impl RedfishAttestationSource {
                 Stage::SignedMeasurementAction,
                 Idempotency::SendOnce,
                 request,
+                None,
                 || self.client.post(url.clone()).json(body),
             )
             .await
@@ -1107,11 +1126,11 @@ mod tests {
             ),
             (
                 "redfish/v1/TaskService/Tasks/1?token=private#private",
-                "/redfish/v1/TaskService/Tasks/1",
+                "/redfish/v1/TaskService/Tasks/1%3F[REDACTED]",
             ),
             (
                 "/redfish/v1/TaskService/Tasks/1#private",
-                "/redfish/v1/TaskService/Tasks/1",
+                "/redfish/v1/TaskService/Tasks/1%23[REDACTED]",
             ),
             (
                 "https://user:password@bmc.example/redfish/v1/TaskService/Tasks/1",
@@ -1202,7 +1221,14 @@ mod tests {
                     }
                     "/redfish/v1/Chassis/GPU_IRoT_1/Certificates/CertChain" => (
                         403,
-                        json!({"error": {"code": "Base.1.16.InsufficientPrivilege", "message": "fixture-private-error-body"}}),
+                        json!({"error": {
+                            "code": "Base.1.16.GeneralError",
+                            "message": "fixture-private-error-body",
+                            "@Message.ExtendedInfo": [{
+                                "MessageId": "Base.1.16.InsufficientPrivilege",
+                                "MessageArgs": ["fixture-private-message-arg"]
+                            }]
+                        }}),
                     ),
                     _ if path.ends_with("/Certificates/CertChain") => (
                         200,
@@ -1315,6 +1341,7 @@ mod tests {
             "fixture-signed-measurements",
             "fixture-certificate-value",
             "fixture-private-error-body",
+            "fixture-private-message-arg",
             "192.0.2.1",
         ] {
             assert!(!output.contains(absent), "{output}");
@@ -1323,8 +1350,8 @@ mod tests {
         let bmc = &json["bmcs"][0];
         assert_eq!(bmc["bmcMac"], mac);
         assert_eq!(bmc["success"], false);
-        assert_eq!(bmc["collectedComponents"], 2);
-        assert_eq!(bmc["failedComponents"], 3);
+        assert_eq!(bmc["collectedComponents"], 1);
+        assert_eq!(bmc["failedComponents"], 4);
         assert_eq!(bmc["missingActions"], 1);
         assert_eq!(bmc["missingTaskReferences"], 1);
         let checks = bmc["checks"].as_array().unwrap();
@@ -1349,6 +1376,11 @@ mod tests {
         let denied = check("GPU_IRoT_1", "certificateChain", "httpError");
         assert_eq!(denied["httpStatus"], 403);
         assert_eq!(denied["method"], "GET");
+        assert_eq!(denied["redfishErrorCode"], "Base.1.16.GeneralError");
+        assert_eq!(
+            denied["redfishMessageIds"],
+            json!(["Base.1.16.InsufficientPrivilege"])
+        );
         assert_eq!(
             denied["path"],
             "/redfish/v1/Chassis/GPU_IRoT_1/Certificates/CertChain"
@@ -1366,6 +1398,14 @@ mod tests {
         );
         assert_eq!(header_only["locationPresent"], true);
         assert_eq!(header_only["taskReferencePresent"], false);
+        assert!(
+            checks.iter().all(|check| {
+                check["componentId"] != "GPU_IRoT_2"
+                    || (check["stage"] != "signedMeasurements"
+                        && check["stage"] != "certificateChain")
+            }),
+            "{output}"
+        );
         assert_eq!(check("GPU_IRoT_3", "task", "ok")["taskState"], "Running");
         assert!(check("GPU_IRoT_3", "task", "timeout")["elapsedMs"].is_number());
         assert_eq!(
@@ -1720,6 +1760,7 @@ mod tests {
                     Stage::ComponentIntegrity,
                     Idempotency::Retry,
                     None,
+                    None,
                     || client.get(format!("http://{address}/redfish/v1")),
                 )
                 .await
@@ -1839,6 +1880,7 @@ mod tests {
                 .request_json::<serde_json::Value>(
                     Stage::ComponentIntegrity,
                     Idempotency::Retry,
+                    None,
                     None,
                     || client.get(format!("http://{address}/redfish/v1")),
                 )
@@ -2018,6 +2060,82 @@ mod tests {
             !is_retryable(no_components.as_ref(), false),
             "nothing to attest"
         );
+    }
+
+    #[tokio::test]
+    async fn diagnostic_task_poll_retains_denial_when_error_body_misses_deadline() {
+        use tokio::io::AsyncWriteExt;
+
+        let task_path = "/redfish/v1/TaskService/Tasks/1";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serve = async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(
+                read_request(&mut socket)
+                    .await
+                    .starts_with(&format!("GET {task_path} "))
+            );
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+                .await
+                .unwrap();
+            // Keep the connection open without sending the optional error body.
+            std::future::pending::<()>().await;
+        };
+
+        let mac = "00:11:22:33:44:55";
+        let dispatcher = Dispatcher::start(
+            DispatcherConfig {
+                global_max_in_flight: 1,
+                bmc_max_in_flight: 1,
+                bmc_requests_per_second: 100,
+                bmc_burst: 100,
+                workflow_queue_capacity: 8,
+            },
+            [mac.to_string()],
+        )
+        .unwrap();
+        let mut source = RedfishAttestationSource::new(
+            443,
+            false,
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        source.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        source.proxy_url = Some(format!("http://{address}").parse().unwrap());
+        let target = crate::config::Target {
+            name: mac.to_string(),
+            bmc_mac: mac.to_string(),
+            address: "192.0.2.1".to_string(),
+            credentials_profile: None,
+            username: String::new(),
+            password: String::new(),
+        };
+        let mut session = source
+            .session(&target, dispatcher.attestation_gate(mac).unwrap(), &|_| {
+                panic!("proxy requests must not reload BMC credentials")
+            })
+            .unwrap();
+        session.diagnostics = Some(AttestationDiagnostics::default());
+
+        tokio::select! {
+            result = source.wait_for_task(&mut session, task_path) => {
+                result.expect_err("task poll was denied");
+            }
+            () = serve => unreachable!("the error body stays pending until the poll deadline"),
+        }
+
+        let report = serde_json::to_value(session.diagnostics.unwrap()).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 1, "{report}");
+        let denied = &checks[0];
+        assert_eq!(denied["outcome"], "httpError", "{report}");
+        assert_eq!(denied["method"], "GET", "{report}");
+        assert_eq!(denied["path"], task_path, "{report}");
+        assert_eq!(denied["httpStatus"], 403, "{report}");
     }
 
     #[tokio::test]

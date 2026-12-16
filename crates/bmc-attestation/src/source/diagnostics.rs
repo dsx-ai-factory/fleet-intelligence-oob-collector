@@ -1,6 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::io::{self, Write};
 use std::time::Duration;
@@ -12,7 +13,9 @@ use url::Url;
 
 const MAX_CHECKS: usize = 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_REDFISH_MESSAGE_IDS: usize = 8;
 const MAX_REQUEST_PATH_BYTES: usize = 1024;
+const REDACTED_PATH_SUFFIX: &str = "[REDACTED]";
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +83,7 @@ pub(super) struct ResponseFacts {
     pub(super) status: Option<u16>,
     pub(super) location_present: bool,
     pub(super) redfish_error_code: Option<String>,
+    pub(super) redfish_message_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -101,20 +105,22 @@ impl RequestFacts {
                 .any(|c| c.is_whitespace() || c.is_control())
             || Url::parse(reference_path).is_ok()
         {
-            ""
+            Cow::Borrowed("")
         } else {
             let path = url.path();
             // The builder percent-encodes query and fragment delimiters when
-            // they appear in a reference. Leave those suffixes out as well.
-            let end = ["%3F", "%23"]
+            // they appear in a reference. Show the delimiter so the redacted
+            // request can be distinguished from a request without the suffix.
+            let suffix = ["%3F", "%23"]
                 .into_iter()
-                .filter_map(|delimiter| path.find(delimiter))
-                .min()
-                .unwrap_or(path.len());
-            if end <= MAX_REQUEST_PATH_BYTES {
-                &path[..end]
-            } else {
-                ""
+                .filter_map(|delimiter| path.find(delimiter).map(|start| start + delimiter.len()))
+                .min();
+            match suffix {
+                Some(end) if end + REDACTED_PATH_SUFFIX.len() <= MAX_REQUEST_PATH_BYTES => {
+                    Cow::Owned(format!("{}{REDACTED_PATH_SUFFIX}", &path[..end]))
+                }
+                None if path.len() <= MAX_REQUEST_PATH_BYTES => Cow::Borrowed(path),
+                _ => Cow::Borrowed(""),
             }
         };
         Self {
@@ -139,6 +145,8 @@ pub(super) struct Check {
     http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     redfish_error_code: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    redfish_message_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     location_present: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,6 +193,7 @@ impl AttestationDiagnostics {
             elapsed_ms: elapsed.map(|elapsed| elapsed.as_millis()),
             http_status: response.status,
             redfish_error_code: response.redfish_error_code,
+            redfish_message_ids: response.redfish_message_ids,
             location_present: action.then_some(response.location_present),
             task_reference_present: (action && response.status == Some(202)).then_some(false),
             task_state: None,
@@ -192,7 +201,7 @@ impl AttestationDiagnostics {
         });
     }
 
-    pub(super) fn note_task_reference(&mut self, present: bool) {
+    pub(super) fn note_task_reference(&mut self, present: bool) -> bool {
         let missing = self.awaiting_task_reference && !present;
         if missing {
             self.missing_task_references += 1;
@@ -203,6 +212,7 @@ impl AttestationDiagnostics {
                 check.outcome = Outcome::MissingTaskReference;
             }
         }
+        missing
     }
 
     pub(super) fn last_check(&mut self) -> Option<&mut Check> {
@@ -212,19 +222,56 @@ impl AttestationDiagnostics {
     }
 }
 
-/// Keep the Redfish registry ID from a small error response. The message,
-/// arguments, headers and response body do not become part of the report.
-pub(super) async fn redfish_error_code(response: &mut reqwest::Response) -> Option<String> {
+/// Keep only registry IDs from a small Redfish error response.
+pub(super) async fn redfish_error_details(
+    response: &mut reqwest::Response,
+) -> (Option<String>, Vec<String>) {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => return (None, Vec::new()),
+        };
         if chunk.len() > MAX_ERROR_BODY_BYTES - body.len() {
-            return None;
+            return (None, Vec::new());
         }
         body.extend_from_slice(&chunk);
     }
-    let json: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    let code = json.pointer("/error/code")?.as_str()?;
-    is_registry_id(code).then(|| code.to_owned())
+    let Ok(json) = serde_json::from_slice(&body) else {
+        return (None, Vec::new());
+    };
+    parse_redfish_error_details(&json)
+}
+
+fn parse_redfish_error_details(json: &serde_json::Value) -> (Option<String>, Vec<String>) {
+    let code = json
+        .pointer("/error/code")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| is_registry_id(id));
+    let mut message_ids = Vec::new();
+    if let Some(messages) = json
+        .pointer("/error/@Message.ExtendedInfo")
+        .and_then(serde_json::Value::as_array)
+    {
+        for id in messages
+            .iter()
+            .filter_map(|message| message.get("MessageId")?.as_str())
+            .filter(|id| is_registry_id(id))
+        {
+            if code == Some(id) || message_ids.contains(&id) {
+                continue;
+            }
+            message_ids.push(id);
+            if message_ids.len() == MAX_REDFISH_MESSAGE_IDS {
+                break;
+            }
+        }
+    }
+    (
+        code.map(str::to_owned),
+        message_ids.into_iter().map(str::to_owned).collect(),
+    )
 }
 
 fn is_registry_id(code: &str) -> bool {
@@ -284,4 +331,51 @@ pub fn write_diagnostics_report(
     serde_json::to_writer_pretty(&mut writer, &report)?;
     writeln!(writer)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{MAX_REDFISH_MESSAGE_IDS, parse_redfish_error_details};
+
+    #[test]
+    fn extended_error_ids_are_validated_deduplicated_and_bounded() {
+        let general_error = "Base.1.16.GeneralError";
+        let insufficient_privilege = "Base.1.16.InsufficientPrivilege";
+        let mut messages = vec![
+            json!({"MessageId": general_error}),
+            json!({"MessageId": "https://bmc.example/task?token=private"}),
+            json!({"MessageId": 42}),
+            json!({"MessageId": insufficient_privilege, "MessageArgs": ["private"]}),
+            json!({"MessageId": insufficient_privilege}),
+        ];
+        messages.extend(
+            (1..=MAX_REDFISH_MESSAGE_IDS)
+                .map(|index| json!({"MessageId": format!("Base.1.16.ExtraReason{index}")})),
+        );
+        let response = json!({"error": {"code": general_error, "@Message.ExtendedInfo": messages}});
+        let (code, message_ids) = parse_redfish_error_details(&response);
+
+        let expected_ids = std::iter::once(insufficient_privilege.to_owned())
+            .chain(
+                (1..MAX_REDFISH_MESSAGE_IDS).map(|index| format!("Base.1.16.ExtraReason{index}")),
+            )
+            .collect::<Vec<_>>();
+        assert_eq!(code.as_deref(), Some(general_error));
+        assert_eq!(message_ids, expected_ids);
+    }
+
+    #[test]
+    fn extended_error_ids_are_kept_when_the_top_level_code_is_invalid() {
+        let response = json!({"error": {
+            "code": "private",
+            "@Message.ExtendedInfo": [{"MessageId": "Base.1.16.InsufficientPrivilege"}]
+        }});
+
+        assert_eq!(
+            parse_redfish_error_details(&response),
+            (None, vec!["Base.1.16.InsufficientPrivilege".to_owned()])
+        );
+    }
 }
