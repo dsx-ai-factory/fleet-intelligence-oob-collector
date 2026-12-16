@@ -281,7 +281,11 @@ BMC_MAC='00:11:22:33:44:55'
   --insecure-tls --bmc-mac "$BMC_MAC" --attestation > "attestation-diagnostics-$(date -u +%Y%m%dT%H%M%SZ).json")
 ```
 
+Exit code `0` means the command wrote the JSON report, even if every BMC has `success: false`. In scripts, check `success`, `collectedComponents`, and `failedComponents` for each BMC. `checksLeftOut` counts entries omitted from that BMC's `checks` list.
+
 The report shows each step's outcome, elapsed time, and HTTP status when available. For Redfish requests, use `method` and the sanitized `path` to confirm the endpoint the collector attempted. A path ending in `%3F[REDACTED]` or `%23[REDACTED]` shows that the request path contained an encoded `?` or `#` and that the rest of the path was masked.
+
+If a `GET` for a `ComponentIntegrity` member fails, the command records the failure and checks the remaining members. `failedMemberReads` counts these failures. Any member read failure sets that BMC's `success` to `false`.
 
 If a signed-measurement request returns HTTP `202` with `taskReferencePresent: false`, the check stops for that GPU and continues with the next one. If a task poll reaches the deadline, the report keeps the poll's method and path and any HTTP status already received.
 

@@ -30,6 +30,7 @@ pub struct AttestationDiagnostics {
     pub(super) success: bool,
     pub(super) collected_components: usize,
     pub(super) failed_components: usize,
+    pub(super) failed_member_reads: usize,
     pub(super) missing_actions: usize,
     pub(super) missing_task_references: usize,
     checks: Vec<Check>,
@@ -362,6 +363,7 @@ impl RedfishAttestationSource {
             diagnostics.failed_components = report.errors.len();
             diagnostics.success = !report.evidences.is_empty()
                 && report.errors.is_empty()
+                && diagnostics.failed_member_reads == 0
                 && diagnostics.missing_actions == 0
                 && diagnostics.missing_task_references == 0;
         }

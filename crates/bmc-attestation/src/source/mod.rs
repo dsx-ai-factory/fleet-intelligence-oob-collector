@@ -341,7 +341,9 @@ impl RedfishAttestationSource {
     ) -> Result<(RedfishAttestationReport, bool), Box<dyn Error>> {
         let components = self.discover_gpu_irot_components(session).await?;
         if components.is_empty() {
-            if let Some(diagnostics) = &mut session.diagnostics {
+            if let Some(diagnostics) = &mut session.diagnostics
+                && diagnostics.failed_member_reads == 0
+            {
                 diagnostics.set_component(None);
                 diagnostics.record_summary(
                     Stage::ComponentIntegrity,
@@ -407,7 +409,17 @@ impl RedfishAttestationSource {
                     Stage::ComponentMember,
                     &member.odata_id,
                 )
-                .await?;
+                .await;
+            let resource = match resource {
+                Ok(resource) => resource,
+                Err(error) => {
+                    let Some(diagnostics) = &mut session.diagnostics else {
+                        return Err(error);
+                    };
+                    diagnostics.failed_member_reads += 1;
+                    continue;
+                }
+            };
             match component_candidate(member.odata_id, resource) {
                 Ok(Some(candidate)) => out.push(candidate),
                 Ok(None) => {}
@@ -1285,6 +1297,159 @@ mod tests {
             check("GPU_IRoT_5", "signedMeasurements", "missingField")["httpStatus"],
             200
         );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_continue_after_a_member_read_that_stops_scheduled_collection() {
+        use serde_json::json;
+        use tokio::io::AsyncWriteExt;
+
+        const COLLECTION: &str = "/redfish/v1/ComponentIntegrity";
+        const FIRST_MEMBER: &str = "/redfish/v1/ComponentIntegrity/GPU_IRoT_0";
+        const DENIED_MEMBER: &str = "/redfish/v1/ComponentIntegrity/GPU_IRoT_1";
+        const LAST_MEMBER: &str = "/redfish/v1/ComponentIntegrity/GPU_IRoT_2";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_log, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let request = read_request(&mut socket).await;
+                let mut words = request.split_whitespace();
+                let method = words.next().unwrap();
+                let path = words.next().unwrap();
+                request_log.send(format!("{method} {path}")).unwrap();
+                let (status, body) = match (method, path) {
+                    ("GET", COLLECTION) => (
+                        200,
+                        json!({"Members": [
+                            {"@odata.id": FIRST_MEMBER},
+                            {"@odata.id": DENIED_MEMBER},
+                            {"@odata.id": LAST_MEMBER}
+                        ]}),
+                    ),
+                    ("GET", DENIED_MEMBER) => (403, json!({})),
+                    ("GET", FIRST_MEMBER | LAST_MEMBER) => {
+                        let id = path.rsplit('/').next().unwrap();
+                        (
+                            200,
+                            json!({
+                                "Id": id,
+                                "Actions": {"#ComponentIntegrity.SPDMGetSignedMeasurements": {
+                                    "target": format!("/measurements/{id}")
+                                }}
+                            }),
+                        )
+                    }
+                    ("POST", "/measurements/GPU_IRoT_0" | "/measurements/GPU_IRoT_2") => {
+                        (200, json!({}))
+                    }
+                    ("GET", path) if path.ends_with("/data") => {
+                        (200, json!({"SignedMeasurements": "signed"}))
+                    }
+                    ("GET", path) if path.ends_with("/Certificates/CertChain") => {
+                        (200, json!({"CertificateString": "certificate"}))
+                    }
+                    ("GET", path) if path.starts_with("/redfish/v1/Chassis/") => (200, json!({})),
+                    _ => panic!("unexpected request {method} {path}"),
+                };
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mac = "00:11:22:33:44:55";
+        let dispatcher = Dispatcher::start(
+            DispatcherConfig {
+                global_max_in_flight: 1,
+                bmc_max_in_flight: 1,
+                bmc_requests_per_second: 100,
+                bmc_burst: 100,
+                workflow_queue_capacity: 8,
+            },
+            [mac.to_string()],
+        )
+        .unwrap();
+        let mut source = RedfishAttestationSource::new(
+            443,
+            false,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        source.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        source.proxy_url = Some(format!("http://{address}").parse().unwrap());
+        let target = crate::config::Target {
+            name: mac.into(),
+            bmc_mac: mac.into(),
+            address: "192.0.2.1".into(),
+            credentials_profile: None,
+            username: "fixture-user".into(),
+            password: "fixture-password".into(),
+        };
+        let nonce = NonceData {
+            nonce: "fixture-local-nonce".into(),
+            nonce_refresh_timestamp: None,
+        };
+        let request = MeasurementRequest {
+            measurement_indices: vec![255],
+        };
+        let gate = dispatcher.attestation_gate(mac).unwrap();
+        let reload =
+            |_: &crate::config::Target| panic!("proxy requests must not reload BMC credentials");
+
+        let error = source
+            .collect_report(&target, &nonce, &request, gate.clone(), &reload)
+            .await
+            .unwrap_err();
+        let Some(DispatchError::Transport(error)) =
+            error.downcast_ref::<DispatchError<reqwest::Error>>()
+        else {
+            panic!("expected the original member read error: {error}");
+        };
+        assert_eq!(error.status(), Some(reqwest::StatusCode::FORBIDDEN));
+        assert_eq!(error.url().unwrap().path(), DENIED_MEMBER);
+        let scheduled_requests: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert_eq!(
+            scheduled_requests,
+            [COLLECTION, FIRST_MEMBER, DENIED_MEMBER].map(|path| format!("GET {path}"))
+        );
+
+        let report = source
+            .diagnose(&target, &nonce, &request, gate, &reload)
+            .await;
+        server.abort();
+
+        let mut bytes = Vec::new();
+        write_diagnostics_report(&[(mac.into(), report)], "fixture-version", &mut bytes).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let bmc = &json["bmcs"][0];
+        assert_eq!(bmc["success"], false);
+        assert_eq!(bmc["collectedComponents"], 2);
+        assert_eq!(bmc["failedComponents"], 0);
+        assert_eq!(bmc["failedMemberReads"], 1);
+        let checks = bmc["checks"].as_array().unwrap();
+        assert!(checks.iter().any(|check| {
+            check["componentId"] == "GPU_IRoT_1"
+                && check["stage"] == "componentMember"
+                && check["outcome"] == "httpError"
+                && check["method"] == "GET"
+                && check["path"] == DENIED_MEMBER
+                && check["httpStatus"] == 403
+        }));
+        for id in ["GPU_IRoT_0", "GPU_IRoT_2"] {
+            assert!(checks.iter().any(|check| {
+                check["componentId"] == id
+                    && check["stage"] == "signedMeasurementAction"
+                    && check["method"] == "POST"
+                    && check["outcome"] == "ok"
+            }));
+        }
     }
 
     #[tokio::test]
