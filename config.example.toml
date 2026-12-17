@@ -44,6 +44,7 @@ credentials_profile = "nvswitch"
 name = "switch-tray-01"
 ip = "192.0.2.11"
 mac = "02:00:0a:00:00:0b"
+nvos = { ip = "192.0.2.21", port = 443, credentials_profile = "switch-nvos" }
 labels = { rack = "rack-12" }
 
 [[targets]]

@@ -86,6 +86,10 @@ inventory:
       address: 192.0.2.11
       mac: "02:00:0a:00:00:0b"
       credentialsProfile: nvswitch
+      nvos:
+        address: 192.0.2.21
+        port: 443
+        credentialsProfile: switch-nvos
     - kind: power_shelf
       name: power-shelf-01
       address: 192.0.2.12
@@ -107,6 +111,15 @@ You need at least one target. The chart rejects fields it doesn't recognize, so 
 | `computeZone` | No | Overrides `inventory.computeZone` for this target. See [placement](#placement). |
 | `nodeGroup` | No | Overrides `inventory.nodeGroup` for this target. |
 | `labels` | No | Extra telemetry labels for this target. See [labels](#labels). |
+| `nvos` | No | NVOS address, optional HTTPS port (default `443`), and credentials profile for an `nvswitch`. Its presence enables NVLink-domain inventory. |
+
+### NVLink-domain inventory
+
+Add `nvos` to each NVSwitch whose operating-system management endpoint the collector can reach. The collector probes NMX-C on plaintext gRPC port `9370` at every configured NVOS address, so you do not need to identify the primary switch. Connection refusal means that switch is not the controller. During each normal collection cycle, after Redfish inventory and before attestation, the collector uses the responding controller for `Hello`, compute-node and GPU identity, and switch-node and ASIC identity calls. It uploads that evidence as a separate payload to `PUT /v1/agent/oob_nvlink_fabrics`. An NVLink failure is scoped to that phase and does not prevent attestation. The payload remains valid for the configured collection interval plus one hour. Each cycle reloads the target and credential configuration, so adding or removing NVOS endpoints does not require a restart.
+
+The collector reads physical ASIC GUIDs and chassis placement from NVUE over HTTPS at the configured `nvos.port`. The NVOS profile is resolved directly from the shared credentials file; BMC-MAC overrides continue to apply only to BMC credentials. Keep separate BMC and NVOS profiles when the accounts differ. `bmcCollector.redfish.insecureTls` also controls NVUE certificate verification.
+
+An NVOS endpoint is optional and is accepted only on `kind: nvswitch`. With no configured NVOS endpoints, NVLink collection is inactive. Rack configuration, NMX-C partitions, domain state, and link topology are outside this collection phase.
 
 These settings apply to every target unless the target overrides them:
 
@@ -169,6 +182,7 @@ The credentials file holds named `profiles` and per-BMC `overrides`, keyed by MA
   "profiles": {
     "compute": { "username": "admin", "password": "replace-with-compute-password" },
     "nvswitch": { "username": "switch-admin", "password": "replace-with-nvswitch-password" },
+    "switch-nvos": { "username": "switch-admin", "password": "replace-with-switch-nvos-password" },
     "power_shelf": { "username": "admin", "password": "replace-with-power-shelf-password" }
   },
   "overrides": {

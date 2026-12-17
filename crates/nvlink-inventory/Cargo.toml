@@ -1,0 +1,24 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "nvlink-inventory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+backend-client.workspace = true
+bmc-error.workspace = true
+bmc-inventory.workspace = true
+libnmxc.workspace = true
+mac_address.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true

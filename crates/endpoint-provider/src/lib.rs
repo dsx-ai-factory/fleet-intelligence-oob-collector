@@ -18,7 +18,7 @@ pub mod nico_source;
 pub mod static_source;
 
 pub use credentials::{BasicAuthCredentials, CredentialStore, CredentialsConfig};
-pub use models::{Endpoint, EndpointKind, EndpointSnapshot, OAuth2Config};
+pub use models::{Endpoint, EndpointKind, EndpointSnapshot, NvosEndpoint, OAuth2Config};
 pub use static_source::{StaticEndpointConfig, StaticEndpointSource};
 
 /// Longest name, placement, or label value accepted for an endpoint.

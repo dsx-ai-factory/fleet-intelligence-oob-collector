@@ -93,6 +93,7 @@ mod tests {
             credentials_profile: None,
             username: "user".into(),
             password: "password".into(),
+            nvos: None,
             labels: BTreeMap::new(),
         }
     }

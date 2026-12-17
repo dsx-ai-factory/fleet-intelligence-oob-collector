@@ -20,6 +20,7 @@ This file applies to the entire repository. Keep changes focused and use the lin
 - `crates/endpoint-provider/`: endpoint discovery, source configuration, credential-file loading, Basic Auth resolution, and shared models.
 - `crates/bmc-inventory/`: collector configuration, provider integration, NICo rendering, Redfish inventory, models, and sinks.
 - `crates/bmc-attestation/`: nonce, evidence collection, and attestation upload.
+- `crates/nvlink-inventory/`: NMX-C/NVUE identity collection, membership resolution, and fabric snapshot upload.
 - `crates/bmc-error/`: sanitized error and URI types used in exported models.
 - `deployments/helm/`: Kubernetes chart, schema, templates, and CI values.
 - `docs/` and `fern/`: source documentation and Fern publication configuration.

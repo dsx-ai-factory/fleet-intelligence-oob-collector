@@ -229,7 +229,30 @@ pub struct Target {
     pub credentials_profile: Option<String>,
     pub username: String,
     pub password: String,
+    pub nvos: Option<NvosTarget>,
     pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Clone)]
+pub struct NvosTarget {
+    pub ip: IpAddr,
+    pub port: u16,
+    pub credentials_profile: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for NvosTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NvosTarget")
+            .field("ip", &self.ip)
+            .field("port", &self.port)
+            .field("credentials_profile", &self.credentials_profile)
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl fmt::Debug for Target {
@@ -243,6 +266,7 @@ impl fmt::Debug for Target {
             .field("mac", &self.mac)
             .field("address", &self.address)
             .field("username", &self.username)
+            .field("nvos", &self.nvos)
             .field("labels", &self.labels)
             .field("password", &"[REDACTED]")
             .finish()
@@ -543,6 +567,31 @@ fn resolve_endpoints(
             (String::new(), String::new())
         };
         let (name, compute_zone, node_group) = defaults.effective(endpoint, &context)?;
+        let nvos = endpoint
+            .nvos
+            .as_ref()
+            .map(|nvos| -> Result<NvosTarget, Box<dyn Error>> {
+                if endpoint.kind != TargetKind::NvSwitch {
+                    return Err(format!(
+                        "{identity}: nvos is supported only when kind = \"nvswitch\""
+                    )
+                    .into());
+                }
+                let credentials = credentials.ok_or_else(|| {
+                    format!("{identity}: NVOS endpoints require static credentials")
+                })?;
+                let resolved = credentials
+                    .resolve_profile(&nvos.credentials_profile)
+                    .map_err(|error| format!("{identity}: nvos: {error}"))?;
+                Ok(NvosTarget {
+                    ip: nvos.ip,
+                    port: nvos.port,
+                    credentials_profile: nvos.credentials_profile.clone(),
+                    username: resolved.username,
+                    password: resolved.password,
+                })
+            })
+            .transpose()?;
         let mut labels = defaults.labels.clone();
         labels.extend(endpoint.labels.clone());
         validate_nico_labels(&format!("{context}.labels"), &labels)?;
@@ -581,6 +630,7 @@ fn resolve_endpoints(
             credentials_profile: endpoint.credentials_profile.clone(),
             username,
             password,
+            nvos,
             labels,
         });
     }
@@ -1000,11 +1050,49 @@ mod tests {
         assert_eq!(config.targets[1].name.as_deref(), Some("switch-tray-01"));
         assert_eq!(config.targets[1].mac.to_string(), "02:00:0A:00:00:0B");
         assert_eq!(config.targets[1].username, "switch-admin");
+        let nvos = config.targets[1].nvos.as_ref().expect("NVOS endpoint");
+        assert_eq!(nvos.ip, "192.0.2.21".parse::<IpAddr>().unwrap());
+        assert_eq!(nvos.port, 443);
+        assert_eq!(nvos.credentials_profile, "switch-nvos");
+        assert_eq!(nvos.username, "switch-admin");
+        assert_eq!(nvos.password, "replace-with-switch-nvos-password");
         assert_eq!(config.targets[2].kind, TargetKind::PowerShelf);
         assert_eq!(config.targets[2].name.as_deref(), Some("power-shelf-01"));
         assert_eq!(config.targets[2].mac.to_string(), "02:00:0A:00:00:0C");
         assert_eq!(config.targets[1].password, "replace-with-target-password");
         std::fs::remove_file(credentials).unwrap();
+    }
+
+    #[test]
+    fn nvos_is_optional_and_limited_to_nvswitch_targets() {
+        let valid = parse_test_config(
+            r#"
+            [[targets]]
+            kind = "nvswitch"
+            ip = "192.0.2.11"
+            mac = "02:00:0a:00:00:0b"
+            credentials_profile = "bmc"
+            nvos = { ip = "192.0.2.21", credentials_profile = "bmc" }
+            "#,
+            "test.toml",
+        )
+        .expect("NVSwitch NVOS endpoint");
+        assert!(valid.targets[0].nvos.is_some());
+
+        let error = parse_test_config(
+            r#"
+            [[targets]]
+            kind = "compute"
+            ip = "192.0.2.10"
+            mac = "02:00:0a:00:00:0a"
+            credentials_profile = "bmc"
+            nvos = { ip = "192.0.2.20", credentials_profile = "bmc" }
+            "#,
+            "test.toml",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("only when kind = \"nvswitch\""), "{error}");
     }
 
     #[test]
@@ -1454,6 +1542,7 @@ mod tests {
             port: None,
             mac: "00:11:22:33:44:55".parse().unwrap(),
             credentials_profile: Some("bmc".into()),
+            nvos: None,
             labels: BTreeMap::from([("rack".into(), "rack-1".into())]),
         }
     }

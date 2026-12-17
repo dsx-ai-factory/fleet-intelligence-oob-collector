@@ -45,6 +45,7 @@ data:
     mac = "00:11:22:33:44:56"
     name = "switch-01"
     credentials_profile = "switch"
+    nvos = { ip = "192.0.2.21", port = 443, credentials_profile = "switch-nvos" }
     labels = {  }
 
     [[targets]]

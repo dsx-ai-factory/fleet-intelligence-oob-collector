@@ -11,6 +11,7 @@ members = [
     "crates/bmc-inventory",
     "crates/endpoint-provider",
     "crates/http-proxy",
+    "crates/nvlink-inventory",
 ]
 resolver = "3"
 
@@ -30,6 +31,8 @@ bmc-error = { path = "crates/bmc-error" }
 bmc-inventory = { path = "crates/bmc-inventory" }
 endpoint-provider = { path = "crates/endpoint-provider" }
 http-proxy = { path = "crates/http-proxy" }
+nvlink-inventory = { path = "crates/nvlink-inventory" }
+libnmxc = { git = "https://github.com/NVIDIA/infra-controller.git", rev = "ca4e1ac7b251a1b09abff6b9ae1127c5534b4d79" }
 futures = "0.3"
 http = "1"
 mac_address = "1.2.1"
@@ -57,6 +60,7 @@ serde_json = "1"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["full", "tracing"] }
 toml = "0.8"
+tonic = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
@@ -82,6 +86,7 @@ bmc-attestation.workspace = true
 bmc-dispatch.workspace = true
 bmc-inventory.workspace = true
 futures.workspace = true
+nvlink-inventory.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
