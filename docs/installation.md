@@ -287,7 +287,9 @@ The report shows each step's outcome, elapsed time, and HTTP status when availab
 
 If a `GET` for a `ComponentIntegrity` member fails, the command records the failure and checks the remaining members. `failedMemberReads` counts these failures. Any member read failure sets that BMC's `success` to `false`.
 
-If a signed-measurement request returns HTTP `202` with `taskReferencePresent: false`, the check stops for that GPU and continues with the next one. If a task poll reaches the deadline, the report keeps the poll's method and path and any HTTP status already received.
+After a signed-measurement request returns HTTP `202`, diagnostics polls a usable task URI from the response body. If the body is empty or has no usable URI, diagnostics follows a valid `Location` header. For a task resource it checks `TaskState`. For a task monitor it treats HTTP `202` as pending and a final successful response as complete. After completion, diagnostics reads the measurement action's `/data` endpoint and the certificate chain. If neither reference is usable, the report records `missingTaskReference` and the check moves to the next GPU to avoid reading older measurements from `/data`.
+
+`taskReferencePresent` reports whether the body had a usable task URI, so it can be `false` when diagnostics follows the monitor. `locationPresent` reports whether the `Location` header was present. Scheduled collection follows the body task URI when present and otherwise reads `/data` directly. If a diagnostic task poll reaches the deadline, the report keeps the poll's method and path and any HTTP status already received.
 
 For a Redfish error, check `redfishErrorCode` and `redfishMessageIds` for available registry codes. If `GET /redfish/v1/Chassis/<component-id>/Certificates/CertChain` returns HTTP `403`, check the BMC account's certificate access and any proxy authorization. Fleet Intelligence verification and upload are outside this check. Review the report before sharing it with support.
 

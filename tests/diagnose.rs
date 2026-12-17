@@ -59,6 +59,8 @@ impl ConfigDirectory {
             .env("FLEETINT_SERVICE_KEY", "example-service-key")
             .env("NO_PROXY", "*")
             .env_remove("RUST_LOG")
+            .env_remove("FLEETINT_BMC_HTTP_PROXY")
+            .env_remove("FLEETINT_BMC_HTTPS_PROXY")
             .output()
             .await
             .unwrap()

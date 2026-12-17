@@ -3,19 +3,22 @@
 
 use std::borrow::Cow;
 use std::error::Error;
+use std::future::Future;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bmc_dispatch::{DispatchError, RequestGate};
 use bmc_error::SanitizedUriReference;
+use reqwest::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
 use super::{
     BmcSession, CredentialReloader, Idempotency, MeasurementRequest, NonceData,
-    RedfishAttestationSource, TaskResponse,
+    RedfishAttestationSource, SpdmMeasurementBody, TaskEndpoint, TaskResponse, bmc_url,
+    join_redfish_path,
 };
 
 const MAX_CHECKS: usize = 1024;
@@ -51,6 +54,7 @@ pub(super) enum Stage {
     ComponentMember,
     SignedMeasurementAction,
     Task,
+    TaskMonitor,
     SignedMeasurements,
     CertificateChain,
     GpuContext,
@@ -107,12 +111,11 @@ struct PendingCheck {
 pub(super) struct ResponseCapture(Mutex<ResponseFacts>);
 
 impl ResponseCapture {
-    pub(super) async fn send_json<T: DeserializeOwned>(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<T, reqwest::Error> {
+    pub(super) fn reset(&self) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = ResponseFacts::default();
-        let mut response = request.send().await?;
+    }
+
+    pub(super) async fn record_response(&self, response: &mut reqwest::Response) {
         let status = response.status();
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = ResponseFacts {
             status: Some(status.as_u16()),
@@ -121,14 +124,12 @@ impl ResponseCapture {
         };
         if (status.is_client_error() || status.is_server_error())
             && let Ok((code, message_ids)) =
-                tokio::time::timeout(Duration::from_secs(1), redfish_error_details(&mut response))
-                    .await
+                tokio::time::timeout(Duration::from_secs(1), redfish_error_details(response)).await
         {
             let mut facts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             facts.redfish_error_code = code;
             facts.redfish_message_ids = message_ids;
         }
-        response.error_for_status()?.json::<T>().await
     }
 
     fn take(&self) -> ResponseFacts {
@@ -257,11 +258,11 @@ impl AttestationDiagnostics {
         }
     }
 
-    pub(super) fn note_task_timeout(&mut self, elapsed: Duration) {
+    pub(super) fn note_task_timeout(&mut self, stage: Stage, elapsed: Duration) {
         if self.pending_check.is_some() {
             self.finish_request(Outcome::Timeout);
         } else {
-            self.record_summary(Stage::Task, Outcome::Timeout, Some(elapsed));
+            self.record_summary(stage, Outcome::Timeout, Some(elapsed));
         }
     }
 
@@ -313,13 +314,13 @@ impl AttestationDiagnostics {
         });
     }
 
-    pub(super) fn note_task_reference(&mut self, present: bool) -> bool {
-        let missing = self.awaiting_task_reference && !present;
+    fn note_task_reference(&mut self, body_present: bool, monitor_present: bool) -> bool {
+        let missing = self.awaiting_task_reference && !body_present && !monitor_present;
         if missing {
             self.missing_task_references += 1;
         }
         if let Some(check) = self.last_check() {
-            check.task_reference_present = Some(present);
+            check.task_reference_present = Some(body_present);
             if missing {
                 check.outcome = Outcome::MissingTaskReference;
             }
@@ -369,6 +370,152 @@ impl RedfishAttestationSource {
         }
         diagnostics
     }
+
+    pub(super) async fn diagnose_measurement_action(
+        &self,
+        session: &mut BmcSession<'_>,
+        path: &str,
+        body: &SpdmMeasurementBody,
+    ) -> Result<(), Box<dyn Error>> {
+        let url = join_redfish_path(&session.base_url, path)?;
+        let request = session.describe_request("POST", path, &url);
+        let response = session
+            .request(
+                Stage::SignedMeasurementAction,
+                Idempotency::SendOnce,
+                request,
+                || self.client.post(url.clone()).json(body),
+                read_measurement_action,
+            )
+            .await?;
+        session.require_success_status(response.status)?;
+
+        let target_url = if session.proxy {
+            bmc_url(&session.target.address, self.port).ok()
+        } else {
+            None
+        };
+        let resolve = |reference: &str| resolve_task_url(&url, target_url.as_ref(), reference);
+        let task = response.task_uri.as_deref().and_then(resolve);
+        let monitor = response.location.as_deref().and_then(resolve);
+        if let Some(diagnostics) = &mut session.diagnostics
+            && diagnostics.note_task_reference(task.is_some(), monitor.is_some())
+        {
+            // Older firmware can leave the previous result at /data. Require
+            // task completion before treating the new request as collected.
+            return Err("SPDM measurement action accepted without a usable task URI".into());
+        }
+
+        if let Some(task) = &task {
+            session.log_task_wait(self.task_timeout);
+            self.wait_for_task_at(session, task.path(), TaskEndpoint::Resource(task))
+                .await?;
+        } else if let Some(monitor) = &monitor {
+            session.log_task_wait(self.task_timeout);
+            let endpoint = if is_task_resource(monitor) {
+                TaskEndpoint::Resource(monitor)
+            } else {
+                TaskEndpoint::Monitor(monitor)
+            };
+            self.wait_for_task_at(session, monitor.path(), endpoint)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn poll_task_monitor(
+        &self,
+        session: &mut BmcSession<'_>,
+        url: &Url,
+    ) -> Result<bool, Box<dyn Error>> {
+        let request = session.describe_request("GET", url.path(), url);
+        let status = session
+            .request(
+                Stage::TaskMonitor,
+                Idempotency::Retry,
+                request,
+                || self.client.get(url.clone()),
+                |response| async { Ok(response.error_for_status()?.status()) },
+            )
+            .await?;
+        session.require_success_status(status)?;
+        // The task monitor returns the final operation response, which can
+        // have an empty body instead of a Task resource.
+        Ok(status != StatusCode::ACCEPTED)
+    }
+}
+
+struct MeasurementActionResponse {
+    status: StatusCode,
+    task_uri: Option<String>,
+    location: Option<String>,
+}
+
+async fn read_measurement_action(
+    response: reqwest::Response,
+) -> Result<MeasurementActionResponse, reqwest::Error> {
+    let response = response.error_for_status()?;
+    let status = response.status();
+    let (task_uri, location) = if status == StatusCode::ACCEPTED {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let task_uri = match response.json::<TaskResponse>().await {
+            Ok(task) => task.odata_id,
+            // Redfish allows a 202 without a Task resource in its body.
+            Err(error) if error.is_decode() => None,
+            Err(error) => return Err(error),
+        };
+        (task_uri, location)
+    } else if status.is_success() {
+        (response.json::<TaskResponse>().await?.odata_id, None)
+    } else {
+        (None, None)
+    };
+    Ok(MeasurementActionResponse {
+        status,
+        task_uri,
+        location,
+    })
+}
+
+fn is_task_resource(url: &Url) -> bool {
+    url.path()
+        .trim_end_matches('/')
+        .strip_prefix("/redfish/v1/TaskService/Tasks/")
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn resolve_task_url(request_url: &Url, target_url: Option<&Url>, reference: &str) -> Option<Url> {
+    if reference.is_empty()
+        || reference.starts_with("//")
+        || reference.contains('\\')
+        || reference
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return None;
+    }
+    let resolved = request_url.join(reference).ok()?;
+    if !resolved.username().is_empty()
+        || resolved.password().is_some()
+        || resolved.fragment().is_some()
+        || resolved.path() == "/"
+        || resolved.path().starts_with("//")
+        || &resolved == request_url
+        || (resolved.origin() != request_url.origin()
+            && !target_url.is_some_and(|target| target.origin() == resolved.origin()))
+    {
+        return None;
+    }
+    // Route even an absolute URI for the configured BMC through the
+    // original transport, including a configured BMC proxy.
+    let mut routed = request_url.clone();
+    routed.set_path(resolved.path());
+    routed.set_query(resolved.query());
+    Some(routed)
 }
 
 impl BmcSession<'_> {
@@ -463,11 +610,44 @@ impl BmcSession<'_> {
         request_facts: Option<RequestFacts>,
         request: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<T, Box<dyn Error>> {
+        self.request(
+            stage,
+            idempotency,
+            request_facts,
+            request,
+            |response| async { response.error_for_status()?.json::<T>().await },
+        )
+        .await
+    }
+
+    fn require_success_status(&mut self, status: StatusCode) -> Result<(), Box<dyn Error>> {
+        if status.is_success() {
+            return Ok(());
+        }
+        if let Some(check) = self.last_check() {
+            check.outcome = Outcome::HttpError;
+        }
+        Err(format!("unexpected HTTP status {status} for SPDM measurement task").into())
+    }
+
+    async fn request<T, F>(
+        &mut self,
+        stage: Stage,
+        idempotency: Idempotency,
+        request_facts: Option<RequestFacts>,
+        request: impl Fn() -> reqwest::RequestBuilder,
+        decode: impl Fn(reqwest::Response) -> F,
+    ) -> Result<T, Box<dyn Error>>
+    where
+        F: Future<Output = Result<T, reqwest::Error>>,
+    {
         let Some(diagnostics) = &mut self.diagnostics else {
-            return self.send_json(idempotency, request, None).await;
+            return self.send_request(idempotency, request, None, decode).await;
         };
         let capture = diagnostics.start_request(stage, request_facts);
-        let result = self.send_json(idempotency, request, Some(&capture)).await;
+        let result = self
+            .send_request(idempotency, request, Some(&capture), decode)
+            .await;
         if let Some(diagnostics) = &mut self.diagnostics {
             let outcome = match &result {
                 Ok(_) => Outcome::Ok,
@@ -618,7 +798,40 @@ pub fn write_diagnostics_report(
 mod tests {
     use serde_json::json;
 
-    use super::{MAX_REDFISH_MESSAGE_IDS, parse_redfish_error_details};
+    use super::{
+        MAX_REDFISH_MESSAGE_IDS, is_task_resource, parse_redfish_error_details, resolve_task_url,
+    };
+    use url::Url;
+
+    #[test]
+    fn task_references_stay_on_the_configured_transport() {
+        let request =
+            Url::parse("https://proxy.example/redfish/v1/ComponentIntegrity/GPU/Actions/Measure")
+                .unwrap();
+        let bmc = Url::parse("https://bmc.example").unwrap();
+        let monitor =
+            "https://bmc.example/redfish/v1/TaskService/Tasks/8/Monitor?token=opaque%2Fvalue";
+        let url = resolve_task_url(&request, Some(&bmc), monitor).unwrap();
+        assert_eq!(url.origin(), request.origin());
+        assert_eq!(url.path(), "/redfish/v1/TaskService/Tasks/8/Monitor");
+        assert_eq!(url.query(), Some("token=opaque%2Fvalue"));
+        assert!(!is_task_resource(&url));
+        let task = request.join("/redfish/v1/TaskService/Tasks/8").unwrap();
+        assert!(is_task_resource(&task));
+        for reference in [
+            "",
+            "//proxy.example/monitor",
+            "https://elsewhere.example/monitor",
+            "http://bmc.example/monitor",
+            "https://user:secret@bmc.example/monitor",
+            "/monitor#secret",
+        ] {
+            assert!(
+                resolve_task_url(&request, Some(&bmc), reference).is_none(),
+                "{reference}"
+            );
+        }
+    }
 
     #[test]
     fn extended_error_ids_are_validated_deduplicated_and_bounded() {

@@ -15,6 +15,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::error::Error;
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -138,13 +139,32 @@ enum Idempotency {
     SendOnce,
 }
 
+#[derive(Clone, Copy)]
+enum TaskEndpoint<'a> {
+    Resource(&'a Url),
+    Monitor(&'a Url),
+}
+
+impl TaskEndpoint<'_> {
+    fn stage(self) -> Stage {
+        match self {
+            Self::Resource(_) => Stage::Task,
+            Self::Monitor(_) => Stage::TaskMonitor,
+        }
+    }
+}
+
 impl BmcSession<'_> {
-    async fn send_json<T: serde::de::DeserializeOwned>(
+    async fn send_request<T, F>(
         &mut self,
         idempotency: Idempotency,
         request: impl Fn() -> reqwest::RequestBuilder,
         response_capture: Option<&ResponseCapture>,
-    ) -> Result<T, Box<dyn Error>> {
+        decode: impl Fn(reqwest::Response) -> F,
+    ) -> Result<T, Box<dyn Error>>
+    where
+        F: Future<Output = Result<T, reqwest::Error>>,
+    {
         loop {
             let credentials = if self.proxy {
                 bmc_dispatch::BmcCredentials::Anonymous
@@ -166,10 +186,14 @@ impl BmcSession<'_> {
                         request().basic_auth(&self.target.username, Some(&self.target.password))
                     }
                 };
-                match response_capture {
-                    Some(capture) => capture.send_json(request).await,
-                    None => request.send().await?.error_for_status()?.json::<T>().await,
+                if let Some(capture) = response_capture {
+                    capture.reset();
                 }
+                let mut response = request.send().await?;
+                if let Some(capture) = response_capture {
+                    capture.record_response(&mut response).await;
+                }
+                decode(response).await
             };
             let classify = |error: &reqwest::Error| classify_error(error, self.proxy);
             let result = match idempotency {
@@ -343,6 +367,7 @@ impl RedfishAttestationSource {
         if components.is_empty() {
             if let Some(diagnostics) = &mut session.diagnostics
                 && diagnostics.failed_member_reads == 0
+                && diagnostics.missing_actions == 0
             {
                 diagnostics.set_component(None);
                 diagnostics.record_summary(
@@ -443,29 +468,26 @@ impl RedfishAttestationSource {
         nonce: &NonceData,
         request: &MeasurementRequest,
     ) -> Result<AttestationEvidenceData, Box<dyn Error>> {
-        let task = self
-            .post_json::<SpdmMeasurementBody, TaskResponse>(
-                session,
-                &component.action_target,
-                &SpdmMeasurementBody {
-                    slot_id: DEFAULT_SPDM_SLOT_ID,
-                    measurement_indices: request.measurement_indices.clone(),
-                    nonce: nonce.nonce.clone(),
-                },
-            )
-            .await?;
-        if let Some(diagnostics) = &mut session.diagnostics
-            && diagnostics.note_task_reference(
-                task.odata_id
-                    .as_deref()
-                    .is_some_and(|path| !path.trim().is_empty()),
-            )
-        {
-            return Err("SPDM measurement action accepted without a task URI".into());
-        }
-        if let Some(task_path) = task.odata_id.as_deref() {
-            session.log_task_wait(self.task_timeout);
-            self.wait_for_task(session, task_path).await?;
+        let body = SpdmMeasurementBody {
+            slot_id: DEFAULT_SPDM_SLOT_ID,
+            measurement_indices: request.measurement_indices.clone(),
+            nonce: nonce.nonce.clone(),
+        };
+        if session.diagnostics.is_some() {
+            self.diagnose_measurement_action(session, &component.action_target, &body)
+                .await?;
+        } else {
+            let task = self
+                .post_json::<SpdmMeasurementBody, TaskResponse>(
+                    session,
+                    &component.action_target,
+                    &body,
+                )
+                .await?;
+            // Scheduled collection currently polls only the body task URI.
+            if let Some(task_path) = task.odata_id.as_deref() {
+                self.wait_for_task(session, task_path).await?;
+            }
         }
 
         let data_path = format!("{}/data", component.action_target.trim_end_matches('/'));
@@ -539,35 +561,30 @@ impl RedfishAttestationSource {
         session: &mut BmcSession<'_>,
         task_path: &str,
     ) -> Result<(), Box<dyn Error>> {
+        let url = join_redfish_path(&session.base_url, task_path)?;
+        self.wait_for_task_at(session, task_path, TaskEndpoint::Resource(&url))
+            .await
+    }
+
+    async fn wait_for_task_at(
+        &self,
+        session: &mut BmcSession<'_>,
+        task_path: &str,
+        endpoint: TaskEndpoint<'_>,
+    ) -> Result<(), Box<dyn Error>> {
         let started = Instant::now();
         let deadline = started + self.task_timeout;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            let Ok(task) = timeout(
+            let Ok(completed) = timeout(
                 remaining,
-                self.get_json::<TaskResponse>(session, Stage::Task, task_path),
+                self.poll_measurement_task(session, task_path, endpoint),
             )
             .await
             else {
                 break;
             };
-            let task = task?;
-            if let Some(diagnostics) = &mut session.diagnostics {
-                diagnostics.note_task_state(&task);
-            }
-            if let Some(state) = task.task_state.as_deref() {
-                if is_success_task_state(state) {
-                    return Ok(());
-                }
-                if is_failed_task_state(state) {
-                    if let Some(check) = session.last_check() {
-                        check.outcome = Outcome::TaskFailed;
-                    }
-                    return Err(format!(
-                        "SPDM task {task_path} ended with state {state} and status {:?}",
-                        task.task_status
-                    )
-                    .into());
-                }
+            if completed? {
+                return Ok(());
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
@@ -575,9 +592,43 @@ impl RedfishAttestationSource {
             sleep(self.task_poll_interval.min(remaining)).await;
         }
         if let Some(diagnostics) = &mut session.diagnostics {
-            diagnostics.note_task_timeout(started.elapsed());
+            diagnostics.note_task_timeout(endpoint.stage(), started.elapsed());
         }
         Err(format!("SPDM task {task_path} timed out").into())
+    }
+
+    async fn poll_measurement_task(
+        &self,
+        session: &mut BmcSession<'_>,
+        task_path: &str,
+        endpoint: TaskEndpoint<'_>,
+    ) -> Result<bool, Box<dyn Error>> {
+        let url = match endpoint {
+            TaskEndpoint::Resource(url) => url,
+            TaskEndpoint::Monitor(url) => return self.poll_task_monitor(session, url).await,
+        };
+        let task = self
+            .get_url_json::<TaskResponse>(session, Stage::Task, task_path, url)
+            .await?;
+        if let Some(diagnostics) = &mut session.diagnostics {
+            diagnostics.note_task_state(&task);
+        }
+        if let Some(state) = task.task_state.as_deref() {
+            if is_success_task_state(state) {
+                return Ok(true);
+            }
+            if is_failed_task_state(state) {
+                if let Some(check) = session.last_check() {
+                    check.outcome = Outcome::TaskFailed;
+                }
+                return Err(format!(
+                    "SPDM task {task_path} ended with state {state} and status {:?}",
+                    task.task_status
+                )
+                .into());
+            }
+        }
+        Ok(false)
     }
 
     async fn gpu_context(&self, session: &mut BmcSession<'_>, component_id: &str) -> GpuContext {
@@ -610,7 +661,17 @@ impl RedfishAttestationSource {
         path: &str,
     ) -> Result<T, Box<dyn Error>> {
         let url = join_redfish_path(&session.base_url, path)?;
-        let request = session.describe_request("GET", path, &url);
+        self.get_url_json(session, stage, path, &url).await
+    }
+
+    async fn get_url_json<T: serde::de::DeserializeOwned>(
+        &self,
+        session: &mut BmcSession<'_>,
+        stage: Stage,
+        path: &str,
+        url: &Url,
+    ) -> Result<T, Box<dyn Error>> {
+        let request = session.describe_request("GET", path, url);
         session
             .request_json(stage, Idempotency::Retry, request, || {
                 self.client.get(url.clone())
@@ -1057,6 +1118,8 @@ mod tests {
         use serde_json::json;
         use tokio::io::AsyncWriteExt;
 
+        const MONITOR_PATH: &str = "/redfish/v1/TaskService/Tasks/2/Monitor";
+        const MONITOR_TOKEN: &str = "fixture-private-monitor-token";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1067,7 +1130,11 @@ mod tests {
                 "GPU_IRoT_3",
                 "GPU_IRoT_4",
                 "GPU_IRoT_5",
+                "GPU_IRoT_6",
+                "GPU_IRoT_7",
             ];
+            let monitor_uri = format!("{MONITOR_PATH}?token={MONITOR_TOKEN}");
+            let mut monitor_polls = 0;
             while let Ok((mut socket, _)) = listener.accept().await {
                 // The task deadline can cancel a poll before the request arrives.
                 let Some(request) = read_request_or_eof(&mut socket).await else {
@@ -1076,7 +1143,7 @@ mod tests {
                 let mut words = request.split_whitespace();
                 let method = words.next().unwrap();
                 let path = words.next().unwrap();
-                let mut location = "";
+                let mut location = None;
                 let (status, body) = match path {
                     "/redfish/v1/ComponentIntegrity" => {
                         let members: Vec<_> = gpu_ids.iter().map(|id| {
@@ -1089,6 +1156,12 @@ mod tests {
                     }
                     "/redfish/v1/TaskService/Tasks/3" => {
                         (200, json!({"TaskState": "Running", "TaskStatus": "OK"}))
+                    }
+                    path if path == monitor_uri => {
+                        assert_eq!(method, "GET");
+                        monitor_polls += 1;
+                        assert!(monitor_polls <= 2);
+                        (if monitor_polls == 1 { 202 } else { 204 }, json!(null))
                     }
                     "/redfish/v1/Chassis/GPU_IRoT_1/Certificates/CertChain" => (
                         403,
@@ -1107,17 +1180,31 @@ mod tests {
                     ),
                     _ if path.starts_with("/redfish/v1/Chassis/") => (200, json!({})),
                     _ if path.ends_with("/data") && path.contains("GPU_IRoT_5") => (200, json!({})),
-                    _ if path.ends_with("/data") => (
-                        200,
-                        json!({"SignedMeasurements": "fixture-signed-measurements"}),
-                    ),
+                    _ if path.ends_with("/data") => {
+                        if path.contains("GPU_IRoT_2") {
+                            assert_eq!(monitor_polls, 2, "read evidence before task completion");
+                        }
+                        (
+                            200,
+                            json!({"SignedMeasurements": "fixture-signed-measurements"}),
+                        )
+                    }
                     _ if method == "POST" => {
                         assert!(request.contains(r#""Nonce":"fixture-local-nonce""#));
                         if path.contains("GPU_IRoT_2") {
-                            location = "Location: /redfish/v1/TaskService/Tasks/2/Monitor\r\n";
-                            (202, json!({}))
+                            location = Some(monitor_uri.clone());
+                            (202, json!(null))
                         } else if path.contains("GPU_IRoT_5") {
                             (200, json!({}))
+                        } else if path.contains("GPU_IRoT_6") {
+                            location = Some(format!(
+                                "http://localhost:{}/redfish/v1/TaskService/Tasks/6/Monitor",
+                                address.port()
+                            ));
+                            (202, json!({}))
+                        } else if path.contains("GPU_IRoT_7") {
+                            location = Some("/redfish/v1/TaskService/Tasks/7/Monitor".into());
+                            (307, json!({}))
                         } else {
                             let task = if path.contains("GPU_IRoT_3") { 3 } else { 1 };
                             (
@@ -1146,7 +1233,14 @@ mod tests {
                         }
                     }
                 };
-                let body = body.to_string();
+                let body = if body.is_null() {
+                    String::new()
+                } else {
+                    body.to_string()
+                };
+                let location = location
+                    .map(|uri| format!("Location: {uri}\r\n"))
+                    .unwrap_or_default();
                 let response = format!(
                     "HTTP/1.1 {status} Fixture\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1177,7 +1271,11 @@ mod tests {
             Duration::from_millis(20),
         )
         .unwrap();
-        source.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        source.client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         source.proxy_url = Some(format!("http://{address}").parse().unwrap());
         let target = crate::config::Target {
             name: mac.into(),
@@ -1205,7 +1303,7 @@ mod tests {
             scheduled
                 .evidences
                 .iter()
-                .any(|item| item.component_id == "GPU_IRoT_2")
+                .any(|item| item.component_id == "GPU_IRoT_6")
         );
         let report = source
             .diagnose(&target, &nonce, &request, gate, &reload)
@@ -1223,6 +1321,8 @@ mod tests {
             "fixture-certificate-value",
             "fixture-private-error-body",
             "fixture-private-message-arg",
+            MONITOR_TOKEN,
+            "localhost",
             "192.0.2.1",
         ] {
             assert!(!output.contains(absent), "{output}");
@@ -1231,8 +1331,8 @@ mod tests {
         let bmc = &json["bmcs"][0];
         assert_eq!(bmc["bmcMac"], mac);
         assert_eq!(bmc["success"], false);
-        assert_eq!(bmc["collectedComponents"], 1);
-        assert_eq!(bmc["failedComponents"], 4);
+        assert_eq!(bmc["collectedComponents"], 2);
+        assert_eq!(bmc["failedComponents"], 5);
         assert_eq!(bmc["missingActions"], 1);
         assert_eq!(bmc["missingTaskReferences"], 1);
         let checks = bmc["checks"].as_array().unwrap();
@@ -1266,11 +1366,7 @@ mod tests {
             denied["path"],
             "/redfish/v1/Chassis/GPU_IRoT_1/Certificates/CertChain"
         );
-        let header_only = check(
-            "GPU_IRoT_2",
-            "signedMeasurementAction",
-            "missingTaskReference",
-        );
+        let header_only = check("GPU_IRoT_2", "signedMeasurementAction", "ok");
         assert_eq!(header_only["httpStatus"], 202);
         assert_eq!(header_only["method"], "POST");
         assert_eq!(
@@ -1279,10 +1375,38 @@ mod tests {
         );
         assert_eq!(header_only["locationPresent"], true);
         assert_eq!(header_only["taskReferencePresent"], false);
+        let monitor_checks: Vec<_> = checks
+            .iter()
+            .filter(|check| check["componentId"] == "GPU_IRoT_2" && check["stage"] == "taskMonitor")
+            .collect();
+        assert_eq!(monitor_checks.len(), 2);
+        for (monitor, status) in monitor_checks.into_iter().zip([202, 204]) {
+            assert_eq!(monitor["httpStatus"], status);
+            assert_eq!(monitor["method"], "GET");
+            assert_eq!(monitor["path"], MONITOR_PATH);
+            assert_eq!(monitor["outcome"], "ok");
+        }
+        assert_eq!(
+            check("GPU_IRoT_2", "signedMeasurements", "ok")["httpStatus"],
+            200
+        );
+        let unusable_reference = check(
+            "GPU_IRoT_6",
+            "signedMeasurementAction",
+            "missingTaskReference",
+        );
+        assert_eq!(unusable_reference["httpStatus"], 202);
+        assert_eq!(unusable_reference["locationPresent"], true);
+        assert_eq!(unusable_reference["taskReferencePresent"], false);
+        assert_eq!(
+            check("GPU_IRoT_7", "signedMeasurementAction", "httpError")["httpStatus"],
+            307
+        );
         assert!(
             checks.iter().all(|check| {
-                check["componentId"] != "GPU_IRoT_2"
-                    || (check["stage"] != "signedMeasurements"
+                (check["componentId"] != "GPU_IRoT_6" && check["componentId"] != "GPU_IRoT_7")
+                    || (check["stage"] != "taskMonitor"
+                        && check["stage"] != "signedMeasurements"
                         && check["stage"] != "certificateChain")
             }),
             "{output}"
