@@ -99,6 +99,7 @@ mod tests {
             schema_version: BATCH_SCHEMA_VERSION,
             collector: CollectorIdentity { version: "fixture" },
             data: Vec::new(),
+            unmatched_targets: Vec::new(),
         }
     }
 

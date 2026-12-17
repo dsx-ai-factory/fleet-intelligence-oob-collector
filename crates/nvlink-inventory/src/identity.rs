@@ -9,7 +9,7 @@ use bmc_inventory::models::NodeInventory;
 use crate::models::{
     ComponentKey, ComponentType, ComputeNode, DeviceIdentityMatch, FabricLocation, Membership,
     MembershipEvidence, MembershipState, PhysicalComputeNode, PhysicalEvidence, PhysicalGpu,
-    PhysicalSwitchNode, SwitchNode,
+    PhysicalSwitchNode, SwitchNode, UnmatchedTarget,
 };
 
 type ParentLocation = (Option<String>, Option<u64>, Option<u64>, Option<u64>);
@@ -131,85 +131,161 @@ pub fn build_physical_evidence(inventories: &[NodeInventory]) -> PhysicalEvidenc
 pub fn resolve_compute_memberships(
     domain_uuid: &str,
     physical_nodes: &[PhysicalComputeNode],
-    nmx_nodes: &[ComputeNode],
-) -> Vec<Membership> {
-    physical_nodes
-        .iter()
-        .filter_map(|physical| {
-            let candidates = nmx_nodes
-                .iter()
-                .filter(|node| {
-                    !physical.gpu_uids.is_empty()
-                        && uid_set(&node.gpu_uids)
-                            .is_some_and(|uids| !uids.is_empty() && uids == physical.gpu_uids)
-                        && compute_locations_compatible(physical, &node.location)
-                })
-                .collect::<Vec<_>>();
-            let has_overlap = nmx_nodes.iter().any(|node| {
-                uid_set(&node.gpu_uids).is_some_and(|uids| !uids.is_disjoint(&physical.gpu_uids))
-            });
-            membership_from_candidates(
-                ComponentType::ComputeNode,
-                &physical.bmc_mac,
-                domain_uuid,
-                &physical.observed_at,
-                &physical.gpu_uids,
-                &physical.gpus,
-                &candidates,
-                has_overlap,
-                physical.identity_error.is_some() || physical.gpu_uids.is_empty(),
-            )
-        })
-        .collect()
+    nmx_nodes: &mut [ComputeNode],
+) -> Vec<UnmatchedTarget> {
+    let mut unmatched = Vec::new();
+    for physical in physical_nodes {
+        let exact = nmx_nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                (!physical.gpu_uids.is_empty()
+                    && uid_set(&node.gpu_uids)
+                        .is_some_and(|uids| !uids.is_empty() && uids == physical.gpu_uids)
+                    && compute_locations_compatible(physical, &node.location))
+                .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let overlaps = nmx_nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                uid_set(&node.gpu_uids)
+                    .is_some_and(|uids| !uids.is_disjoint(&physical.gpu_uids))
+                    .then_some(index)
+            })
+            .collect::<Vec<_>>();
+
+        let (indices, state, reason) = match exact.as_slice() {
+            [_] => (
+                exact,
+                MembershipState::Verified,
+                "exact_gpu_identity_set_match",
+            ),
+            [] if physical.identity_error.is_some() || physical.gpu_uids.is_empty() => {
+                unmatched.push(unmatched_compute_target(
+                    physical,
+                    MembershipState::Unavailable,
+                    "invalid_redfish_gpu_identity",
+                ));
+                continue;
+            }
+            [] if overlaps.is_empty() => {
+                unmatched.push(unmatched_compute_target(
+                    physical,
+                    MembershipState::Unmatched,
+                    "no_nmx_gpu_identity_overlap",
+                ));
+                continue;
+            }
+            [] => (
+                overlaps,
+                MembershipState::Unresolved,
+                "incomplete_or_location_mismatched_gpu_identity_set",
+            ),
+            _ => (
+                exact,
+                MembershipState::Conflicting,
+                "multiple_nmx_compute_nodes_match",
+            ),
+        };
+        for index in indices {
+            let membership =
+                compute_membership(physical, &nmx_nodes[index], domain_uuid, state, reason);
+            nmx_nodes[index].memberships.push(membership);
+        }
+    }
+    unmatched
 }
 
-#[allow(clippy::too_many_arguments)]
-fn membership_from_candidates(
-    component_type: ComponentType,
-    bmc_mac: &str,
+pub fn resolve_switch_memberships(
     domain_uuid: &str,
     observed_at: &str,
-    physical_uids: &BTreeSet<u64>,
-    physical_gpus: &[PhysicalGpu],
-    candidates: &[&ComputeNode],
-    has_overlap: bool,
-    identity_invalid: bool,
-) -> Option<Membership> {
-    if candidates.is_empty() && !has_overlap && !identity_invalid {
-        return None;
+    physical_nodes: &[PhysicalSwitchNode],
+    nmx_nodes: &mut [SwitchNode],
+) -> Vec<UnmatchedTarget> {
+    let mut unmatched = Vec::new();
+    for physical in physical_nodes {
+        let exact = nmx_nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                (!physical.asic_uids.is_empty()
+                    && uid_set(&node.switch_uids).is_some_and(|uids| uids == physical.asic_uids)
+                    && locations_compatible(physical.location.as_ref(), &node.location))
+                .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let overlaps = nmx_nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                uid_set(&node.switch_uids)
+                    .is_some_and(|uids| !uids.is_disjoint(&physical.asic_uids))
+                    .then_some(index)
+            })
+            .collect::<Vec<_>>();
+
+        let (indices, state, reason) = match exact.as_slice() {
+            [_] => (
+                exact,
+                MembershipState::Verified,
+                "exact_asic_identity_set_match",
+            ),
+            [] if physical.asic_uids.is_empty() => {
+                unmatched.push(unmatched_switch_target(
+                    physical,
+                    observed_at,
+                    MembershipState::Unavailable,
+                    "invalid_nvue_asic_identity",
+                ));
+                continue;
+            }
+            [] if overlaps.is_empty() => {
+                unmatched.push(unmatched_switch_target(
+                    physical,
+                    observed_at,
+                    MembershipState::Unmatched,
+                    "no_nmx_asic_identity_overlap",
+                ));
+                continue;
+            }
+            [] => (
+                overlaps,
+                MembershipState::Unresolved,
+                "incomplete_or_location_mismatched_asic_identity_set",
+            ),
+            _ => (
+                exact,
+                MembershipState::Conflicting,
+                "multiple_nmx_switch_nodes_match",
+            ),
+        };
+        for index in indices {
+            let membership = switch_membership(
+                physical,
+                &nmx_nodes[index],
+                domain_uuid,
+                observed_at,
+                state,
+                reason,
+            );
+            nmx_nodes[index].memberships.push(membership);
+        }
     }
-    let (state, reason_code, domain_uuid, location, nmx_uids) = match candidates {
-        [node] => (
-            MembershipState::Verified,
-            "exact_gpu_identity_set_match",
-            Some(domain_uuid.to_string()),
-            Some(node.location.clone()),
-            node.gpu_uids.clone(),
-        ),
-        [] if identity_invalid => (
-            MembershipState::Unavailable,
-            "invalid_redfish_gpu_identity",
-            None,
-            None,
-            Vec::new(),
-        ),
-        [] => (
-            MembershipState::Unresolved,
-            "incomplete_gpu_identity_set_match",
-            None,
-            None,
-            Vec::new(),
-        ),
-        _ => (
-            MembershipState::Conflicting,
-            "multiple_nmx_compute_nodes_match",
-            None,
-            None,
-            Vec::new(),
-        ),
-    };
+    unmatched
+}
+
+fn compute_membership(
+    physical: &PhysicalComputeNode,
+    node: &ComputeNode,
+    domain_uuid: &str,
+    state: MembershipState,
+    reason_code: &str,
+) -> Membership {
     let matches = if state == MembershipState::Verified {
-        physical_gpus
+        physical
+            .gpus
             .iter()
             .map(|gpu| DeviceIdentityMatch {
                 physical_uid: format_uid(gpu.uid),
@@ -221,104 +297,158 @@ fn membership_from_candidates(
     } else {
         Vec::new()
     };
-    Some(Membership {
-        component_type,
-        component_key: ComponentKey {
-            bmc_mac: bmc_mac.to_string(),
-        },
+    membership(
+        &physical.bmc_mac,
+        &physical.observed_at,
+        &physical.gpu_uids,
+        Some(node),
         domain_uuid,
+        state,
+        reason_code,
+        matches,
+    )
+}
+
+fn switch_membership(
+    physical: &PhysicalSwitchNode,
+    node: &SwitchNode,
+    domain_uuid: &str,
+    observed_at: &str,
+    state: MembershipState,
+    reason_code: &str,
+) -> Membership {
+    let matches = if state == MembershipState::Verified {
+        physical
+            .asic_uids
+            .iter()
+            .map(|uid| DeviceIdentityMatch {
+                physical_uid: format_uid(*uid),
+                nmx_uid: format_uid(*uid),
+                match_rule: "normalized_nvue_asic_guid_equals_nmx_switch_uid".to_string(),
+                canonical_component_uuid: None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Membership {
+        component_key: ComponentKey {
+            bmc_mac: physical.bmc_mac.clone(),
+        },
+        domain_uuid: (state == MembershipState::Verified).then(|| domain_uuid.to_string()),
         state,
         reason_code: reason_code.to_string(),
         observed_at: observed_at.to_string(),
         evidence: MembershipEvidence {
-            fabric_location: location,
-            expected_device_count: physical_uids.len(),
-            physical_uids: physical_uids.iter().copied().map(format_uid).collect(),
-            nmx_uids,
+            fabric_location: Some(node.location.clone()),
+            expected_device_count: physical.asic_uids.len(),
+            physical_uids: physical.asic_uids.iter().copied().map(format_uid).collect(),
+            nmx_uids: node.switch_uids.clone(),
             matches,
         },
-    })
+    }
 }
 
-pub fn resolve_switch_memberships(
-    domain_uuid: &str,
+#[allow(clippy::too_many_arguments)]
+fn membership(
+    bmc_mac: &str,
     observed_at: &str,
-    physical_nodes: &[PhysicalSwitchNode],
-    nmx_nodes: &[SwitchNode],
-) -> Vec<Membership> {
-    physical_nodes
-        .iter()
-        .filter_map(|physical| {
-            let candidates = nmx_nodes
-                .iter()
-                .filter(|node| {
-                    uid_set(&node.switch_uids).is_some_and(|uids| uids == physical.asic_uids)
-                        && locations_compatible(physical.location.as_ref(), &node.location)
-                })
-                .collect::<Vec<_>>();
-            let has_overlap = nmx_nodes.iter().any(|node| {
-                uid_set(&node.switch_uids)
-                    .is_some_and(|uids| !uids.is_disjoint(&physical.asic_uids))
-            });
-            if candidates.is_empty() && !has_overlap {
-                return None;
-            }
-            let (state, reason, resolved_domain, location, nmx_uids) = match candidates.as_slice() {
-                [node] => (
-                    MembershipState::Verified,
-                    "exact_asic_identity_set_match",
-                    Some(domain_uuid.to_string()),
-                    Some(node.location.clone()),
-                    node.switch_uids.clone(),
-                ),
-                [] => (
-                    MembershipState::Unresolved,
-                    "incomplete_or_location_mismatched_asic_identity_set",
-                    None,
-                    physical.location.clone(),
-                    Vec::new(),
-                ),
-                _ => (
-                    MembershipState::Conflicting,
-                    "multiple_nmx_switch_nodes_match",
-                    None,
-                    physical.location.clone(),
-                    Vec::new(),
-                ),
-            };
-            let matches = if state == MembershipState::Verified {
-                physical
-                    .asic_uids
-                    .iter()
-                    .map(|uid| DeviceIdentityMatch {
-                        physical_uid: format_uid(*uid),
-                        nmx_uid: format_uid(*uid),
-                        match_rule: "normalized_nvue_asic_guid_equals_nmx_switch_uid".to_string(),
-                        canonical_component_uuid: None,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            Some(Membership {
-                component_type: ComponentType::NvlinkSwitch,
-                component_key: ComponentKey {
-                    bmc_mac: physical.bmc_mac.clone(),
-                },
-                domain_uuid: resolved_domain,
-                state,
-                reason_code: reason.to_string(),
-                observed_at: observed_at.to_string(),
-                evidence: MembershipEvidence {
-                    fabric_location: location,
-                    expected_device_count: physical.asic_uids.len(),
-                    physical_uids: physical.asic_uids.iter().copied().map(format_uid).collect(),
-                    nmx_uids,
-                    matches,
-                },
-            })
-        })
-        .collect()
+    physical_uids: &BTreeSet<u64>,
+    node: Option<&ComputeNode>,
+    domain_uuid: &str,
+    state: MembershipState,
+    reason_code: &str,
+    matches: Vec<DeviceIdentityMatch>,
+) -> Membership {
+    Membership {
+        component_key: ComponentKey {
+            bmc_mac: bmc_mac.to_string(),
+        },
+        domain_uuid: (state == MembershipState::Verified).then(|| domain_uuid.to_string()),
+        state,
+        reason_code: reason_code.to_string(),
+        observed_at: observed_at.to_string(),
+        evidence: MembershipEvidence {
+            fabric_location: node.map(|node| node.location.clone()),
+            expected_device_count: physical_uids.len(),
+            physical_uids: physical_uids.iter().copied().map(format_uid).collect(),
+            nmx_uids: node.map(|node| node.gpu_uids.clone()).unwrap_or_default(),
+            matches,
+        },
+    }
+}
+
+fn unmatched_compute_target(
+    physical: &PhysicalComputeNode,
+    state: MembershipState,
+    reason_code: &str,
+) -> UnmatchedTarget {
+    UnmatchedTarget {
+        component_type: ComponentType::ComputeNode,
+        membership: membership(
+            &physical.bmc_mac,
+            &physical.observed_at,
+            &physical.gpu_uids,
+            None,
+            "",
+            state,
+            reason_code,
+            Vec::new(),
+        ),
+    }
+}
+
+fn unmatched_switch_target(
+    physical: &PhysicalSwitchNode,
+    observed_at: &str,
+    state: MembershipState,
+    reason_code: &str,
+) -> UnmatchedTarget {
+    UnmatchedTarget {
+        component_type: ComponentType::NvlinkSwitch,
+        membership: Membership {
+            component_key: ComponentKey {
+                bmc_mac: physical.bmc_mac.clone(),
+            },
+            domain_uuid: None,
+            state,
+            reason_code: reason_code.to_string(),
+            observed_at: observed_at.to_string(),
+            evidence: MembershipEvidence {
+                fabric_location: physical.location.clone(),
+                expected_device_count: physical.asic_uids.len(),
+                physical_uids: physical.asic_uids.iter().copied().map(format_uid).collect(),
+                nmx_uids: Vec::new(),
+                matches: Vec::new(),
+            },
+        },
+    }
+}
+
+pub fn unavailable_switch_target(
+    bmc_mac: &str,
+    observed_at: &str,
+    reason_code: &str,
+) -> UnmatchedTarget {
+    UnmatchedTarget {
+        component_type: ComponentType::NvlinkSwitch,
+        membership: Membership {
+            component_key: ComponentKey {
+                bmc_mac: bmc_mac.to_string(),
+            },
+            domain_uuid: None,
+            state: MembershipState::Unavailable,
+            reason_code: reason_code.to_string(),
+            observed_at: observed_at.to_string(),
+            evidence: MembershipEvidence {
+                fabric_location: None,
+                expected_device_count: 0,
+                physical_uids: Vec::new(),
+                nmx_uids: Vec::new(),
+                matches: Vec::new(),
+            },
+        },
+    }
 }
 
 fn uid_set(values: &[String]) -> Option<BTreeSet<u64>> {
@@ -418,23 +548,27 @@ mod tests {
             location: location(),
             expected_gpu_count: 2,
             gpu_uids: vec![format_uid(1), format_uid(2)],
+            memberships: Vec::new(),
         };
-        let memberships = resolve_compute_memberships(
-            "domain",
-            std::slice::from_ref(&physical),
-            std::slice::from_ref(&nmx),
+        let mut nodes = vec![nmx.clone()];
+        let unmatched =
+            resolve_compute_memberships("domain", std::slice::from_ref(&physical), &mut nodes);
+        assert!(unmatched.is_empty());
+        assert_eq!(nodes[0].memberships.len(), 1);
+        assert_eq!(nodes[0].memberships[0].state, MembershipState::Verified);
+        assert_eq!(
+            nodes[0].memberships[0].domain_uuid.as_deref(),
+            Some("domain")
         );
-        assert_eq!(memberships.len(), 1);
-        assert_eq!(memberships[0].state, MembershipState::Verified);
-        assert_eq!(memberships[0].domain_uuid.as_deref(), Some("domain"));
 
-        let partial = ComputeNode {
+        let mut partial = vec![ComputeNode {
             gpu_uids: vec![format_uid(1)],
             ..nmx
-        };
-        let memberships = resolve_compute_memberships("domain", &[physical], &[partial]);
-        assert_eq!(memberships[0].state, MembershipState::Unresolved);
-        assert!(memberships[0].domain_uuid.is_none());
+        }];
+        let unmatched = resolve_compute_memberships("domain", &[physical], &mut partial);
+        assert!(unmatched.is_empty());
+        assert_eq!(partial[0].memberships[0].state, MembershipState::Unresolved);
+        assert!(partial[0].memberships[0].domain_uuid.is_none());
     }
 
     #[test]
@@ -448,23 +582,26 @@ mod tests {
             location: location(),
             expected_asic_count: 2,
             switch_uids: vec![format_uid(10), format_uid(20)],
+            memberships: Vec::new(),
         };
-        let memberships = resolve_switch_memberships(
+        let mut nodes = vec![fabric.clone()];
+        let unmatched = resolve_switch_memberships(
             "domain",
             "now",
             std::slice::from_ref(&physical),
-            std::slice::from_ref(&fabric),
+            &mut nodes,
         );
-        assert_eq!(memberships.len(), 1);
-        assert_eq!(memberships[0].state, MembershipState::Verified);
+        assert!(unmatched.is_empty());
+        assert_eq!(nodes[0].memberships.len(), 1);
+        assert_eq!(nodes[0].memberships[0].state, MembershipState::Verified);
 
         let mut wrong_location = fabric;
         wrong_location.location.slot_id += 1;
-        let memberships =
-            resolve_switch_memberships("domain", "now", &[physical], &[wrong_location]);
-        assert_eq!(memberships.len(), 1);
-        assert_eq!(memberships[0].state, MembershipState::Unresolved);
-        assert!(memberships[0].domain_uuid.is_none());
+        let mut nodes = vec![wrong_location];
+        let unmatched = resolve_switch_memberships("domain", "now", &[physical], &mut nodes);
+        assert!(unmatched.is_empty());
+        assert_eq!(nodes[0].memberships[0].state, MembershipState::Unresolved);
+        assert!(nodes[0].memberships[0].domain_uuid.is_none());
     }
 
     #[test]
@@ -484,10 +621,13 @@ mod tests {
             location: location(),
             expected_gpu_count: 0,
             gpu_uids: Vec::new(),
+            memberships: Vec::new(),
         };
-        let memberships = resolve_compute_memberships("domain", &[physical], &[nmx]);
-        assert_eq!(memberships.len(), 1);
-        assert_eq!(memberships[0].state, MembershipState::Unavailable);
-        assert!(memberships[0].domain_uuid.is_none());
+        let mut nodes = vec![nmx];
+        let unmatched = resolve_compute_memberships("domain", &[physical], &mut nodes);
+        assert_eq!(unmatched.len(), 1);
+        assert_eq!(unmatched[0].membership.state, MembershipState::Unavailable);
+        assert!(unmatched[0].membership.domain_uuid.is_none());
+        assert!(nodes[0].memberships.is_empty());
     }
 }

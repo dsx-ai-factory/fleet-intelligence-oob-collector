@@ -15,6 +15,7 @@ pub struct NvlinkBatch {
     pub schema_version: &'static str,
     pub collector: CollectorIdentity,
     pub data: Vec<FabricSnapshot>,
+    pub unmatched_targets: Vec<UnmatchedTarget>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -35,7 +36,6 @@ pub struct FabricSnapshot {
     pub catalog_status: CatalogStatus,
     pub compute_nodes: Vec<ComputeNode>,
     pub switch_nodes: Vec<SwitchNode>,
-    pub memberships: Vec<Membership>,
     pub errors: Vec<CollectionError>,
 }
 
@@ -87,6 +87,7 @@ pub struct ComputeNode {
     pub location: FabricLocation,
     pub expected_gpu_count: u32,
     pub gpu_uids: Vec<String>,
+    pub memberships: Vec<Membership>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -95,18 +96,26 @@ pub struct SwitchNode {
     pub location: FabricLocation,
     pub expected_asic_count: u32,
     pub switch_uids: Vec<String>,
+    pub memberships: Vec<Membership>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Membership {
-    pub component_type: ComponentType,
     pub component_key: ComponentKey,
     pub domain_uuid: Option<String>,
     pub state: MembershipState,
     pub reason_code: String,
     pub observed_at: String,
     pub evidence: MembershipEvidence,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnmatchedTarget {
+    pub component_type: ComponentType,
+    #[serde(flatten)]
+    pub membership: Membership,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -116,7 +125,7 @@ pub enum ComponentType {
     NvlinkSwitch,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComponentKey {
     pub bmc_mac: String,
@@ -129,9 +138,10 @@ pub enum MembershipState {
     Unavailable,
     Unresolved,
     Conflicting,
+    Unmatched,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MembershipEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,7 +152,7 @@ pub struct MembershipEvidence {
     pub matches: Vec<DeviceIdentityMatch>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceIdentityMatch {
     pub physical_uid: String,
@@ -210,6 +220,7 @@ mod tests {
         let batch = NvlinkBatch {
             schema_version: BATCH_SCHEMA_VERSION,
             collector: CollectorIdentity { version: "fixture" },
+            unmatched_targets: Vec::new(),
             data: vec![FabricSnapshot {
                 schema_version: FABRIC_SCHEMA_VERSION,
                 source_id: "nmxc:domain".into(),
@@ -226,23 +237,44 @@ mod tests {
                 },
                 catalog_status: CatalogStatus {
                     state: CatalogState::Complete,
-                    compute_node_count: 0,
-                    compute_node_records: 0,
+                    compute_node_count: 1,
+                    compute_node_records: 1,
                     gpu_records: 0,
                     switch_node_count: 0,
                     switch_node_records: 0,
                     switch_asic_records: 0,
                     repeated_read_matched: true,
                 },
-                compute_nodes: Vec::new(),
+                compute_nodes: vec![ComputeNode {
+                    location: FabricLocation {
+                        chassis_serial_number: "compute-1".into(),
+                        tray_index: 1,
+                        chassis_id: 1,
+                        slot_id: 1,
+                        host_id: 1,
+                    },
+                    expected_gpu_count: 0,
+                    gpu_uids: Vec::new(),
+                    memberships: Vec::new(),
+                }],
                 switch_nodes: Vec::new(),
-                memberships: Vec::new(),
                 errors: Vec::new(),
             }],
         };
         let json = serde_json::to_value(batch).unwrap();
         assert_eq!(json["schemaVersion"], BATCH_SCHEMA_VERSION);
         assert_eq!(json["data"][0]["controller"]["domainUuid"], "domain");
+        assert!(json["data"][0].get("memberships").is_none());
+        assert!(
+            json["data"][0]["computeNodes"][0]["memberships"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+        assert!(
+            json["unmatchedTargets"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
         for deferred in [
             "racks",
             "partitions",

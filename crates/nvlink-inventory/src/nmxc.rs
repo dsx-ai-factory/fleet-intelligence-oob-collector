@@ -23,6 +23,7 @@ use crate::models::{
 };
 
 const GATEWAY_ID_PREFIX: &str = "fleetint-oob";
+const RPC_SETTLE_DELAY: Duration = Duration::from_millis(100);
 pub const NMXC_GRPC_PORT: u16 = 9370;
 
 pub struct ControllerSnapshot {
@@ -39,8 +40,7 @@ pub async fn collect(
         IpAddr::V4(ip) => format!("http://{ip}:{NMXC_GRPC_PORT}"),
         IpAddr::V6(ip) => format!("http://[{ip}]:{NMXC_GRPC_PORT}"),
     };
-    let mut client =
-        with_timeout(timeout, "connect", NmxControllerClient::connect(endpoint)).await?;
+    let mut client = connect(&endpoint, timeout).await?;
     let gateway_nonce = format!(
         "{}:{ip}:{}",
         std::process::id(),
@@ -52,8 +52,10 @@ pub async fn collect(
     );
     let hello = hello(&mut client, timeout, &gateway_id).await?;
     let controller = map_hello(hello)?;
-    let first = read_catalog(&mut client, timeout, &controller, &gateway_id).await?;
-    let second = read_catalog(&mut client, timeout, &controller, &gateway_id).await?;
+    tokio::time::sleep(RPC_SETTLE_DELAY).await;
+    let first = read_catalog(&endpoint, timeout, &controller, &gateway_id).await?;
+    tokio::time::sleep(RPC_SETTLE_DELAY).await;
+    let second = read_catalog(&endpoint, timeout, &controller, &gateway_id).await?;
     let repeated_read_matched = first == second;
     let catalog = second;
     let count_matches = catalog.compute_node_count as usize == catalog.compute_nodes.len()
@@ -145,11 +147,15 @@ fn map_hello(
 }
 
 async fn read_catalog(
-    client: &mut NmxControllerClient<Channel>,
+    endpoint: &str,
     timeout: Duration,
     controller: &ControllerIdentity,
     gateway_id: &str,
 ) -> Result<NmxcCatalog, Box<dyn std::error::Error + Send + Sync>> {
+    // The deployed NMX-C closes a transport session after a small number of
+    // requests. Keep the logical gateway session, but use a fresh transport
+    // connection for each RPC as the official protocol permits.
+    let mut client = connect(endpoint, timeout).await?;
     let compute_count = with_timeout(
         timeout,
         "GetComputeNodeCount",
@@ -166,6 +172,8 @@ async fn read_catalog(
         compute_count.server_header.as_ref(),
         Some(controller),
     )?;
+    tokio::time::sleep(RPC_SETTLE_DELAY).await;
+    let mut client = connect(endpoint, timeout).await?;
     let compute_nodes = with_timeout(
         timeout,
         "GetComputeNodeInfoList",
@@ -182,6 +190,8 @@ async fn read_catalog(
         compute_nodes.server_header.as_ref(),
         Some(controller),
     )?;
+    tokio::time::sleep(RPC_SETTLE_DELAY).await;
+    let mut client = connect(endpoint, timeout).await?;
     let gpus = with_timeout(
         timeout,
         "GetGpuInfoList",
@@ -198,6 +208,8 @@ async fn read_catalog(
         gpus.server_header.as_ref(),
         Some(controller),
     )?;
+    tokio::time::sleep(RPC_SETTLE_DELAY).await;
+    let mut client = connect(endpoint, timeout).await?;
     let switch_count = with_timeout(
         timeout,
         "GetSwitchNodeCount",
@@ -214,6 +226,8 @@ async fn read_catalog(
         switch_count.server_header.as_ref(),
         Some(controller),
     )?;
+    tokio::time::sleep(RPC_SETTLE_DELAY).await;
+    let mut client = connect(endpoint, timeout).await?;
     let switch_nodes = with_timeout(
         timeout,
         "GetSwitchNodeInfoList",
@@ -232,6 +246,8 @@ async fn read_catalog(
     )?;
     // libnmxc's generated client contains this official RPC, although its
     // hand-written Nmxc convenience trait does not currently expose it.
+    tokio::time::sleep(RPC_SETTLE_DELAY).await;
+    let mut client = connect(endpoint, timeout).await?;
     let switches = with_timeout(
         timeout,
         "GetSwitchInfoList",
@@ -257,6 +273,18 @@ async fn read_catalog(
         switch_nodes.node_info_list,
         switches.switch_info_list,
     )
+}
+
+async fn connect(
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<NmxControllerClient<Channel>, Box<dyn std::error::Error + Send + Sync>> {
+    with_timeout(
+        timeout,
+        "connect",
+        NmxControllerClient::connect(endpoint.to_string()),
+    )
+    .await
 }
 
 fn map_catalog(
@@ -295,6 +323,7 @@ fn map_catalog(
                     .into_iter()
                     .map(format_uid)
                     .collect(),
+                memberships: Vec::new(),
             })
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error + Send + Sync>>>()?;
@@ -329,6 +358,7 @@ fn map_catalog(
                 location: key.to_location(),
                 expected_asic_count: node.num_switches,
                 switch_uids: uids.into_iter().map(format_uid).collect(),
+                memberships: Vec::new(),
             })
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error + Send + Sync>>>()?;
