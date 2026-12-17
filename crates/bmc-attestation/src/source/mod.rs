@@ -1131,6 +1131,9 @@ mod tests {
 
         const MONITOR_PATH: &str = "/redfish/v1/TaskService/Tasks/2";
         const MONITOR_TOKEN: &str = "fixture-private-monitor-token";
+        const TRUNCATED_MONITOR_GPU: &str = "GPU_IRoT_truncated_monitor";
+        const TRUNCATED_ACTION_GPU: &str = "GPU_IRoT_truncated_action";
+        const TRUNCATED_MONITOR_PATH: &str = "/redfish/v1/TaskService/Tasks/truncated";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1145,6 +1148,8 @@ mod tests {
                 "GPU_IRoT_7",
                 "GPU_IRoT_8",
                 "GPU_IRoT_9",
+                TRUNCATED_MONITOR_GPU,
+                TRUNCATED_ACTION_GPU,
             ];
             let monitor_uri = format!("{MONITOR_PATH}?token={MONITOR_TOKEN}");
             let mut monitor_polls = 0;
@@ -1158,6 +1163,7 @@ mod tests {
                 let method = words.next().unwrap();
                 let path = words.next().unwrap();
                 let mut location = None;
+                let mut truncated = false;
                 let (status, body) = match path {
                     "/redfish/v1/ComponentIntegrity" => {
                         let members: Vec<_> = gpu_ids.iter().map(|id| {
@@ -1181,12 +1187,17 @@ mod tests {
                         (200, json!({"TaskState": "Running", "TaskStatus": "OK"}))
                     }
                     "/redfish/v1/TaskService/Tasks/9" => (200, json!({"TaskState": "Exception"})),
+                    TRUNCATED_MONITOR_PATH => {
+                        truncated = true;
+                        (200, json!({"TaskState": "Completed"}))
+                    }
                     path if path == monitor_uri => {
                         assert_eq!(method, "GET");
                         monitor_polls += 1;
                         match monitor_polls {
                             1 => (202, json!(null)),
-                            2 => (
+                            2 => (200, json!({"@odata.type": "#Task.v1_0_12.Task"})),
+                            3 => (
                                 200,
                                 json!({
                                     "TaskState": "Running",
@@ -1194,7 +1205,7 @@ mod tests {
                                     "Messages": [{"Message": "fixture-progress".repeat(1024)}]
                                 }),
                             ),
-                            3 => (204, json!(null)),
+                            4 => (204, json!(null)),
                             _ => panic!("polled a completed task monitor again"),
                         }
                     }
@@ -1217,7 +1228,7 @@ mod tests {
                     _ if path.ends_with("/data") && path.contains("GPU_IRoT_5") => (200, json!({})),
                     _ if path.ends_with("/data") => {
                         if path.contains("GPU_IRoT_2") {
-                            assert_eq!(monitor_polls, 3, "read evidence before task completion");
+                            assert_eq!(monitor_polls, 4, "read evidence before task completion");
                         }
                         let status = if path.contains("GPU_IRoT_8") {
                             location = Some("/unexpected-redirect".into());
@@ -1246,6 +1257,13 @@ mod tests {
                         } else if path.contains("GPU_IRoT_7") {
                             location = Some("/redfish/v1/TaskService/Tasks/7/Monitor".into());
                             (307, json!({}))
+                        } else if path.contains(TRUNCATED_MONITOR_GPU) {
+                            location = Some(TRUNCATED_MONITOR_PATH.into());
+                            (202, json!({}))
+                        } else if path.contains(TRUNCATED_ACTION_GPU) {
+                            location = Some("/redfish/v1/TaskService/Tasks/1".into());
+                            truncated = true;
+                            (202, json!({}))
                         } else {
                             let task = if path.contains("GPU_IRoT_0") {
                                 interrupted_task_polls = 0;
@@ -1291,9 +1309,9 @@ mod tests {
                 let location = location
                     .map(|uri| format!("Location: {uri}\r\n"))
                     .unwrap_or_default();
+                let content_length = body.len() + usize::from(truncated);
                 let response = format!(
-                    "HTTP/1.1 {status} Fixture\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 {status} Fixture\r\n{location}Content-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n{body}"
                 );
                 // The task deadline may cancel the final poll while writing.
                 let _ = socket.write_all(response.as_bytes()).await;
@@ -1349,7 +1367,7 @@ mod tests {
             .collect_report(&target, &nonce, &request, gate.clone(), &reload)
             .await
             .unwrap();
-        for id in ["GPU_IRoT_6", "GPU_IRoT_8"] {
+        for id in ["GPU_IRoT_6", "GPU_IRoT_8", TRUNCATED_MONITOR_GPU] {
             assert!(
                 scheduled
                     .evidences
@@ -1388,7 +1406,7 @@ mod tests {
         assert_eq!(bmc["bmcMac"], mac);
         assert_eq!(bmc["success"], false);
         assert_eq!(bmc["collectedComponents"], 2);
-        assert_eq!(bmc["failedComponents"], 7);
+        assert_eq!(bmc["failedComponents"], 9);
         assert_eq!(bmc["missingActions"], 1);
         assert_eq!(bmc["missingTaskReferences"], 1);
         let checks = bmc["checks"].as_array().unwrap();
@@ -1442,9 +1460,10 @@ mod tests {
             .iter()
             .filter(|check| check["componentId"] == "GPU_IRoT_2" && check["stage"] == "taskMonitor")
             .collect();
-        assert_eq!(monitor_checks.len(), 3);
-        assert_eq!(monitor_checks[1]["taskState"], "Running");
-        for (monitor, status) in monitor_checks.into_iter().zip([202, 200, 204]) {
+        assert_eq!(monitor_checks.len(), 4);
+        assert!(monitor_checks[1]["taskState"].is_null());
+        assert_eq!(monitor_checks[2]["taskState"], "Running");
+        for (monitor, status) in monitor_checks.into_iter().zip([202, 200, 200, 204]) {
             assert_eq!(monitor["httpStatus"], status);
             assert_eq!(monitor["method"], "GET");
             assert_eq!(monitor["path"], MONITOR_PATH);
@@ -1473,7 +1492,24 @@ mod tests {
             check("GPU_IRoT_9", "task", "taskFailed")["taskState"],
             "Exception"
         );
-        for id in ["GPU_IRoT_6", "GPU_IRoT_7", "GPU_IRoT_9"] {
+        let truncated_monitor = check(TRUNCATED_MONITOR_GPU, "taskMonitor", "invalidResponse");
+        assert_eq!(truncated_monitor["method"], "GET");
+        assert_eq!(truncated_monitor["path"], TRUNCATED_MONITOR_PATH);
+        assert_eq!(truncated_monitor["httpStatus"], 200);
+        let truncated_action = check(
+            TRUNCATED_ACTION_GPU,
+            "signedMeasurementAction",
+            "invalidResponse",
+        );
+        assert_eq!(truncated_action["method"], "POST");
+        assert_eq!(truncated_action["httpStatus"], 202);
+        assert_eq!(truncated_action["locationPresent"], true);
+        for id in [
+            "GPU_IRoT_6",
+            "GPU_IRoT_7",
+            "GPU_IRoT_9",
+            TRUNCATED_ACTION_GPU,
+        ] {
             assert!(
                 checks.iter().all(|check| {
                     check["componentId"] != id
@@ -1486,10 +1522,15 @@ mod tests {
         }
         assert!(
             checks.iter().all(|check| {
-                check["componentId"] != "GPU_IRoT_8" || check["stage"] != "certificateChain"
+                (check["componentId"] != "GPU_IRoT_8"
+                    && check["componentId"] != TRUNCATED_MONITOR_GPU)
+                    || check["stage"] != "certificateChain"
             }),
             "{output}"
         );
+        assert!(checks.iter().all(|check| {
+            check["componentId"] != TRUNCATED_MONITOR_GPU || check["stage"] != "signedMeasurements"
+        }));
         assert_eq!(check("GPU_IRoT_3", "task", "ok")["taskState"], "Running");
         assert!(check("GPU_IRoT_3", "task", "timeout")["elapsedMs"].is_number());
         assert_eq!(

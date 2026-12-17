@@ -422,7 +422,7 @@ impl RedfishAttestationSource {
         url: &Url,
     ) -> Result<bool, Box<dyn Error>> {
         let request = session.describe_request("GET", url.path(), url);
-        let (status, task) = session
+        let monitor = session
             .request(
                 Stage::TaskMonitor,
                 Idempotency::Retry,
@@ -431,10 +431,17 @@ impl RedfishAttestationSource {
                 read_task_monitor,
             )
             .await?;
-        if let Some(task) = &task {
-            return session.check_task_completion(url.path(), task);
+        match monitor {
+            TaskMonitorResponse::Pending => Ok(false),
+            TaskMonitorResponse::Completed => Ok(true),
+            TaskMonitorResponse::Task(task) => session.check_task_completion(url.path(), &task),
+            TaskMonitorResponse::InvalidBody => {
+                if let Some(check) = session.last_check() {
+                    check.outcome = Outcome::InvalidResponse;
+                }
+                Err("invalid JSON in SPDM task monitor response".into())
+            }
         }
-        Ok(status != StatusCode::ACCEPTED)
     }
 }
 
@@ -452,12 +459,12 @@ async fn read_measurement_action(
             .get(reqwest::header::LOCATION)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let task_uri = match response.json::<TaskResponse>().await {
-            Ok(task) => task.odata_id,
-            // Redfish allows a 202 without a Task resource in its body.
-            Err(error) if error.is_decode() => None,
-            Err(error) => return Err(error),
-        };
+        // A 202 can omit its Task body. A failed body read is still
+        // an error, even when Location supplies a usable monitor URI.
+        let body = response.bytes().await?;
+        let task_uri = serde_json::from_slice::<TaskResponse>(&body)
+            .ok()
+            .and_then(|task| task.odata_id);
         (task_uri, location)
     } else {
         (response.json::<TaskResponse>().await?.odata_id, None)
@@ -465,22 +472,46 @@ async fn read_measurement_action(
     Ok(MeasurementActionResponse { task_uri, location })
 }
 
+enum TaskMonitorResponse {
+    Pending,
+    Completed,
+    Task(TaskResponse),
+    InvalidBody,
+}
+
 async fn read_task_monitor(
     response: reqwest::Response,
-) -> Result<(StatusCode, Option<TaskResponse>), reqwest::Error> {
-    let status = response.status();
-    // A monitor usually returns the operation's response. Some BMCs use
-    // a Task resource instead, so honor TaskState when they return one.
-    let task = if status == StatusCode::OK {
-        match response.json::<TaskResponse>().await {
-            Ok(task) => task.task_state.is_some().then_some(task),
-            Err(error) if error.is_decode() => None,
-            Err(error) => return Err(error),
-        }
-    } else {
-        None
+) -> Result<TaskMonitorResponse, reqwest::Error> {
+    match response.status() {
+        StatusCode::ACCEPTED => Ok(TaskMonitorResponse::Pending),
+        StatusCode::NO_CONTENT => Ok(TaskMonitorResponse::Completed),
+        _ => Ok(parse_task_monitor_body(&response.bytes().await?)),
+    }
+}
+
+fn parse_task_monitor_body(body: &[u8]) -> TaskMonitorResponse {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return TaskMonitorResponse::Completed;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return TaskMonitorResponse::InvalidBody;
     };
-    Ok((status, task))
+    // A monitor can return the finished operation's response or a Task
+    // resource. TaskState is optional on a Task, so check its type as well.
+    let is_task = body["@odata.type"]
+        .as_str()
+        .and_then(|value| value.strip_prefix("#Task."))
+        .is_some_and(|name| name == "Task" || name.ends_with(".Task"));
+    if is_task || body.get("TaskState").is_some() {
+        TaskMonitorResponse::Task(TaskResponse {
+            odata_id: None,
+            _id: None,
+            task_state: body["TaskState"].as_str().map(str::to_owned),
+            task_status: body["TaskStatus"].as_str().map(str::to_owned),
+        })
+    } else {
+        TaskMonitorResponse::Completed
+    }
 }
 
 fn resolve_task_url(request_url: &Url, target_url: Option<&Url>, reference: &str) -> Option<Url> {
@@ -795,7 +826,27 @@ pub fn write_diagnostics_report(
 mod tests {
     use serde_json::json;
 
-    use super::{MAX_REDFISH_MESSAGE_IDS, parse_redfish_error_details, resolve_task_url};
+    use super::{
+        MAX_REDFISH_MESSAGE_IDS, TaskMonitorResponse, parse_redfish_error_details,
+        parse_task_monitor_body, resolve_task_url,
+    };
+
+    #[test]
+    fn task_monitor_accepts_a_complete_action_response() {
+        let body = br##"{"@odata.type":"#ComponentIntegrity.v1_0_0.SPDMGetSignedMeasurementsResponse","SignedMeasurements":"fixture"}"##;
+        assert!(matches!(
+            parse_task_monitor_body(body),
+            TaskMonitorResponse::Completed
+        ));
+        assert!(matches!(
+            parse_task_monitor_body(b""),
+            TaskMonitorResponse::Completed
+        ));
+        assert!(matches!(
+            parse_task_monitor_body(br#"{"TaskState":"Running""#),
+            TaskMonitorResponse::InvalidBody,
+        ));
+    }
     use url::Url;
 
     #[test]
