@@ -211,6 +211,7 @@ If the pods run but collection fails, check the collector log. Per-BMC problems 
 | NICo logs `failed to connect to otlp target` with `Name does not resolve` | NICo could not resolve the OTLP endpoint hostname. See [NICo cannot resolve the telemetry gateway](#nico-cannot-resolve-the-telemetry-gateway). |
 | The gateway reports repeated telemetry export errors | Inspect the HTTP status or connection error in the gateway log. Check backend connectivity and certificate trust from the cluster. For HTTP `401`, the gateway attempts to re-enroll and replay the request once when it can. If enrollment fails, check the service key and backend URL. |
 | A BMC can't be read, or its inventory is missing or wrong, and the log doesn't say why | [Collect diagnostics for the BMC](#collect-diagnostics-for-a-bmc). |
+| Fleet Intelligence or the collector log reports an attestation evidence collection error | [Check attestation evidence collection](#check-attestation-evidence-collection). |
 
 If `helm upgrade --install` itself fails, render the chart locally to see download, values validation, or template errors:
 
@@ -244,6 +245,8 @@ For a collector outside the cluster, use its reachable OTLP/gRPC URL.
 
 The `diagnose` command reads a BMC once, the way the collector does, and prints a JSON report with the inventory the collector would upload and every Redfish request it sent: the path, the time it took, the outcome, any error, the HTTP status of an error response, and the response body when the collector has it. The report starts with the time it was made and the collector version. It uploads nothing. The report shows only this one read. The running collector reads the BMC again every cycle, so a temporary failure in the report can be absent from what the collector uploads. Use the report to find out why a BMC can't be read or why its inventory is missing or wrong.
 
+The command below uses the config and BMC access already available in the collector pod. For a Linux machine with access to the BMC, see [standalone diagnostics setup](host-configuration.md#run-diagnostics-from-a-standalone-linux-host).
+
 Set `BMC_MAC` to the BMC's MAC address, then run the command in the collector pod. It saves the report in your working directory as a new file named with the current UTC time, such as `diagnostics-20261207T153000Z.json`, `umask 077` makes the file readable only by you, and `set -C` stops the command if a file with that name already exists:
 
 ```bash
@@ -264,6 +267,31 @@ The collector cleans the report on a best-effort basis before it prints it:
 Hidden values read `[REDACTED]`. An error response body that isn't JSON, such as a proxy's HTML error page, or that is over 1 MiB, is kept as text. The same URL, query value, and IP address rules apply to text bodies, so passwords and other sensitive details can still appear in the text. Read those bodies before you share the report. The report keeps hardware identifiers, such as serial numbers and MAC addresses, which the collector already uploads to Fleet Intelligence. The cleaning can miss a credential or a detail of your site, for example a host name in a description or a value quoted in an error message. Review the whole report before you share it, and remove anything you don't want to share.
 
 To limit memory use, the report keeps at most 10,000 requests and 64 MiB of response bodies, measured as compact JSON, for the whole run. `requestsLeftOut` and `bodiesLeftOut` count what it leaves out past these limits. Error messages are cut at about 4 KiB and error response bodies at about 1 MiB. A successful response that isn't JSON is listed with its decode error but without its body.
+
+### Check attestation evidence collection
+
+Run `diagnose --attestation` for an affected BMC when Fleet Intelligence or the collector log reports an evidence collection error. The check uses the collector's BMC connection settings and generates a local nonce. It requests signed measurements from each GPU integrated root of trust (IRoT) that advertises the signed-measurement action. The request can start a BMC task, so run the check between scheduled attestation attempts for the same BMC.
+
+Set `BMC_MAC` to the affected BMC's MAC address and use the same TLS, timeout, and request limits as the collector. See [Collect diagnostics for a BMC](#collect-diagnostics-for-a-bmc) for the matching options. At the default `info` level, stderr shows progress through BMC Redfish access and `ComponentIntegrity` discovery. For each eligible GPU IRoT, it shows the measurement request, any wait for a measurement task, the signed-measurement and certificate-chain reads, and the collection result. The command writes the final JSON report to stdout, and the example saves it to a private file.
+
+```bash
+BMC_MAC='00:11:22:33:44:55'
+(umask 077; set -C; kubectl -n "$NAMESPACE" exec deployment/fleet-intelligence-oob-collector --container collector -- \
+  /bmc-collector diagnose --config /etc/fleet-intelligence/config.toml \
+  --insecure-tls --bmc-mac "$BMC_MAC" --attestation > "attestation-diagnostics-$(date -u +%Y%m%dT%H%M%SZ).json")
+```
+
+Exit code `0` means the command wrote the JSON report, even if every BMC has `success: false`. In scripts, check `success`, `collectedComponents`, and `failedComponents` for each BMC. `checksLeftOut` counts entries omitted from that BMC's `checks` list.
+
+The report shows each step's outcome, elapsed time, and HTTP status when available. For Redfish requests, use `method` and the sanitized `path` to confirm the endpoint the collector attempted. A path ending in `%3F[REDACTED]` or `%23[REDACTED]` shows that the request path contained an encoded `?` or `#` and that the rest of the path was masked.
+
+If a `GET` for a `ComponentIntegrity` member fails, the command records the failure and checks the remaining members. `failedMemberReads` counts these failures. Any member read failure sets that BMC's `success` to `false`.
+
+After a signed-measurement request returns HTTP `202`, diagnostics polls a usable task URI from the response body. If the body is empty or has no usable URI, diagnostics follows a valid `Location` header. It treats HTTP `202` and a task resource without `TaskState` as pending. A final successful action response indicates completion. An incomplete or invalid monitor response fails the check for that GPU. After completion, diagnostics reads the measurement action's `/data` endpoint and the certificate chain. If neither reference is usable, the report records `missingTaskReference` and the check moves to the next GPU to avoid reading older measurements from `/data`.
+
+`taskReferencePresent` reports whether the body had a usable task URI, so it can be `false` when diagnostics follows the monitor. `locationPresent` reports whether the `Location` header was present. Scheduled collection follows the body task URI when present and otherwise reads `/data` directly. Diagnostics keeps polling an `Interrupted` task, which Redfish expects to restart. Scheduled collection treats that state as a failure. If a diagnostic task poll reaches the deadline, the report keeps the poll's method and path and any HTTP status already received.
+
+For a Redfish error, check `redfishErrorCode` and `redfishMessageIds` for available registry codes. If `GET /redfish/v1/Chassis/<component-id>/Certificates/CertChain` returns HTTP `403`, check the BMC account's certificate access and any proxy authorization. Fleet Intelligence verification and upload are outside this check. Review the report before sharing it with support.
 
 ## Update an installation
 

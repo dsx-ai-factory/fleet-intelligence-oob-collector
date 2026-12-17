@@ -300,6 +300,7 @@ For password and service key rotation, follow [rotation and ownership](credentia
 | Collector repeatedly fails to enroll | Service key validity and scope, backend addresses, host connectivity, proxy, and backend certificate trust. |
 | Inventory cannot read a BMC | Target address/MAC, credential profile or MAC override, and BMC certificate trust if you enabled verification. See [proxy and TLS](host-configuration.md#proxy-and-tls). |
 | A BMC's inventory is missing or wrong, and the log doesn't say why | [Collect a diagnostics report](#collect-diagnostics-for-a-bmc) and review it. |
+| Fleet Intelligence or the collector log reports an attestation evidence collection error | [Check attestation evidence collection](#check-attestation-evidence-collection). |
 | Gateway fails with `bind: address already in use` | Identify the occupied listener and follow [resolve a port conflict](#resolve-a-port-conflict). |
 | NICo fails before starting | TOML syntax, a readable credentials file, and valid `[nico_health]` settings. |
 | Services run but telemetry is absent | BMC credentials, NICo logs, the OTLP destination, all gateway URLs, and gateway enrollment/export errors. |
@@ -324,3 +325,58 @@ The `diagnose` command reads a BMC once, uploads nothing, and saves a JSON repor
 - If you set `FLEETINT_BMC_HTTPS_PROXY` or `FLEETINT_BMC_HTTP_PROXY`, pass them and `FLEETINT_BMC_NO_PROXY` with the same values, because `sudo` doesn't keep them: `sudo -u fleetint-oob env FLEETINT_BMC_HTTPS_PROXY='http://bmc-proxy.example.com:3128' FLEETINT_BMC_NO_PROXY='localhost,127.0.0.1' /usr/bin/bmc-collector diagnose ...`.
 
 Review the report before you share it.
+
+### Check attestation evidence collection
+
+Use the command in [Collect diagnostics for a BMC](#collect-diagnostics-for-a-bmc) with `--attestation` after the BMC MAC. Match the service's TLS, timeout, proxy, and request limits. The signed-measurement request can start a BMC task, so run the check between scheduled attestation attempts for the same BMC. See [Check attestation evidence collection](installation.md#check-attestation-evidence-collection) for what to look for in the report.
+
+### Run diagnostics from a standalone Linux host
+
+Use a Linux build of `bmc-collector` for your host architecture and run it from a machine that can reach the BMC's Redfish endpoint. Run `bmc-collector diagnose --help` to confirm the command is available. Look for `--attestation` if you want to check GPU evidence collection. To build the binary from source, follow [Development setup](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/CONTRIBUTING.md#development-setup).
+
+Get the BMC IP and MAC from the configured target. If you only have the IP, open the BMC's Redfish `Managers` collection, follow the Manager's `EthernetInterfaces` link, and read `MACAddress` from the interface that lists the BMC's IP.
+
+Set the executable path and BMC values in the Bash example below. It uses `jq` to save your Redfish login in a private credentials file and creates a TOML config for that one BMC. Use an account that can read inventory. For attestation, use an account that can also request signed measurements and read the certificate chain.
+
+Certificate verification is enabled by default. To match a deployment that skips BMC certificate verification, set `tls_args=(--insecure-tls)`. If your BMC route uses a forward proxy, match the deployment's [BMC proxy settings](#proxy-and-tls). Follow the [attestation timing guidance](#check-attestation-evidence-collection) before running the second command.
+
+```bash
+(
+  set -e
+  umask 077
+  work=$(mktemp -d)
+  trap 'rm -f "$work/credentials.json"' EXIT
+
+  collector='./bmc-collector'
+  bmc_ip='192.0.2.10'
+  bmc_mac='00:11:22:33:44:55'
+  tls_args=()
+
+  read -rp 'Redfish username: ' username
+  read -rsp 'Redfish password: ' password
+  printf '\n'
+  printf '%s' "$password" | jq -Rs --arg username "$username" \
+    '{profiles:{diagnostics:{username:$username,password:.}}}' > "$work/credentials.json"
+  unset password
+
+  cat > "$work/config.toml" <<EOF
+[credentials]
+file = "credentials.json"
+
+[[targets]]
+kind = "compute"
+ip = "$bmc_ip"
+mac = "$bmc_mac"
+credentials_profile = "diagnostics"
+EOF
+
+  "$collector" diagnose --config "$work/config.toml" \
+    --bmc-mac "$bmc_mac" "${tls_args[@]}" > "$work/inventory.json"
+  "$collector" diagnose --config "$work/config.toml" \
+    --bmc-mac "$bmc_mac" "${tls_args[@]}" --attestation > "$work/attestation.json"
+
+  printf 'Reports saved in %s\n' "$work"
+)
+```
+
+For an inventory-only check, remove the second `diagnose` invocation before running the block. The reports stay in the printed directory, and the temporary credentials file is removed when the block exits.
