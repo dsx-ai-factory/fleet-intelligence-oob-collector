@@ -155,6 +155,32 @@ impl TaskEndpoint<'_> {
 }
 
 impl BmcSession<'_> {
+    fn check_task_completion(
+        &mut self,
+        task_path: &str,
+        task: &TaskResponse,
+    ) -> Result<bool, Box<dyn Error>> {
+        if let Some(diagnostics) = &mut self.diagnostics {
+            diagnostics.note_task_state(task);
+        }
+        if let Some(state) = task.task_state.as_deref() {
+            if is_success_task_state(state) {
+                return Ok(true);
+            }
+            if is_failed_task_state(state, self.diagnostics.is_some()) {
+                if let Some(check) = self.last_check() {
+                    check.outcome = Outcome::TaskFailed;
+                }
+                return Err(format!(
+                    "SPDM task {task_path} ended with state {state} and status {:?}",
+                    task.task_status
+                )
+                .into());
+            }
+        }
+        Ok(false)
+    }
+
     async fn send_request<T, F>(
         &mut self,
         idempotency: Idempotency,
@@ -610,25 +636,7 @@ impl RedfishAttestationSource {
         let task = self
             .get_url_json::<TaskResponse>(session, Stage::Task, task_path, url)
             .await?;
-        if let Some(diagnostics) = &mut session.diagnostics {
-            diagnostics.note_task_state(&task);
-        }
-        if let Some(state) = task.task_state.as_deref() {
-            if is_success_task_state(state) {
-                return Ok(true);
-            }
-            if is_failed_task_state(state) {
-                if let Some(check) = session.last_check() {
-                    check.outcome = Outcome::TaskFailed;
-                }
-                return Err(format!(
-                    "SPDM task {task_path} ended with state {state} and status {:?}",
-                    task.task_status
-                )
-                .into());
-            }
-        }
-        Ok(false)
+        session.check_task_completion(task_path, &task)
     }
 
     async fn gpu_context(&self, session: &mut BmcSession<'_>, component_id: &str) -> GpuContext {
@@ -875,11 +883,14 @@ fn is_success_task_state(state: &str) -> bool {
     state.eq_ignore_ascii_case("Completed")
 }
 
-fn is_failed_task_state(state: &str) -> bool {
-    matches!(
-        state.to_ascii_lowercase().as_str(),
-        "killed" | "exception" | "interrupted" | "cancelled" | "canceled"
-    )
+fn is_failed_task_state(state: &str, diagnosing: bool) -> bool {
+    match state.to_ascii_lowercase().as_str() {
+        "killed" | "exception" | "cancelled" | "canceled" => true,
+        // Redfish expects an interrupted task to restart. Scheduled
+        // collection retains its existing terminal classification.
+        "interrupted" => !diagnosing,
+        _ => false,
+    }
 }
 
 fn join_redfish_path(base_url: &Url, path: &str) -> Result<Url, Box<dyn Error>> {
@@ -1118,7 +1129,7 @@ mod tests {
         use serde_json::json;
         use tokio::io::AsyncWriteExt;
 
-        const MONITOR_PATH: &str = "/redfish/v1/TaskService/Tasks/2/Monitor";
+        const MONITOR_PATH: &str = "/redfish/v1/TaskService/Tasks/2";
         const MONITOR_TOKEN: &str = "fixture-private-monitor-token";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1132,9 +1143,12 @@ mod tests {
                 "GPU_IRoT_5",
                 "GPU_IRoT_6",
                 "GPU_IRoT_7",
+                "GPU_IRoT_8",
+                "GPU_IRoT_9",
             ];
             let monitor_uri = format!("{MONITOR_PATH}?token={MONITOR_TOKEN}");
             let mut monitor_polls = 0;
+            let mut interrupted_task_polls = 0;
             while let Ok((mut socket, _)) = listener.accept().await {
                 // The task deadline can cancel a poll before the request arrives.
                 let Some(request) = read_request_or_eof(&mut socket).await else {
@@ -1151,17 +1165,38 @@ mod tests {
                         }).collect();
                         (200, json!({"Members": members}))
                     }
+                    "/redfish/v1/TaskService/Tasks/0" => {
+                        interrupted_task_polls += 1;
+                        let state = match interrupted_task_polls {
+                            1 => "Interrupted",
+                            2 => "Completed",
+                            _ => panic!("polled a completed task again"),
+                        };
+                        (200, json!({"TaskState": state}))
+                    }
                     "/redfish/v1/TaskService/Tasks/1" => {
                         (200, json!({"TaskState": "Completed", "TaskStatus": "OK"}))
                     }
                     "/redfish/v1/TaskService/Tasks/3" => {
                         (200, json!({"TaskState": "Running", "TaskStatus": "OK"}))
                     }
+                    "/redfish/v1/TaskService/Tasks/9" => (200, json!({"TaskState": "Exception"})),
                     path if path == monitor_uri => {
                         assert_eq!(method, "GET");
                         monitor_polls += 1;
-                        assert!(monitor_polls <= 2);
-                        (if monitor_polls == 1 { 202 } else { 204 }, json!(null))
+                        match monitor_polls {
+                            1 => (202, json!(null)),
+                            2 => (
+                                200,
+                                json!({
+                                    "TaskState": "Running",
+                                    "TaskStatus": "OK",
+                                    "Messages": [{"Message": "fixture-progress".repeat(1024)}]
+                                }),
+                            ),
+                            3 => (204, json!(null)),
+                            _ => panic!("polled a completed task monitor again"),
+                        }
                     }
                     "/redfish/v1/Chassis/GPU_IRoT_1/Certificates/CertChain" => (
                         403,
@@ -1182,10 +1217,16 @@ mod tests {
                     _ if path.ends_with("/data") && path.contains("GPU_IRoT_5") => (200, json!({})),
                     _ if path.ends_with("/data") => {
                         if path.contains("GPU_IRoT_2") {
-                            assert_eq!(monitor_polls, 2, "read evidence before task completion");
+                            assert_eq!(monitor_polls, 3, "read evidence before task completion");
                         }
+                        let status = if path.contains("GPU_IRoT_8") {
+                            location = Some("/unexpected-redirect".into());
+                            307
+                        } else {
+                            200
+                        };
                         (
-                            200,
+                            status,
                             json!({"SignedMeasurements": "fixture-signed-measurements"}),
                         )
                     }
@@ -1206,7 +1247,16 @@ mod tests {
                             location = Some("/redfish/v1/TaskService/Tasks/7/Monitor".into());
                             (307, json!({}))
                         } else {
-                            let task = if path.contains("GPU_IRoT_3") { 3 } else { 1 };
+                            let task = if path.contains("GPU_IRoT_0") {
+                                interrupted_task_polls = 0;
+                                0
+                            } else if path.contains("GPU_IRoT_3") {
+                                3
+                            } else if path.contains("GPU_IRoT_9") {
+                                9
+                            } else {
+                                1
+                            };
                             (
                                 202,
                                 json!({"@odata.id": format!("/redfish/v1/TaskService/Tasks/{task}")}),
@@ -1299,12 +1349,18 @@ mod tests {
             .collect_report(&target, &nonce, &request, gate.clone(), &reload)
             .await
             .unwrap();
-        assert!(
-            scheduled
-                .evidences
-                .iter()
-                .any(|item| item.component_id == "GPU_IRoT_6")
-        );
+        for id in ["GPU_IRoT_6", "GPU_IRoT_8"] {
+            assert!(
+                scheduled
+                    .evidences
+                    .iter()
+                    .any(|item| item.component_id == id)
+            );
+        }
+        assert!(scheduled.errors.iter().any(|error| {
+            error.component_id.as_deref() == Some("GPU_IRoT_0")
+                && error.message.contains("ended with state Interrupted")
+        }));
         let report = source
             .diagnose(&target, &nonce, &request, gate, &reload)
             .await;
@@ -1332,7 +1388,7 @@ mod tests {
         assert_eq!(bmc["bmcMac"], mac);
         assert_eq!(bmc["success"], false);
         assert_eq!(bmc["collectedComponents"], 2);
-        assert_eq!(bmc["failedComponents"], 5);
+        assert_eq!(bmc["failedComponents"], 7);
         assert_eq!(bmc["missingActions"], 1);
         assert_eq!(bmc["missingTaskReferences"], 1);
         let checks = bmc["checks"].as_array().unwrap();
@@ -1346,10 +1402,17 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing {component} {stage} {outcome} in {output}"))
         };
-        let completed = check("GPU_IRoT_0", "task", "ok");
-        assert_eq!(completed["taskState"], "Completed");
-        assert_eq!(completed["method"], "GET");
-        assert_eq!(completed["path"], "/redfish/v1/TaskService/Tasks/1");
+        let task_checks: Vec<_> = checks
+            .iter()
+            .filter(|check| check["componentId"] == "GPU_IRoT_0" && check["stage"] == "task")
+            .collect();
+        assert_eq!(task_checks.len(), 2);
+        for (task, state) in task_checks.into_iter().zip(["Interrupted", "Completed"]) {
+            assert_eq!(task["taskState"], state);
+            assert_eq!(task["method"], "GET");
+            assert_eq!(task["path"], "/redfish/v1/TaskService/Tasks/0");
+            assert_eq!(task["outcome"], "ok");
+        }
         assert_eq!(
             check("GPU_IRoT_0", "certificateChain", "ok")["httpStatus"],
             200
@@ -1379,8 +1442,9 @@ mod tests {
             .iter()
             .filter(|check| check["componentId"] == "GPU_IRoT_2" && check["stage"] == "taskMonitor")
             .collect();
-        assert_eq!(monitor_checks.len(), 2);
-        for (monitor, status) in monitor_checks.into_iter().zip([202, 204]) {
+        assert_eq!(monitor_checks.len(), 3);
+        assert_eq!(monitor_checks[1]["taskState"], "Running");
+        for (monitor, status) in monitor_checks.into_iter().zip([202, 200, 204]) {
             assert_eq!(monitor["httpStatus"], status);
             assert_eq!(monitor["method"], "GET");
             assert_eq!(monitor["path"], MONITOR_PATH);
@@ -1402,12 +1466,27 @@ mod tests {
             check("GPU_IRoT_7", "signedMeasurementAction", "httpError")["httpStatus"],
             307
         );
+        let redirected_data = check("GPU_IRoT_8", "signedMeasurements", "httpError");
+        assert_eq!(redirected_data["method"], "GET");
+        assert_eq!(redirected_data["httpStatus"], 307);
+        assert_eq!(
+            check("GPU_IRoT_9", "task", "taskFailed")["taskState"],
+            "Exception"
+        );
+        for id in ["GPU_IRoT_6", "GPU_IRoT_7", "GPU_IRoT_9"] {
+            assert!(
+                checks.iter().all(|check| {
+                    check["componentId"] != id
+                        || (check["stage"] != "taskMonitor"
+                            && check["stage"] != "signedMeasurements"
+                            && check["stage"] != "certificateChain")
+                }),
+                "{output}"
+            );
+        }
         assert!(
             checks.iter().all(|check| {
-                (check["componentId"] != "GPU_IRoT_6" && check["componentId"] != "GPU_IRoT_7")
-                    || (check["stage"] != "taskMonitor"
-                        && check["stage"] != "signedMeasurements"
-                        && check["stage"] != "certificateChain")
+                check["componentId"] != "GPU_IRoT_8" || check["stage"] != "certificateChain"
             }),
             "{output}"
         );

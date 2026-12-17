@@ -388,8 +388,6 @@ impl RedfishAttestationSource {
                 read_measurement_action,
             )
             .await?;
-        session.require_success_status(response.status)?;
-
         let target_url = if session.proxy {
             bmc_url(&session.target.address, self.port).ok()
         } else {
@@ -412,12 +410,7 @@ impl RedfishAttestationSource {
                 .await?;
         } else if let Some(monitor) = &monitor {
             session.log_task_wait(self.task_timeout);
-            let endpoint = if is_task_resource(monitor) {
-                TaskEndpoint::Resource(monitor)
-            } else {
-                TaskEndpoint::Monitor(monitor)
-            };
-            self.wait_for_task_at(session, monitor.path(), endpoint)
+            self.wait_for_task_at(session, monitor.path(), TaskEndpoint::Monitor(monitor))
                 .await?;
         }
         Ok(())
@@ -429,24 +422,23 @@ impl RedfishAttestationSource {
         url: &Url,
     ) -> Result<bool, Box<dyn Error>> {
         let request = session.describe_request("GET", url.path(), url);
-        let status = session
+        let (status, task) = session
             .request(
                 Stage::TaskMonitor,
                 Idempotency::Retry,
                 request,
                 || self.client.get(url.clone()),
-                |response| async { Ok(response.error_for_status()?.status()) },
+                read_task_monitor,
             )
             .await?;
-        session.require_success_status(status)?;
-        // The task monitor returns the final operation response, which can
-        // have an empty body instead of a Task resource.
+        if let Some(task) = &task {
+            return session.check_task_completion(url.path(), task);
+        }
         Ok(status != StatusCode::ACCEPTED)
     }
 }
 
 struct MeasurementActionResponse {
-    status: StatusCode,
     task_uri: Option<String>,
     location: Option<String>,
 }
@@ -454,9 +446,7 @@ struct MeasurementActionResponse {
 async fn read_measurement_action(
     response: reqwest::Response,
 ) -> Result<MeasurementActionResponse, reqwest::Error> {
-    let response = response.error_for_status()?;
-    let status = response.status();
-    let (task_uri, location) = if status == StatusCode::ACCEPTED {
+    let (task_uri, location) = if response.status() == StatusCode::ACCEPTED {
         let location = response
             .headers()
             .get(reqwest::header::LOCATION)
@@ -469,23 +459,28 @@ async fn read_measurement_action(
             Err(error) => return Err(error),
         };
         (task_uri, location)
-    } else if status.is_success() {
-        (response.json::<TaskResponse>().await?.odata_id, None)
     } else {
-        (None, None)
+        (response.json::<TaskResponse>().await?.odata_id, None)
     };
-    Ok(MeasurementActionResponse {
-        status,
-        task_uri,
-        location,
-    })
+    Ok(MeasurementActionResponse { task_uri, location })
 }
 
-fn is_task_resource(url: &Url) -> bool {
-    url.path()
-        .trim_end_matches('/')
-        .strip_prefix("/redfish/v1/TaskService/Tasks/")
-        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+async fn read_task_monitor(
+    response: reqwest::Response,
+) -> Result<(StatusCode, Option<TaskResponse>), reqwest::Error> {
+    let status = response.status();
+    // A monitor usually returns the operation's response. Some BMCs use
+    // a Task resource instead, so honor TaskState when they return one.
+    let task = if status == StatusCode::OK {
+        match response.json::<TaskResponse>().await {
+            Ok(task) => task.task_state.is_some().then_some(task),
+            Err(error) if error.is_decode() => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    Ok((status, task))
 }
 
 fn resolve_task_url(request_url: &Url, target_url: Option<&Url>, reference: &str) -> Option<Url> {
@@ -620,16 +615,6 @@ impl BmcSession<'_> {
         .await
     }
 
-    fn require_success_status(&mut self, status: StatusCode) -> Result<(), Box<dyn Error>> {
-        if status.is_success() {
-            return Ok(());
-        }
-        if let Some(check) = self.last_check() {
-            check.outcome = Outcome::HttpError;
-        }
-        Err(format!("unexpected HTTP status {status} for SPDM measurement task").into())
-    }
-
     async fn request<T, F>(
         &mut self,
         stage: Stage,
@@ -646,16 +631,28 @@ impl BmcSession<'_> {
         };
         let capture = diagnostics.start_request(stage, request_facts);
         let result = self
-            .send_request(idempotency, request, Some(&capture), decode)
+            .send_request(idempotency, request, Some(&capture), |response| {
+                let decode = &decode;
+                async move {
+                    let response = response.error_for_status()?;
+                    if response.status().is_success() {
+                        decode(response).await.map(Ok)
+                    } else {
+                        Ok(Err(response.status()))
+                    }
+                }
+            })
             .await;
         if let Some(diagnostics) = &mut self.diagnostics {
             let outcome = match &result {
-                Ok(_) => Outcome::Ok,
+                Ok(Ok(_)) => Outcome::Ok,
+                Ok(Err(_)) => Outcome::HttpError,
                 Err(error) => Outcome::from_error(error.as_ref()),
             };
             diagnostics.finish_request(outcome);
         }
-        result
+        result?
+            .map_err(|status| format!("unexpected HTTP status {status} for Redfish request").into())
     }
 }
 
@@ -798,9 +795,7 @@ pub fn write_diagnostics_report(
 mod tests {
     use serde_json::json;
 
-    use super::{
-        MAX_REDFISH_MESSAGE_IDS, is_task_resource, parse_redfish_error_details, resolve_task_url,
-    };
+    use super::{MAX_REDFISH_MESSAGE_IDS, parse_redfish_error_details, resolve_task_url};
     use url::Url;
 
     #[test]
@@ -815,9 +810,6 @@ mod tests {
         assert_eq!(url.origin(), request.origin());
         assert_eq!(url.path(), "/redfish/v1/TaskService/Tasks/8/Monitor");
         assert_eq!(url.query(), Some("token=opaque%2Fvalue"));
-        assert!(!is_task_resource(&url));
-        let task = request.join("/redfish/v1/TaskService/Tasks/8").unwrap();
-        assert!(is_task_resource(&task));
         for reference in [
             "",
             "//proxy.example/monitor",
