@@ -31,7 +31,7 @@ Report bugs and request features through [GitHub Issues](https://github.com/dsx-
 
 ## Development Setup
 
-Install Git, [Rustup](https://rustup.rs/), and a C linker for the host platform (for example, the toolchain provided by `build-essential` on Debian or Ubuntu).
+Install Git, [Rustup](https://rustup.rs/), a C linker for the host platform (for example, the toolchain provided by `build-essential` on Debian or Ubuntu), and the Protocol Buffers compiler (`protobuf-compiler` on Debian or Ubuntu). The pinned `libnmxc` dependency generates its gRPC bindings with `protoc` during the build.
 
 The mTLS transport regression tests use the OpenSSL CLI to generate disposable test identities in private temporary directories. Ensure `openssl` is on your `PATH`; test private keys are never checked into the repository.
 
