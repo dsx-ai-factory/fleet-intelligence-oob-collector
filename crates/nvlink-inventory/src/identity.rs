@@ -7,8 +7,8 @@ use bmc_error::SanitizedErrorMessage;
 use bmc_inventory::models::NodeInventory;
 
 use crate::models::{
-    ComponentKey, ComponentType, ComputeNode, DeviceIdentityMatch, FabricLocation, Membership,
-    MembershipEvidence, MembershipState, PhysicalComputeNode, PhysicalEvidence, PhysicalGpu,
+    ComponentKey, ComponentType, ComputeNode, FabricLocation, Membership, MembershipEvidence,
+    MembershipState, PhysicalComputeNode, PhysicalDeviceEvidence, PhysicalEvidence, PhysicalGpu,
     PhysicalSwitchNode, SwitchNode, UnmatchedTarget,
 };
 
@@ -190,8 +190,7 @@ pub fn resolve_compute_memberships(
             ),
         };
         for index in indices {
-            let membership =
-                compute_membership(physical, &nmx_nodes[index], domain_uuid, state, reason);
+            let membership = compute_membership(physical, domain_uuid, state, reason);
             nmx_nodes[index].memberships.push(membership);
         }
     }
@@ -262,14 +261,7 @@ pub fn resolve_switch_memberships(
             ),
         };
         for index in indices {
-            let membership = switch_membership(
-                physical,
-                &nmx_nodes[index],
-                domain_uuid,
-                observed_at,
-                state,
-                reason,
-            );
+            let membership = switch_membership(physical, domain_uuid, observed_at, state, reason);
             nmx_nodes[index].memberships.push(membership);
         }
     }
@@ -278,59 +270,35 @@ pub fn resolve_switch_memberships(
 
 fn compute_membership(
     physical: &PhysicalComputeNode,
-    node: &ComputeNode,
     domain_uuid: &str,
     state: MembershipState,
     reason_code: &str,
 ) -> Membership {
-    let matches = if state == MembershipState::Verified {
-        physical
-            .gpus
-            .iter()
-            .map(|gpu| DeviceIdentityMatch {
-                physical_uid: format_uid(gpu.uid),
-                nmx_uid: format_uid(gpu.uid),
-                match_rule: "normalized_redfish_ibguid_equals_nmx_gpu_uid".to_string(),
-                canonical_component_uuid: gpu.processor_uuid.clone(),
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     membership(
         &physical.bmc_mac,
         &physical.observed_at,
         &physical.gpu_uids,
-        Some(node),
         domain_uuid,
         state,
         reason_code,
-        matches,
+        physical
+            .gpus
+            .iter()
+            .map(|gpu| PhysicalDeviceEvidence {
+                uid: format_uid(gpu.uid),
+                canonical_component_uuid: gpu.processor_uuid.clone(),
+            })
+            .collect(),
     )
 }
 
 fn switch_membership(
     physical: &PhysicalSwitchNode,
-    node: &SwitchNode,
     domain_uuid: &str,
     observed_at: &str,
     state: MembershipState,
     reason_code: &str,
 ) -> Membership {
-    let matches = if state == MembershipState::Verified {
-        physical
-            .asic_uids
-            .iter()
-            .map(|uid| DeviceIdentityMatch {
-                physical_uid: format_uid(*uid),
-                nmx_uid: format_uid(*uid),
-                match_rule: "normalized_nvue_asic_guid_equals_nmx_switch_uid".to_string(),
-                canonical_component_uuid: None,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     Membership {
         component_key: ComponentKey {
             bmc_mac: physical.bmc_mac.clone(),
@@ -340,25 +308,29 @@ fn switch_membership(
         reason_code: reason_code.to_string(),
         observed_at: observed_at.to_string(),
         evidence: MembershipEvidence {
-            fabric_location: Some(node.location.clone()),
+            fabric_location: None,
             expected_device_count: physical.asic_uids.len(),
-            physical_uids: physical.asic_uids.iter().copied().map(format_uid).collect(),
-            nmx_uids: node.switch_uids.clone(),
-            matches,
+            physical_devices: physical
+                .asic_uids
+                .iter()
+                .copied()
+                .map(|uid| PhysicalDeviceEvidence {
+                    uid: format_uid(uid),
+                    canonical_component_uuid: None,
+                })
+                .collect(),
         },
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn membership(
     bmc_mac: &str,
     observed_at: &str,
     physical_uids: &BTreeSet<u64>,
-    node: Option<&ComputeNode>,
     domain_uuid: &str,
     state: MembershipState,
     reason_code: &str,
-    matches: Vec<DeviceIdentityMatch>,
+    physical_devices: Vec<PhysicalDeviceEvidence>,
 ) -> Membership {
     Membership {
         component_key: ComponentKey {
@@ -369,11 +341,9 @@ fn membership(
         reason_code: reason_code.to_string(),
         observed_at: observed_at.to_string(),
         evidence: MembershipEvidence {
-            fabric_location: node.map(|node| node.location.clone()),
+            fabric_location: None,
             expected_device_count: physical_uids.len(),
-            physical_uids: physical_uids.iter().copied().map(format_uid).collect(),
-            nmx_uids: node.map(|node| node.gpu_uids.clone()).unwrap_or_default(),
-            matches,
+            physical_devices,
         },
     }
 }
@@ -389,11 +359,17 @@ fn unmatched_compute_target(
             &physical.bmc_mac,
             &physical.observed_at,
             &physical.gpu_uids,
-            None,
             "",
             state,
             reason_code,
-            Vec::new(),
+            physical
+                .gpus
+                .iter()
+                .map(|gpu| PhysicalDeviceEvidence {
+                    uid: format_uid(gpu.uid),
+                    canonical_component_uuid: gpu.processor_uuid.clone(),
+                })
+                .collect(),
         ),
     }
 }
@@ -417,9 +393,15 @@ fn unmatched_switch_target(
             evidence: MembershipEvidence {
                 fabric_location: physical.location.clone(),
                 expected_device_count: physical.asic_uids.len(),
-                physical_uids: physical.asic_uids.iter().copied().map(format_uid).collect(),
-                nmx_uids: Vec::new(),
-                matches: Vec::new(),
+                physical_devices: physical
+                    .asic_uids
+                    .iter()
+                    .copied()
+                    .map(|uid| PhysicalDeviceEvidence {
+                        uid: format_uid(uid),
+                        canonical_component_uuid: None,
+                    })
+                    .collect(),
             },
         },
     }
@@ -443,9 +425,7 @@ pub fn unavailable_switch_target(
             evidence: MembershipEvidence {
                 fabric_location: None,
                 expected_device_count: 0,
-                physical_uids: Vec::new(),
-                nmx_uids: Vec::new(),
-                matches: Vec::new(),
+                physical_devices: Vec::new(),
             },
         },
     }
@@ -559,6 +539,25 @@ mod tests {
         assert_eq!(
             nodes[0].memberships[0].domain_uuid.as_deref(),
             Some("domain")
+        );
+        let json = serde_json::to_value(&nodes[0]).unwrap();
+        assert!(json.get("location").is_some());
+        assert!(json.get("gpuUids").is_some());
+        assert!(
+            json["memberships"][0]["evidence"]
+                .get("fabricLocation")
+                .is_none()
+        );
+        assert!(json["memberships"][0]["evidence"].get("nmxUids").is_none());
+        assert!(
+            json["memberships"][0]["evidence"]
+                .get("physicalUids")
+                .is_none()
+        );
+        assert!(json["memberships"][0]["evidence"].get("matches").is_none());
+        assert_eq!(
+            json["memberships"][0]["evidence"]["physicalDevices"][0]["canonicalComponentUuid"],
+            "gpu-1"
         );
 
         let mut partial = vec![ComputeNode {

@@ -147,17 +147,13 @@ pub struct MembershipEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fabric_location: Option<FabricLocation>,
     pub expected_device_count: usize,
-    pub physical_uids: Vec<String>,
-    pub nmx_uids: Vec<String>,
-    pub matches: Vec<DeviceIdentityMatch>,
+    pub physical_devices: Vec<PhysicalDeviceEvidence>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DeviceIdentityMatch {
-    pub physical_uid: String,
-    pub nmx_uid: String,
-    pub match_rule: String,
+pub struct PhysicalDeviceEvidence {
+    pub uid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canonical_component_uuid: Option<String>,
 }

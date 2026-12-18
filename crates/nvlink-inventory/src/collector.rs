@@ -370,9 +370,7 @@ mod tests {
                     evidence: MembershipEvidence {
                         fabric_location: None,
                         expected_device_count: 1,
-                        physical_uids: vec!["0x0000000000000001".into()],
-                        nmx_uids: vec!["0x0000000000000001".into()],
-                        matches: Vec::new(),
+                        physical_devices: Vec::new(),
                     },
                 }],
             }],
