@@ -1,6 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bmc_error::SanitizedErrorMessage;
@@ -89,16 +90,12 @@ pub fn extract_compute_evidence(inventory: &NodeInventory) -> Option<PhysicalCom
         } else {
             parent_location.get_or_insert(location);
         }
-        match normalize_gpu_guid(topology.ib_guid.as_deref(), topology.lsb_ib_guid.as_deref()) {
-            Ok(Some(uid)) => {
-                by_uid.entry(uid).or_insert_with(|| PhysicalGpu {
-                    uid,
-                    processor_uuid: processor.uuid.clone(),
-                });
-            }
-            Ok(None) => {}
-            Err(error) => identity_error = Some(SanitizedErrorMessage::new(error)),
-        }
+        record_gpu_identity(
+            &mut by_uid,
+            &mut identity_error,
+            normalize_gpu_guid(topology.ib_guid.as_deref(), topology.lsb_ib_guid.as_deref()),
+            processor.uuid.as_deref(),
+        );
     }
     if by_uid.is_empty() && identity_error.is_none() {
         identity_error = Some(SanitizedErrorMessage::new(
@@ -119,6 +116,41 @@ pub fn extract_compute_evidence(inventory: &NodeInventory) -> Option<PhysicalCom
     })
 }
 
+fn record_gpu_identity(
+    by_uid: &mut BTreeMap<u64, PhysicalGpu>,
+    identity_error: &mut Option<SanitizedErrorMessage>,
+    normalized_uid: Result<Option<u64>, &'static str>,
+    processor_uuid: Option<&str>,
+) {
+    let uid = match normalized_uid {
+        Ok(Some(uid)) => uid,
+        Ok(None) => {
+            *identity_error = Some(SanitizedErrorMessage::new(
+                "Redfish GPU topology record is missing a fabric GUID",
+            ));
+            return;
+        }
+        Err(error) => {
+            *identity_error = Some(SanitizedErrorMessage::new(error));
+            return;
+        }
+    };
+    match by_uid.entry(uid) {
+        Entry::Vacant(entry) => {
+            entry.insert(PhysicalGpu {
+                uid,
+                processor_uuid: processor_uuid.map(str::to_string),
+            });
+        }
+        Entry::Occupied(entry) if entry.get().processor_uuid.as_deref() != processor_uuid => {
+            *identity_error = Some(SanitizedErrorMessage::new(
+                "Redfish GPU fabric GUID maps to multiple processor UUIDs",
+            ));
+        }
+        Entry::Occupied(_) => {}
+    }
+}
+
 pub fn build_physical_evidence(inventories: &[NodeInventory]) -> PhysicalEvidence {
     PhysicalEvidence {
         compute_nodes: inventories
@@ -134,6 +166,14 @@ pub fn resolve_compute_memberships(
 ) -> Vec<UnmatchedTarget> {
     let mut unmatched = Vec::new();
     for physical in physical_nodes {
+        if physical.identity_error.is_some() || physical.gpu_uids.is_empty() {
+            unmatched.push(unmatched_compute_target(
+                physical,
+                MembershipState::Unavailable,
+                "invalid_redfish_gpu_identity",
+            ));
+            continue;
+        }
         let exact = nmx_nodes
             .iter()
             .enumerate()
@@ -161,14 +201,6 @@ pub fn resolve_compute_memberships(
                 MembershipState::Verified,
                 "exact_gpu_identity_set_match",
             ),
-            [] if physical.identity_error.is_some() || physical.gpu_uids.is_empty() => {
-                unmatched.push(unmatched_compute_target(
-                    physical,
-                    MembershipState::Unavailable,
-                    "invalid_redfish_gpu_identity",
-                ));
-                continue;
-            }
             [] if overlaps.is_empty() => {
                 unmatched.push(unmatched_compute_target(
                     physical,
@@ -481,6 +513,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn incomplete_or_conflicting_gpu_records_mark_identity_invalid() {
+        let mut by_uid = BTreeMap::new();
+        let mut error = None;
+        record_gpu_identity(&mut by_uid, &mut error, Ok(Some(1)), Some("gpu-1"));
+        record_gpu_identity(&mut by_uid, &mut error, Ok(None), Some("gpu-2"));
+        assert!(error.is_some());
+
+        let mut by_uid = BTreeMap::new();
+        let mut error = None;
+        record_gpu_identity(&mut by_uid, &mut error, Ok(Some(1)), Some("gpu-1"));
+        record_gpu_identity(&mut by_uid, &mut error, Ok(Some(1)), Some("gpu-2"));
+        assert!(error.is_some());
+        assert_eq!(
+            by_uid.get(&1).and_then(|gpu| gpu.processor_uuid.as_deref()),
+            Some("gpu-1")
+        );
+
+        let mut by_uid = BTreeMap::new();
+        let mut error = None;
+        record_gpu_identity(&mut by_uid, &mut error, Ok(Some(1)), Some("gpu-1"));
+        record_gpu_identity(&mut by_uid, &mut error, Ok(Some(1)), Some("gpu-1"));
+        assert!(error.is_none());
+    }
+
     fn location() -> FabricLocation {
         FabricLocation {
             chassis_serial_number: "serial".into(),
@@ -544,6 +601,14 @@ mod tests {
             json["memberships"][0]["evidence"]["physicalDevices"][0]["canonicalComponentUuid"],
             "gpu-1"
         );
+
+        let mut invalid = physical.clone();
+        invalid.identity_error = Some(SanitizedErrorMessage::new("incomplete GPU evidence"));
+        let mut invalid_nodes = vec![nmx.clone()];
+        let unmatched = resolve_compute_memberships(&[invalid], &mut invalid_nodes);
+        assert_eq!(unmatched.len(), 1);
+        assert_eq!(unmatched[0].membership.state, MembershipState::Unavailable);
+        assert!(invalid_nodes[0].memberships.is_empty());
 
         let mut partial = vec![ComputeNode {
             gpu_uids: vec![format_uid(1)],

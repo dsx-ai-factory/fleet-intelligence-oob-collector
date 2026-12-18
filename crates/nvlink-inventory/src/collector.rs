@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bmc_error::SanitizedErrorMessage;
@@ -29,6 +30,7 @@ pub async fn collect_batch(
     insecure_tls: bool,
     timeout: Duration,
     validity: Duration,
+    concurrency: usize,
 ) -> Result<NvlinkBatch, Box<dyn Error + Send + Sync>> {
     if validity.is_zero() {
         return Err("NVLink snapshot validity must be greater than zero".into());
@@ -42,9 +44,9 @@ pub async fn collect_batch(
         return Ok(empty_batch());
     }
 
-    let controllers = collect_controllers(&nvos_targets, timeout).await;
+    let controllers = collect_controllers(&nvos_targets, timeout, concurrency).await;
     let (switches, nvue_errors, failed_nvue_targets) =
-        collect_switch_evidence(nvos_targets, insecure_tls, timeout).await?;
+        collect_switch_evidence(nvos_targets, insecure_tls, timeout, concurrency).await?;
     let now = OffsetDateTime::now_utc();
     let collected_at = now.format(&Rfc3339)?;
     let valid_until = (now + validity).format(&Rfc3339)?;
@@ -235,14 +237,21 @@ fn unique_unattached_targets(
 async fn collect_controllers(
     targets: &[Target],
     timeout: Duration,
+    concurrency: usize,
 ) -> Vec<nmxc::ControllerSnapshot> {
     let ips = targets
         .iter()
         .filter_map(|target| target.nvos.as_ref().map(|nvos| nvos.ip))
         .collect::<BTreeSet<_>>();
     let mut tasks = tokio::task::JoinSet::new();
+    let permits = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     for ip in ips {
+        let permits = Arc::clone(&permits);
         tasks.spawn(async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .expect("NVLink collection semaphore remains open");
             let mut result = nmxc::collect(ip, timeout).await;
             if result.is_err() {
                 tokio::time::sleep(CONTROLLER_DISCOVERY_RETRY_DELAY).await;
@@ -273,6 +282,7 @@ async fn collect_switch_evidence(
     targets: Vec<Target>,
     insecure_tls: bool,
     timeout: Duration,
+    concurrency: usize,
 ) -> Result<
     (
         Vec<crate::models::PhysicalSwitchNode>,
@@ -283,9 +293,15 @@ async fn collect_switch_evidence(
 > {
     let client = NvueClient::new(insecure_tls, timeout)?;
     let mut tasks = tokio::task::JoinSet::new();
+    let permits = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     for target in targets {
         let client = client.clone();
+        let permits = Arc::clone(&permits);
         tasks.spawn(async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .expect("NVLink collection semaphore remains open");
             let mac = target.mac.to_string();
             (mac, client.collect_switch(&target).await)
         });

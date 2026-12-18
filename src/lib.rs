@@ -445,15 +445,17 @@ async fn run_collection_cycle(
             }
             outcome.physical_evidence
         }
-        Err(err) => {
+        Err(failure) => {
             tracing::error!(
                 phase = "inventory", operation = "upload", outcome = "failed",
                 elapsed_seconds = started_at.elapsed().as_secs_f64(),
-                error = %err,
-                http_status = backend_http_status(err.as_ref()),
+                accepted_upload_count = failure.outcome.accepted_uploads,
+                failed_upload_count = failure.outcome.failed_uploads,
+                error = %failure.error,
+                http_status = backend_http_status(failure.error.as_ref()),
                 "inventory backend sync failed; continuing remaining collection phases"
             );
-            PhysicalEvidence::default()
+            failure.outcome.physical_evidence
         }
     };
     if shutdown.is_requested() {
@@ -554,6 +556,7 @@ async fn collect_and_upload_nvlink(
             options.insecure_tls,
             timeout,
             validity,
+            options.target_concurrency,
         ) => result.map_err(|error| -> Box<dyn Error> { error }),
     }?;
     if batch.data.is_empty() {
@@ -1060,9 +1063,10 @@ async fn collect_and_upload_inventory(
     targets: Vec<config::Target>,
     retry: InventoryRetry,
     shutdown: Shutdown,
-) -> Result<InventorySyncOutcome, Box<dyn Error>> {
+) -> Result<InventorySyncOutcome, InventorySyncFailure> {
     tracing::info!(target_count = targets.len(), "inventory collection started");
-    let mut backend_sink = InventoryBackendSink::new(endpoint, session.jwt(), collector_config)?;
+    let mut backend_sink = InventoryBackendSink::new(endpoint, session.jwt(), collector_config)
+        .map_err(InventorySyncFailure::without_progress)?;
     let timeout = Duration::from_secs(options.timeout_seconds);
     let target_concurrency = options.target_concurrency.max(1);
     let dispatcher = Arc::clone(&retry.dispatcher);
@@ -1071,7 +1075,8 @@ async fn collect_and_upload_inventory(
         timeout,
         dispatcher,
         retry.bmc_proxy.as_ref(),
-    )?
+    )
+    .map_err(InventorySyncFailure::without_progress)?
     .with_latency_probe(
         LatencyProbe::for_run(options.latency_probe, TcpProbeConfig::default()).await,
     );
@@ -1104,7 +1109,19 @@ async fn collect_and_upload_inventory(
         summary.add(summarize_inventory_collection(&batch));
         let exportable_count = batch.len();
         let (uploaded, upload_result) =
-            upload_inventory_batch(&mut backend_sink, session, batch, &upload_shutdown).await?;
+            match upload_inventory_batch(&mut backend_sink, session, batch, &upload_shutdown).await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    failed_uploads += exportable_count;
+                    return Err(InventorySyncFailure::with_progress(
+                        error,
+                        accepted_uploads,
+                        failed_uploads,
+                        compute_evidence,
+                    ));
+                }
+            };
         match upload_result {
             Ok(outcome) => {
                 for (index, inventory) in uploaded.iter().enumerate() {
@@ -1146,12 +1163,20 @@ async fn collect_and_upload_inventory(
             }
         }
     }
-    producer
+    let producer_result = producer
         .join_next()
         .await
         .expect("inventory producer was started")
-        .map_err(|err| format!("inventory collection task failed: {err}"))?
-        .map_err(|err| -> Box<dyn Error> { err.into() })?;
+        .map_err(|err| format!("inventory collection task failed: {err}"))
+        .and_then(|result| result.map_err(str::to_string));
+    if let Err(error) = producer_result {
+        return Err(InventorySyncFailure::with_progress(
+            error.into(),
+            accepted_uploads,
+            failed_uploads,
+            compute_evidence,
+        ));
+    }
 
     if summary.partial > 0 || summary.failed > 0 {
         tracing::warn!(
@@ -1170,13 +1195,11 @@ async fn collect_and_upload_inventory(
             "inventory collection completed"
         );
     }
-    Ok(InventorySyncOutcome {
+    Ok(inventory_sync_outcome(
         accepted_uploads,
         failed_uploads,
-        physical_evidence: PhysicalEvidence {
-            compute_nodes: compute_evidence,
-        },
-    })
+        compute_evidence,
+    ))
 }
 
 /// Resolves current credentials for an inventory target.
@@ -1447,6 +1470,46 @@ struct InventorySyncOutcome {
     physical_evidence: PhysicalEvidence,
 }
 
+struct InventorySyncFailure {
+    error: Box<dyn Error>,
+    outcome: InventorySyncOutcome,
+}
+
+impl InventorySyncFailure {
+    fn without_progress(error: Box<dyn Error>) -> Self {
+        Self {
+            error,
+            outcome: inventory_sync_outcome(0, 0, Vec::new()),
+        }
+    }
+
+    fn with_progress(
+        error: Box<dyn Error>,
+        accepted_uploads: usize,
+        failed_uploads: usize,
+        compute_evidence: Vec<nvlink_inventory::models::PhysicalComputeNode>,
+    ) -> Self {
+        Self {
+            error,
+            outcome: inventory_sync_outcome(accepted_uploads, failed_uploads, compute_evidence),
+        }
+    }
+}
+
+fn inventory_sync_outcome(
+    accepted_uploads: usize,
+    failed_uploads: usize,
+    compute_evidence: Vec<nvlink_inventory::models::PhysicalComputeNode>,
+) -> InventorySyncOutcome {
+    InventorySyncOutcome {
+        accepted_uploads,
+        failed_uploads,
+        physical_evidence: PhysicalEvidence {
+            compute_nodes: compute_evidence,
+        },
+    }
+}
+
 #[derive(Debug, Default, Eq, PartialEq)]
 struct InventoryCollectionSummary {
     total: usize,
@@ -1702,6 +1765,31 @@ mod tests {
             nvlink_snapshot_validity(0),
             Duration::from_secs(60 * 60 + 1)
         );
+    }
+
+    #[test]
+    fn inventory_failure_preserves_collected_compute_evidence() {
+        let compute = nvlink_inventory::models::PhysicalComputeNode {
+            bmc_mac: "00:11:22:33:44:55".into(),
+            observed_at: "2026-01-01T00:00:00Z".into(),
+            gpu_uids: Default::default(),
+            gpus: Vec::new(),
+            chassis_serial_number: None,
+            tray_index: None,
+            slot_id: None,
+            host_id: None,
+            identity_error: None,
+        };
+        let failure = InventorySyncFailure::with_progress(
+            std::io::Error::other("re-enrollment failed").into(),
+            1,
+            1,
+            vec![compute],
+        );
+
+        assert_eq!(failure.outcome.accepted_uploads, 1);
+        assert_eq!(failure.outcome.failed_uploads, 1);
+        assert_eq!(failure.outcome.physical_evidence.compute_nodes.len(), 1);
     }
 
     #[tokio::test]

@@ -9312,8 +9312,6 @@ The `cfg_aliases!` macro uses a lot of the code from [`tectonic_cfg_support::tar
     SOFTWARE.
 ---
 
-Shared dependency notice D003=========================================================
-
 combine (4.6.10)
 License: MIT
 URL: https://crates.io/crates/combine
@@ -9830,8 +9828,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-Shared dependency notice D006=========================================================
-
 icu_locale_core (2.4.0)
 License: Unicode-3.0
 URL: https://crates.io/crates/icu_locale_core
@@ -9883,8 +9879,6 @@ SPDX-License-Identifier: Unicode-3.0
 
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-
-Shared dependency notice D009=========================================================
 
 itertools (0.15.0)
 License: MIT OR Apache-2.0
@@ -10799,8 +10793,6 @@ SPDX-License-Identifier: Unicode-3.0
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
-Shared dependency notice D036=========================================================
-
 tokio-stream (0.1.19)
 License: MIT
 URL: https://crates.io/crates/tokio-stream
@@ -11116,8 +11108,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-Shared dependency notice D051=========================================================
-
 wasm-bindgen (0.2.130)
 License: MIT OR Apache-2.0
 URL: https://crates.io/crates/wasm-bindgen
@@ -11352,8 +11342,6 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-Shared dependency notice D052=========================================================
-
 writeable (0.6.4)
 License: Unicode-3.0
 URL: https://crates.io/crates/writeable
@@ -11405,8 +11393,6 @@ SPDX-License-Identifier: Unicode-3.0
 
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-
-Shared dependency notice D054=========================================================
 
 yoke (0.8.4)
 License: Unicode-3.0
@@ -11460,8 +11446,6 @@ SPDX-License-Identifier: Unicode-3.0
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
-Shared dependency notice D055=========================================================
-
 yoke-derive (0.8.4)
 License: Unicode-3.0
 URL: https://crates.io/crates/yoke-derive
@@ -11513,8 +11497,6 @@ SPDX-License-Identifier: Unicode-3.0
 
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-
-Shared dependency notice D056=========================================================
 
 zerovec (0.11.9)
 License: Unicode-3.0
@@ -11568,8 +11550,6 @@ SPDX-License-Identifier: Unicode-3.0
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
-Shared dependency notice D060=========================================================
-
 zerovec-derive (0.11.7)
 License: Unicode-3.0
 URL: https://crates.io/crates/zerovec-derive
@@ -11621,8 +11601,6 @@ SPDX-License-Identifier: Unicode-3.0
 
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-
-Shared dependency notice D061
 
 =========================================================
 

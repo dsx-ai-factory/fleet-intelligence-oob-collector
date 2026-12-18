@@ -79,7 +79,8 @@ pub async fn collect(
             .iter()
             .map(|node| node.switch_uids.len())
             .sum::<usize>()
-            == catalog.switch_asic_records;
+            == catalog.switch_asic_records
+        && switch_uids_are_unique(&catalog.switch_nodes);
     let state = if !repeated_read_matched {
         CatalogState::Unstable
     } else if !count_matches {
@@ -349,11 +350,7 @@ fn map_catalog(
                 .as_ref()
                 .ok_or("GetSwitchNodeInfoList record missing loc")?;
             let key = LocationKey::from_info(location)?;
-            let uids = switch_uids
-                .iter()
-                .find(|(candidate, _)| candidate.same_position(&key))
-                .map(|(_, uids)| uids.clone())
-                .unwrap_or_default();
+            let uids = take_switch_uids(&mut switch_uids, &key);
             Ok(SwitchNode {
                 location: key.to_location(),
                 expected_asic_count: node.num_switches,
@@ -373,6 +370,27 @@ fn map_catalog(
         switch_nodes,
         switch_asic_records: switch_infos.len(),
     })
+}
+
+fn switch_uids_are_unique(nodes: &[SwitchNode]) -> bool {
+    let mut unique = BTreeSet::new();
+    nodes
+        .iter()
+        .flat_map(|node| &node.switch_uids)
+        .all(|uid| unique.insert(uid))
+}
+
+fn take_switch_uids(
+    buckets: &mut BTreeMap<LocationKey, BTreeSet<u64>>,
+    node: &LocationKey,
+) -> BTreeSet<u64> {
+    let bucket = buckets
+        .keys()
+        .find(|candidate| candidate.same_position(node))
+        .cloned();
+    bucket
+        .and_then(|bucket| buckets.remove(&bucket))
+        .unwrap_or_default()
 }
 
 fn location_key(location: &FabricLocation) -> (&str, u64, u64, u64, u64) {
@@ -541,5 +559,34 @@ mod tests {
                 .to_string()
                 .contains("application version changed")
         );
+    }
+
+    #[test]
+    fn switch_asic_buckets_are_consumed_once_and_uids_are_globally_unique() {
+        let position = |slot_id| LocationKey {
+            chassis_serial_number: "serial".into(),
+            tray_index: 1,
+            chassis_id: 1,
+            slot_id,
+            host_id: 1,
+        };
+        let mut buckets = BTreeMap::from([
+            (position(1), BTreeSet::from([10])),
+            (position(2), BTreeSet::from([20])),
+        ]);
+        assert_eq!(
+            take_switch_uids(&mut buckets, &position(1)),
+            BTreeSet::from([10])
+        );
+        assert!(take_switch_uids(&mut buckets, &position(1)).is_empty());
+        assert_eq!(buckets.len(), 1);
+
+        let node = |slot_id| SwitchNode {
+            location: position(slot_id).to_location(),
+            expected_asic_count: 1,
+            switch_uids: vec![format_uid(10)],
+            memberships: Vec::new(),
+        };
+        assert!(!switch_uids_are_unique(&[node(1), node(2)]));
     }
 }
