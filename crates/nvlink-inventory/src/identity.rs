@@ -129,7 +129,6 @@ pub fn build_physical_evidence(inventories: &[NodeInventory]) -> PhysicalEvidenc
 }
 
 pub fn resolve_compute_memberships(
-    domain_uuid: &str,
     physical_nodes: &[PhysicalComputeNode],
     nmx_nodes: &mut [ComputeNode],
 ) -> Vec<UnmatchedTarget> {
@@ -190,7 +189,7 @@ pub fn resolve_compute_memberships(
             ),
         };
         for index in indices {
-            let membership = compute_membership(physical, domain_uuid, state, reason);
+            let membership = compute_membership(physical, state, reason);
             nmx_nodes[index].memberships.push(membership);
         }
     }
@@ -198,7 +197,6 @@ pub fn resolve_compute_memberships(
 }
 
 pub fn resolve_switch_memberships(
-    domain_uuid: &str,
     observed_at: &str,
     physical_nodes: &[PhysicalSwitchNode],
     nmx_nodes: &mut [SwitchNode],
@@ -261,7 +259,7 @@ pub fn resolve_switch_memberships(
             ),
         };
         for index in indices {
-            let membership = switch_membership(physical, domain_uuid, observed_at, state, reason);
+            let membership = switch_membership(physical, observed_at, state, reason);
             nmx_nodes[index].memberships.push(membership);
         }
     }
@@ -270,7 +268,6 @@ pub fn resolve_switch_memberships(
 
 fn compute_membership(
     physical: &PhysicalComputeNode,
-    domain_uuid: &str,
     state: MembershipState,
     reason_code: &str,
 ) -> Membership {
@@ -278,7 +275,6 @@ fn compute_membership(
         &physical.bmc_mac,
         &physical.observed_at,
         &physical.gpu_uids,
-        domain_uuid,
         state,
         reason_code,
         physical
@@ -294,7 +290,6 @@ fn compute_membership(
 
 fn switch_membership(
     physical: &PhysicalSwitchNode,
-    domain_uuid: &str,
     observed_at: &str,
     state: MembershipState,
     reason_code: &str,
@@ -303,7 +298,6 @@ fn switch_membership(
         component_key: ComponentKey {
             bmc_mac: physical.bmc_mac.clone(),
         },
-        domain_uuid: (state == MembershipState::Verified).then(|| domain_uuid.to_string()),
         state,
         reason_code: reason_code.to_string(),
         observed_at: observed_at.to_string(),
@@ -327,7 +321,6 @@ fn membership(
     bmc_mac: &str,
     observed_at: &str,
     physical_uids: &BTreeSet<u64>,
-    domain_uuid: &str,
     state: MembershipState,
     reason_code: &str,
     physical_devices: Vec<PhysicalDeviceEvidence>,
@@ -336,7 +329,6 @@ fn membership(
         component_key: ComponentKey {
             bmc_mac: bmc_mac.to_string(),
         },
-        domain_uuid: (state == MembershipState::Verified).then(|| domain_uuid.to_string()),
         state,
         reason_code: reason_code.to_string(),
         observed_at: observed_at.to_string(),
@@ -359,7 +351,6 @@ fn unmatched_compute_target(
             &physical.bmc_mac,
             &physical.observed_at,
             &physical.gpu_uids,
-            "",
             state,
             reason_code,
             physical
@@ -386,7 +377,6 @@ fn unmatched_switch_target(
             component_key: ComponentKey {
                 bmc_mac: physical.bmc_mac.clone(),
             },
-            domain_uuid: None,
             state,
             reason_code: reason_code.to_string(),
             observed_at: observed_at.to_string(),
@@ -418,7 +408,6 @@ pub fn unavailable_switch_target(
             component_key: ComponentKey {
                 bmc_mac: bmc_mac.to_string(),
             },
-            domain_uuid: None,
             state: MembershipState::Unavailable,
             reason_code: reason_code.to_string(),
             observed_at: observed_at.to_string(),
@@ -531,18 +520,14 @@ mod tests {
             memberships: Vec::new(),
         };
         let mut nodes = vec![nmx.clone()];
-        let unmatched =
-            resolve_compute_memberships("domain", std::slice::from_ref(&physical), &mut nodes);
+        let unmatched = resolve_compute_memberships(std::slice::from_ref(&physical), &mut nodes);
         assert!(unmatched.is_empty());
         assert_eq!(nodes[0].memberships.len(), 1);
         assert_eq!(nodes[0].memberships[0].state, MembershipState::Verified);
-        assert_eq!(
-            nodes[0].memberships[0].domain_uuid.as_deref(),
-            Some("domain")
-        );
         let json = serde_json::to_value(&nodes[0]).unwrap();
         assert!(json.get("location").is_some());
         assert!(json.get("gpuUids").is_some());
+        assert!(json["memberships"][0].get("domainUuid").is_none());
         assert!(
             json["memberships"][0]["evidence"]
                 .get("fabricLocation")
@@ -564,10 +549,9 @@ mod tests {
             gpu_uids: vec![format_uid(1)],
             ..nmx
         }];
-        let unmatched = resolve_compute_memberships("domain", &[physical], &mut partial);
+        let unmatched = resolve_compute_memberships(&[physical], &mut partial);
         assert!(unmatched.is_empty());
         assert_eq!(partial[0].memberships[0].state, MembershipState::Unresolved);
-        assert!(partial[0].memberships[0].domain_uuid.is_none());
     }
 
     #[test]
@@ -584,12 +568,8 @@ mod tests {
             memberships: Vec::new(),
         };
         let mut nodes = vec![fabric.clone()];
-        let unmatched = resolve_switch_memberships(
-            "domain",
-            "now",
-            std::slice::from_ref(&physical),
-            &mut nodes,
-        );
+        let unmatched =
+            resolve_switch_memberships("now", std::slice::from_ref(&physical), &mut nodes);
         assert!(unmatched.is_empty());
         assert_eq!(nodes[0].memberships.len(), 1);
         assert_eq!(nodes[0].memberships[0].state, MembershipState::Verified);
@@ -597,10 +577,9 @@ mod tests {
         let mut wrong_location = fabric;
         wrong_location.location.slot_id += 1;
         let mut nodes = vec![wrong_location];
-        let unmatched = resolve_switch_memberships("domain", "now", &[physical], &mut nodes);
+        let unmatched = resolve_switch_memberships("now", &[physical], &mut nodes);
         assert!(unmatched.is_empty());
         assert_eq!(nodes[0].memberships[0].state, MembershipState::Unresolved);
-        assert!(nodes[0].memberships[0].domain_uuid.is_none());
     }
 
     #[test]
@@ -623,10 +602,9 @@ mod tests {
             memberships: Vec::new(),
         };
         let mut nodes = vec![nmx];
-        let unmatched = resolve_compute_memberships("domain", &[physical], &mut nodes);
+        let unmatched = resolve_compute_memberships(&[physical], &mut nodes);
         assert_eq!(unmatched.len(), 1);
         assert_eq!(unmatched[0].membership.state, MembershipState::Unavailable);
-        assert!(unmatched[0].membership.domain_uuid.is_none());
         assert!(nodes[0].memberships.is_empty());
     }
 }

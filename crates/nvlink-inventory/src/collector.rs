@@ -78,12 +78,10 @@ pub async fn collect_batch(
             let mut errors = nvue_errors.clone();
             if matches!(controller.catalog_status.state, CatalogState::Complete) {
                 let _ = resolve_compute_memberships(
-                    &domain_uuid,
                     &physical_evidence.compute_nodes,
                     &mut controller.catalog.compute_nodes,
                 );
                 let _ = resolve_switch_memberships(
-                    &domain_uuid,
                     &collected_at,
                     &switches,
                     &mut controller.catalog.switch_nodes,
@@ -115,10 +113,9 @@ pub async fn collect_batch(
 
     let mut no_compute_nodes = Vec::new();
     let mut unmatched_targets =
-        resolve_compute_memberships("", &physical_evidence.compute_nodes, &mut no_compute_nodes);
+        resolve_compute_memberships(&physical_evidence.compute_nodes, &mut no_compute_nodes);
     let mut no_switch_nodes = Vec::new();
     unmatched_targets.extend(resolve_switch_memberships(
-        "",
         &collected_at,
         &switches,
         &mut no_switch_nodes,
@@ -193,7 +190,6 @@ fn reconcile_cross_domain_memberships(snapshots: &mut [FabricSnapshot]) {
                     .is_some_and(|count| *count > 1)
                 {
                     membership.state = MembershipState::Conflicting;
-                    membership.domain_uuid = None;
                     membership.reason_code =
                         "multiple_nmx_domains_match_component_identity".to_string();
                 }
@@ -363,7 +359,6 @@ mod tests {
                     component_key: ComponentKey {
                         bmc_mac: "00:11:22:33:44:55".into(),
                     },
-                    domain_uuid: (state == MembershipState::Verified).then(|| domain.to_string()),
                     state,
                     reason_code: "fixture".into(),
                     observed_at: "2026-01-01T00:00:00Z".into(),
@@ -406,7 +401,6 @@ mod tests {
         for snapshot in snapshots {
             let membership = &snapshot.compute_nodes[0].memberships[0];
             assert_eq!(membership.state, MembershipState::Conflicting);
-            assert!(membership.domain_uuid.is_none());
             assert_eq!(
                 membership.reason_code,
                 "multiple_nmx_domains_match_component_identity"

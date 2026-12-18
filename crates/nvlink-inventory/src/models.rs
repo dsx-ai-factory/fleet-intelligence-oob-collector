@@ -103,7 +103,6 @@ pub struct SwitchNode {
 #[serde(rename_all = "camelCase")]
 pub struct Membership {
     pub component_key: ComponentKey,
-    pub domain_uuid: Option<String>,
     pub state: MembershipState,
     pub reason_code: String,
     pub observed_at: String,
