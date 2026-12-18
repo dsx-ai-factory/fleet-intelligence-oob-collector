@@ -120,6 +120,27 @@ impl CredentialStore {
             .unwrap_or_default();
         Ok(BasicAuthCredentials { username, password })
     }
+
+    /// Resolve a named profile without applying BMC-MAC overrides. Use this for
+    /// a management endpoint, such as NVOS, that shares a target record with a
+    /// distinct BMC account.
+    pub fn resolve_profile(
+        &self,
+        profile: &str,
+    ) -> Result<BasicAuthCredentials, EndpointSourceError> {
+        let fields = self
+            .profiles
+            .get(profile)
+            .ok_or_else(|| format!("unknown credentials_profile {profile:?}"))?;
+        let username = fields
+            .username
+            .clone()
+            .ok_or_else(|| format!("no username configured in profile {profile:?}"))?;
+        Ok(BasicAuthCredentials {
+            username,
+            password: fields.password.clone().unwrap_or_default(),
+        })
+    }
 }
 
 /// BMC credentials resolved from the shared JSON secret file.
@@ -185,6 +206,9 @@ mod tests {
                 .to_string()
                 .contains("no username configured")
         );
+        let profile = store.resolve_profile("compute").unwrap();
+        assert_eq!(profile.username, "fixture-user");
+        assert_eq!(profile.password, "fixture-password");
     }
 
     #[test]

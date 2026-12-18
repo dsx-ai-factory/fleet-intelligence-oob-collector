@@ -37,6 +37,7 @@ pub struct BackendEndpoints {
     pub base_url: String,
     pub enroll_endpoint: String,
     pub oob_nodes_endpoint: String,
+    pub nvlink_fabrics_endpoint: String,
     pub nonce_path: String,
     pub attestation_path: String,
 }
@@ -49,6 +50,7 @@ impl BackendEndpoints {
         if base_url.ends_with("/v1/agent")
             || base_url.ends_with("/v1/agent/enroll")
             || base_url.ends_with("/v1/agent/oob_nodes")
+            || base_url.ends_with("/v1/agent/oob_nvlink_fabrics")
         {
             return Err(
                 "backend URL must be the API base URL without a /v1/agent path suffix".into(),
@@ -59,6 +61,9 @@ impl BackendEndpoints {
         Ok(Self {
             enroll_endpoint: base.append_endpoint("v1/agent/enroll").to_string(),
             oob_nodes_endpoint: base.append_endpoint("v1/agent/oob_nodes").to_string(),
+            nvlink_fabrics_endpoint: base
+                .append_endpoint("v1/agent/oob_nvlink_fabrics")
+                .to_string(),
             nonce_path: attestation_config::defaults::DEFAULT_BACKEND_NONCE_PATH.to_string(),
             attestation_path: attestation_config::defaults::DEFAULT_BACKEND_ATTESTATION_PATH
                 .to_string(),
@@ -170,6 +175,10 @@ mod tests {
         assert_eq!(
             endpoints.oob_nodes_endpoint,
             "https://api.example.com/v1/agent/oob_nodes"
+        );
+        assert_eq!(
+            endpoints.nvlink_fabrics_endpoint,
+            "https://api.example.com/v1/agent/oob_nvlink_fabrics"
         );
         assert_eq!(endpoints.base_url, "https://api.example.com");
     }

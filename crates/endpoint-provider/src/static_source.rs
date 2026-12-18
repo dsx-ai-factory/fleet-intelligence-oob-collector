@@ -10,7 +10,24 @@ use async_trait::async_trait;
 use mac_address::MacAddress;
 use serde::Deserialize;
 
-use super::{Endpoint, EndpointKind, EndpointSnapshot, EndpointSource, EndpointSourceError};
+use super::{
+    Endpoint, EndpointKind, EndpointSnapshot, EndpointSource, EndpointSourceError, NvosEndpoint,
+};
+
+const DEFAULT_NVOS_PORT: u16 = 443;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NvosEndpointConfig {
+    ip: IpAddr,
+    #[serde(default = "default_nvos_port")]
+    port: u16,
+    credentials_profile: String,
+}
+
+const fn default_nvos_port() -> u16 {
+    DEFAULT_NVOS_PORT
+}
 
 /// Static discovery settings for one endpoint, without resolved BMC credentials.
 /// Deserialize these records from the endpoint section of a caller's configuration.
@@ -32,6 +49,8 @@ pub struct StaticEndpointConfig {
     #[serde(default)]
     credentials_profile: Option<String>,
     #[serde(default)]
+    nvos: Option<NvosEndpointConfig>,
+    #[serde(default)]
     labels: BTreeMap<String, String>,
 }
 
@@ -45,6 +64,25 @@ impl StaticEndpointConfig {
             .trim()
             .parse::<MacAddress>()
             .map_err(|error| format!("{context}.mac is invalid: {error}"))?;
+        let nvos = self
+            .nvos
+            .map(|nvos| -> Result<NvosEndpoint, EndpointSourceError> {
+                if nvos.port == 0 {
+                    return Err(format!("{context}.nvos.port must be greater than zero").into());
+                }
+                let credentials_profile = nvos.credentials_profile.trim();
+                if credentials_profile.is_empty() {
+                    return Err(
+                        format!("{context}.nvos.credentials_profile cannot be blank").into(),
+                    );
+                }
+                Ok(NvosEndpoint {
+                    ip: nvos.ip,
+                    port: nvos.port,
+                    credentials_profile: credentials_profile.to_string(),
+                })
+            })
+            .transpose()?;
         Ok(Endpoint {
             kind: self.kind.unwrap_or_default(),
             name: self.name,
@@ -54,6 +92,7 @@ impl StaticEndpointConfig {
             port: self.port,
             mac,
             credentials_profile: self.credentials_profile,
+            nvos,
             labels: self.labels,
         })
     }
@@ -185,6 +224,49 @@ mod tests {
                 serde_json::from_value::<StaticEndpointConfig>(endpoint).is_err(),
                 "{field}"
             );
+        }
+    }
+
+    #[test]
+    fn static_config_parses_optional_nvos_endpoint() {
+        let config = serde_json::from_value(serde_json::json!([{
+            "kind": "nvswitch",
+            "ip": "192.0.2.10",
+            "mac": "00:11:22:33:44:55",
+            "nvos": {
+                "ip": "192.0.2.20",
+                "credentials_profile": "switch-nvos"
+            }
+        }]))
+        .unwrap();
+        let source = StaticEndpointSource::from_config(config, "targets").unwrap();
+        let nvos = source.endpoints()[0].nvos.as_ref().unwrap();
+        assert_eq!(nvos.ip, "192.0.2.20".parse::<IpAddr>().unwrap());
+        assert_eq!(nvos.port, 443);
+        assert_eq!(nvos.credentials_profile, "switch-nvos");
+    }
+
+    #[test]
+    fn static_config_rejects_invalid_nvos_endpoint() {
+        for nvos in [
+            serde_json::json!({
+                "ip": "192.0.2.20",
+                "port": 0,
+                "credentials_profile": "switch-nvos"
+            }),
+            serde_json::json!({
+                "ip": "192.0.2.20",
+                "credentials_profile": " "
+            }),
+        ] {
+            let config = serde_json::from_value(serde_json::json!([{
+                "kind": "nvswitch",
+                "ip": "192.0.2.10",
+                "mac": "00:11:22:33:44:55",
+                "nvos": nvos
+            }]))
+            .unwrap();
+            assert!(StaticEndpointSource::from_config(config, "targets").is_err());
         }
     }
 }

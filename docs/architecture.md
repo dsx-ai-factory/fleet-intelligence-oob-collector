@@ -14,8 +14,9 @@ With static targets, the collector and bundled NICo health read the same target 
 
 ```text
 target list + credentials file
-    ├─► OOB collector ──► Fleet Intelligence inventory and attestation APIs
-    │       └─ request scheduler ──► BMC Redfish endpoints
+    ├─► OOB collector ──► Fleet Intelligence inventory, attestation, and NVLink APIs
+    │       ├─ request scheduler ──► BMC Redfish endpoints
+    │       └─ NVLink resolver ──► NVOS/NVUE and the discovered NMX-C controller
     │
     └─► NICo config generator ──► NICo hardware health
                                              │
@@ -37,8 +38,11 @@ When the collector starts, it exchanges its service key for a Fleet Intelligence
 1. **Reload configuration.** In static mode, the collector re-reads the target list and BMC credentials file. In NICo mode, it discovers the current targets and reads the proxy TLS files for each collection phase. If the new configuration is invalid, it skips the cycle rather than collect from an outdated target list.
 2. **Collect inventory.** The collector reads many BMCs in parallel and uploads finished nodes in small batches while collection continues. A batch is sent when it has as many nodes as `bmcCollector.targetConcurrency`, after 30 seconds, or when inventory collection ends.
 3. **Measure latency.** After reading each BMC, the collector measures how long a TCP connection to it takes and includes the result in that node's inventory. See [network latency measurement](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/bmc-inventory/README.md#network-latency-measurement).
-4. **Collect attestation.** For each BMC, the collector asks Fleet Intelligence for a one-time nonce, collects signed GPU evidence from the BMC, and uploads it. This step runs even if some inventory failed. Fleet Intelligence verifies the evidence against the model and firmware details from inventory, so a machine's inventory must have been uploaded at least once.
-5. **Wait.** The collector waits for `bmcCollector.intervalSeconds` (24 hours by default), then starts the next cycle.
+4. **Collect NVLink-domain inventory.** When at least one static NVSwitch target has an NVOS endpoint, the collector discovers the available NMX-C domains and compares their fabric inventory with physical identity collected from Redfish and NVUE. It uploads current component-to-domain results separately from node inventory. A failure is logged as an NVLink phase failure and does not prevent attestation. See the [implementation notes](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/CONTRIBUTING.md#implementation-notes) for matching and validation rules.
+5. **Collect attestation.** For each BMC, the collector asks Fleet Intelligence for a one-time nonce, collects signed GPU evidence from the BMC, and uploads it. This step runs even if some inventory or NVLink collection failed. Fleet Intelligence verifies the evidence against the model and firmware details from inventory, so a machine's inventory must have been uploaded at least once.
+6. **Wait.** The collector waits for `bmcCollector.intervalSeconds` (24 hours by default), then starts the next cycle.
+
+The collector sends NVLink results to `PUT /v1/agent/oob_nvlink_fabrics`, using the same backend session as inventory and attestation. Results remain valid for the configured collection interval plus one hour. If no NMX-C controller is discovered, the collector logs the failure and skips the upload; unmatched-target diagnostics produced without a domain snapshot therefore do not reach Fleet Intelligence. This phase does not collect rack entities, partitions, domain health, ports, or links.
 
 On `SIGINT` or `SIGTERM`, the collector stops collecting, uploads the inventory it has already finished, completes uploads that are in progress, and exits. It doesn't start new attestation uploads.
 

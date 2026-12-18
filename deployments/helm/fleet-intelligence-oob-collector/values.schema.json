@@ -102,10 +102,27 @@
               },
               "name": {"type": "string", "pattern": ".*\\S.*"},
               "credentialsProfile": {"type": "string", "pattern": ".*\\S.*"},
+              "nvos": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["address", "credentialsProfile"],
+                "properties": {
+                  "address": {"type": "string", "anyOf": [{"format": "ipv4"}, {"format": "ipv6"}]},
+                  "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                  "credentialsProfile": {"type": "string", "pattern": ".*\\S.*"}
+                }
+              },
               "computeZone": {"type": "string", "pattern": ".*\\S.*"},
               "nodeGroup": {"type": "string", "pattern": ".*\\S.*"},
               "labels": {"$ref": "#/definitions/labels"}
-            }
+            },
+            "allOf": [{
+              "if": {"required": ["nvos"]},
+              "then": {
+                "required": ["kind"],
+                "properties": {"kind": {"const": "nvswitch"}}
+              }
+            }]
           }
         },
         "computeZone": {"type": "string", "pattern": "^$|.*\\S.*"},

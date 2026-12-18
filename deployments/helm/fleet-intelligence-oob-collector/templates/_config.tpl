@@ -104,6 +104,7 @@ mac = {{ .mac | toJson }}
 {{ end }}{{ with trim (.computeZone | default "") }}compute_zone = {{ toJson . }}
 {{ end }}{{ with trim (.nodeGroup | default "") }}node_group = {{ toJson . }}
 {{ end }}{{ with trim (.credentialsProfile | default "") }}credentials_profile = {{ toJson . }}
+{{ end }}{{ with .nvos }}nvos = { ip = {{ .address | toJson }}, port = {{ .port | default 443 }}, credentials_profile = {{ .credentialsProfile | toJson }} }
 {{ end }}{{ include "fleet-intelligence-oob-collector.tomlLabels" (default dict .labels) }}
 {{ end }}
 {{- end -}}

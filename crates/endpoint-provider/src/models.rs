@@ -35,6 +35,9 @@ pub struct Endpoint {
     pub mac: MacAddress,
     /// A reference into the separate credential store, never credential values.
     pub credentials_profile: Option<String>,
+    /// Optional NVOS management endpoint. This is meaningful only for a static
+    /// NVSwitch target and remains credential-free until collector finalization.
+    pub nvos: Option<NvosEndpoint>,
     /// Provider/user labels only. Derived labels are built during finalization.
     pub labels: BTreeMap<String, String>,
 }
@@ -49,6 +52,14 @@ impl Endpoint {
             (IpAddr::V6(ip), None) => format!("[{ip}]"),
         }
     }
+}
+
+/// Credential-free NVOS connection metadata for one NVSwitch target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NvosEndpoint {
+    pub ip: IpAddr,
+    pub port: u16,
+    pub credentials_profile: String,
 }
 
 /// Shared immutable listing. Cloning a snapshot does not copy its endpoints.

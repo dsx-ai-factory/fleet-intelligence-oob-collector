@@ -47,6 +47,7 @@ use bmc_inventory::sink::{
 };
 use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource, TcpProbeConfig};
 use futures::stream::{self, Stream, StreamExt};
+use nvlink_inventory::models::PhysicalEvidence;
 use tokio::sync::watch;
 
 use backend::{
@@ -59,6 +60,7 @@ pub const DEFAULT_BMC_MAX_IN_FLIGHT: u32 = 2;
 pub const DEFAULT_BMC_REQUESTS_PER_SECOND: u64 = 10;
 pub const DEFAULT_BMC_BURST: u64 = 10;
 pub const DEFAULT_INVENTORY_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
+const NVLINK_VALIDITY_GRACE: Duration = Duration::from_secs(60 * 60);
 const WORKFLOW_QUEUE_CAPACITY: usize = 256;
 const MAX_LOGGED_BMC_MACS: usize = 8;
 const INVENTORY_EXPORT_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
@@ -67,6 +69,10 @@ const INVENTORY_EXPORT_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 /// short account lockout to expire, so a transient outage does not cost a
 /// target the whole cycle.
 pub const DEFAULT_TARGET_RETRY_DELAY_SECONDS: u64 = 5 * 60;
+
+fn nvlink_snapshot_validity(interval_seconds: u64) -> Duration {
+    Duration::from_secs(interval_seconds.max(1)).saturating_add(NVLINK_VALIDITY_GRACE)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InventoryFormat {
@@ -317,9 +323,8 @@ async fn run_runtime_until_shutdown(
     };
     tracing::info!("backend enrollment succeeded");
     let interval = std::time::Duration::from_secs(options.interval_seconds.max(1));
-
     // Reuse startup validation as the first cycle's snapshot. Later cycles reload
-    // once, before dispatcher synchronization or either collection phase.
+    // once, before dispatcher synchronization or any collection phase.
     let mut initial_config = Some(target_config);
     loop {
         if shutdown.is_requested() {
@@ -370,8 +375,8 @@ async fn run_runtime_until_shutdown(
 }
 
 /// A cycle shares one target snapshot; a BMC 401 can refresh credentials in place.
-/// Inventory runs first to enroll new sources, but its failure must not prevent
-/// attesting sources already enrolled by MAC in an earlier cycle.
+/// Inventory supplies fresh identity evidence to NVLink resolution. A failure in
+/// either phase must not prevent attesting sources enrolled in an earlier cycle.
 async fn run_collection_cycle(
     options: &RuntimeOptions,
     collector_config: &CollectorConfig,
@@ -395,7 +400,12 @@ async fn run_collection_cycle(
     // Each cycle reloads credentials, so give every BMC one fresh attempt.
     dispatcher.clear_credential_rejections();
     let attestation_targets = build_attestation_targets(&targets);
-    match collect_and_upload_inventory(
+    let nvlink_targets = targets
+        .iter()
+        .filter(|target| target.nvos.is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let physical_evidence = match collect_and_upload_inventory(
         options.inventory.clone(),
         collector_config,
         endpoints.oob_nodes_endpoint.clone(),
@@ -422,24 +432,58 @@ async fn run_collection_cycle(
     )
     .await
     {
-        Ok(outcome) if outcome.failed_uploads > 0 => tracing::warn!(
-            elapsed_seconds = started_at.elapsed().as_secs_f64(),
-            accepted_upload_count = outcome.accepted_uploads,
-            failed_upload_count = outcome.failed_uploads,
-            "inventory backend sync completed with failed node exports"
-        ),
-        Ok(outcome) => tracing::info!(
-            elapsed_seconds = started_at.elapsed().as_secs_f64(),
-            accepted_upload_count = outcome.accepted_uploads,
-            "inventory backend sync completed"
-        ),
-        Err(err) => tracing::error!(
-            phase = "inventory", operation = "upload", outcome = "failed",
-            elapsed_seconds = started_at.elapsed().as_secs_f64(),
-            error = %err,
-            http_status = backend_http_status(err.as_ref()),
-            "inventory backend sync failed; attempting attestation for configured sources"
-        ),
+        Ok(outcome) => {
+            if outcome.failed_uploads > 0 {
+                tracing::warn!(
+                    elapsed_seconds = started_at.elapsed().as_secs_f64(),
+                    accepted_upload_count = outcome.accepted_uploads,
+                    failed_upload_count = outcome.failed_uploads,
+                    "inventory backend sync completed with failed node exports"
+                );
+            } else {
+                tracing::info!(
+                    elapsed_seconds = started_at.elapsed().as_secs_f64(),
+                    accepted_upload_count = outcome.accepted_uploads,
+                    "inventory backend sync completed"
+                );
+            }
+            outcome.physical_evidence
+        }
+        Err(failure) => {
+            tracing::error!(
+                phase = "inventory", operation = "upload", outcome = "failed",
+                elapsed_seconds = started_at.elapsed().as_secs_f64(),
+                accepted_upload_count = failure.outcome.accepted_uploads,
+                failed_upload_count = failure.outcome.failed_uploads,
+                error = %failure.error,
+                http_status = backend_http_status(failure.error.as_ref()),
+                "inventory backend sync failed; continuing remaining collection phases"
+            );
+            failure.outcome.physical_evidence
+        }
+    };
+    if shutdown.is_requested() {
+        return Ok(());
+    }
+    if !nvlink_targets.is_empty()
+        && let Err(error) = collect_and_upload_nvlink(
+            &options.inventory,
+            endpoints,
+            session,
+            &nvlink_targets,
+            &physical_evidence,
+            nvlink_snapshot_validity(options.interval_seconds),
+            shutdown.clone(),
+        )
+        .await
+    {
+        tracing::error!(
+            phase = "nvlink",
+            operation = "collection_or_upload",
+            outcome = "failed",
+            error = %SanitizedErrorMessage::new(error.to_string()),
+            "NVLink inventory phase failed; continuing with attestation"
+        );
     }
     if shutdown.is_requested() {
         return Ok(());
@@ -494,6 +538,74 @@ async fn run_collection_cycle(
             "attestation backend sync completed"
         );
     }
+    Ok(())
+}
+
+async fn collect_and_upload_nvlink(
+    options: &InventoryOptions,
+    endpoints: &BackendEndpoints,
+    session: &mut BackendSession,
+    targets: &[config::Target],
+    physical_evidence: &PhysicalEvidence,
+    validity: Duration,
+    mut shutdown: Shutdown,
+) -> Result<(), Box<dyn Error>> {
+    let timeout = Duration::from_secs(options.timeout_seconds);
+    let batch = tokio::select! {
+        biased;
+        () = shutdown.wait() => return Ok(()),
+        result = nvlink_inventory::collect_batch(
+            targets,
+            physical_evidence,
+            options.insecure_tls,
+            timeout,
+            validity,
+            options.target_concurrency,
+        ) => result.map_err(|error| -> Box<dyn Error> { error }),
+    }?;
+    if batch.data.is_empty() {
+        tracing::warn!(
+            phase = "nvlink",
+            operation = "controller_discovery",
+            outcome = "unavailable",
+            "no configured NVOS endpoint returned a complete NMX-C identity catalog"
+        );
+        return Ok(());
+    }
+
+    let mut sink = nvlink_inventory::backend::BackendSink::new(
+        &endpoints.nvlink_fabrics_endpoint,
+        session.jwt(),
+        timeout,
+    )
+    .map_err(|error| -> Box<dyn Error> { error })?;
+    let mut result = tokio::select! {
+        biased;
+        () = shutdown.wait() => return Ok(()),
+        result = sink.write(&batch) => result,
+    };
+    if result.as_ref().is_err_and(|error| {
+        error
+            .downcast_ref::<nvlink_inventory::backend::NvlinkBackendError>()
+            .is_some_and(|error| error.status() == 401)
+    }) {
+        tokio::select! {
+            biased;
+            () = shutdown.wait() => return Ok(()),
+            result = session.reenroll() => result?,
+        }
+        sink.set_jwt(session.jwt());
+        result = tokio::select! {
+            biased;
+            () = shutdown.wait() => return Ok(()),
+            result = sink.write(&batch) => result,
+        };
+    }
+    result.map_err(|error| -> Box<dyn Error> { error })?;
+    tracing::info!(
+        domain_count = batch.data.len(),
+        "NVLink inventory backend sync completed"
+    );
     Ok(())
 }
 
@@ -1075,9 +1187,10 @@ async fn collect_and_upload_inventory(
     targets: Vec<config::Target>,
     retry: InventoryRetry,
     shutdown: Shutdown,
-) -> Result<InventorySyncOutcome, Box<dyn Error>> {
+) -> Result<InventorySyncOutcome, InventorySyncFailure> {
     tracing::info!(target_count = targets.len(), "inventory collection started");
-    let mut backend_sink = InventoryBackendSink::new(endpoint, session.jwt(), collector_config)?;
+    let mut backend_sink = InventoryBackendSink::new(endpoint, session.jwt(), collector_config)
+        .map_err(InventorySyncFailure::without_progress)?;
     let timeout = Duration::from_secs(options.timeout_seconds);
     let target_concurrency = options.target_concurrency.max(1);
     let dispatcher = Arc::clone(&retry.dispatcher);
@@ -1086,7 +1199,8 @@ async fn collect_and_upload_inventory(
         timeout,
         dispatcher,
         retry.bmc_proxy.as_ref(),
-    )?
+    )
+    .map_err(InventorySyncFailure::without_progress)?
     .with_latency_probe(
         LatencyProbe::for_run(options.latency_probe, TcpProbeConfig::default()).await,
     );
@@ -1103,6 +1217,7 @@ async fn collect_and_upload_inventory(
     let mut accepted_uploads = 0;
     let mut summary = InventoryCollectionSummary::default();
     let mut failed_uploads = 0;
+    let mut compute_evidence = Vec::new();
     loop {
         let batch =
             receive_inventory_batch(&mut rx, target_concurrency, INVENTORY_EXPORT_FLUSH_INTERVAL)
@@ -1110,10 +1225,27 @@ async fn collect_and_upload_inventory(
         if batch.is_empty() {
             break;
         }
+        compute_evidence.extend(
+            batch
+                .iter()
+                .filter_map(nvlink_inventory::identity::extract_compute_evidence),
+        );
         summary.add(summarize_inventory_collection(&batch));
         let exportable_count = batch.len();
         let (uploaded, upload_result) =
-            upload_inventory_batch(&mut backend_sink, session, batch, &upload_shutdown).await?;
+            match upload_inventory_batch(&mut backend_sink, session, batch, &upload_shutdown).await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    failed_uploads += exportable_count;
+                    return Err(InventorySyncFailure::with_progress(
+                        error,
+                        accepted_uploads,
+                        failed_uploads,
+                        compute_evidence,
+                    ));
+                }
+            };
         match upload_result {
             Ok(outcome) => {
                 for (index, inventory) in uploaded.iter().enumerate() {
@@ -1155,12 +1287,20 @@ async fn collect_and_upload_inventory(
             }
         }
     }
-    producer
+    let producer_result = producer
         .join_next()
         .await
         .expect("inventory producer was started")
-        .map_err(|err| format!("inventory collection task failed: {err}"))?
-        .map_err(|err| -> Box<dyn Error> { err.into() })?;
+        .map_err(|err| format!("inventory collection task failed: {err}"))
+        .and_then(|result| result.map_err(str::to_string));
+    if let Err(error) = producer_result {
+        return Err(InventorySyncFailure::with_progress(
+            error.into(),
+            accepted_uploads,
+            failed_uploads,
+            compute_evidence,
+        ));
+    }
 
     if summary.partial > 0 || summary.failed > 0 {
         tracing::warn!(
@@ -1179,10 +1319,11 @@ async fn collect_and_upload_inventory(
             "inventory collection completed"
         );
     }
-    Ok(InventorySyncOutcome {
+    Ok(inventory_sync_outcome(
         accepted_uploads,
         failed_uploads,
-    })
+        compute_evidence,
+    ))
 }
 
 /// Resolves current credentials for an inventory target.
@@ -1450,6 +1591,47 @@ fn log_inventory_upload(inventory: &NodeInventory, outcome: BackendNodeOutcome<'
 struct InventorySyncOutcome {
     accepted_uploads: usize,
     failed_uploads: usize,
+    physical_evidence: PhysicalEvidence,
+}
+
+struct InventorySyncFailure {
+    error: Box<dyn Error>,
+    outcome: InventorySyncOutcome,
+}
+
+impl InventorySyncFailure {
+    fn without_progress(error: Box<dyn Error>) -> Self {
+        Self {
+            error,
+            outcome: inventory_sync_outcome(0, 0, Vec::new()),
+        }
+    }
+
+    fn with_progress(
+        error: Box<dyn Error>,
+        accepted_uploads: usize,
+        failed_uploads: usize,
+        compute_evidence: Vec<nvlink_inventory::models::PhysicalComputeNode>,
+    ) -> Self {
+        Self {
+            error,
+            outcome: inventory_sync_outcome(accepted_uploads, failed_uploads, compute_evidence),
+        }
+    }
+}
+
+fn inventory_sync_outcome(
+    accepted_uploads: usize,
+    failed_uploads: usize,
+    compute_evidence: Vec<nvlink_inventory::models::PhysicalComputeNode>,
+) -> InventorySyncOutcome {
+    InventorySyncOutcome {
+        accepted_uploads,
+        failed_uploads,
+        physical_evidence: PhysicalEvidence {
+            compute_nodes: compute_evidence,
+        },
+    }
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -1696,6 +1878,43 @@ mod tests {
     use bmc_inventory::models::{DomainError, InventorySourceInfo};
 
     use super::*;
+
+    #[test]
+    fn nvlink_validity_tracks_collection_interval_with_grace() {
+        assert_eq!(
+            nvlink_snapshot_validity(DEFAULT_INVENTORY_INTERVAL_SECONDS),
+            Duration::from_secs(25 * 60 * 60)
+        );
+        assert_eq!(
+            nvlink_snapshot_validity(0),
+            Duration::from_secs(60 * 60 + 1)
+        );
+    }
+
+    #[test]
+    fn inventory_failure_preserves_collected_compute_evidence() {
+        let compute = nvlink_inventory::models::PhysicalComputeNode {
+            bmc_mac: "00:11:22:33:44:55".into(),
+            observed_at: "2026-01-01T00:00:00Z".into(),
+            gpu_uids: Default::default(),
+            gpus: Vec::new(),
+            chassis_serial_number: None,
+            tray_index: None,
+            slot_id: None,
+            host_id: None,
+            identity_error: None,
+        };
+        let failure = InventorySyncFailure::with_progress(
+            std::io::Error::other("re-enrollment failed").into(),
+            1,
+            1,
+            vec![compute],
+        );
+
+        assert_eq!(failure.outcome.accepted_uploads, 1);
+        assert_eq!(failure.outcome.failed_uploads, 1);
+        assert_eq!(failure.outcome.physical_evidence.compute_nodes.len(), 1);
+    }
 
     #[tokio::test]
     async fn shutdown_interrupts_backend_retry_delay() {
@@ -2308,6 +2527,7 @@ mod tests {
             credentials_profile: None,
             username: "user".to_string(),
             password: "bad".to_string(),
+            nvos: None,
             labels: Default::default(),
         };
         let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
@@ -2411,6 +2631,7 @@ mod tests {
             credentials_profile: None,
             username: String::new(),
             password: String::new(),
+            nvos: None,
             labels: Default::default(),
         };
         let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
@@ -2450,6 +2671,7 @@ mod tests {
                 credentials_profile: None,
                 username: "user".to_string(),
                 password: password.to_string(),
+                nvos: None,
                 labels: Default::default(),
             };
             let dispatcher = Arc::new(

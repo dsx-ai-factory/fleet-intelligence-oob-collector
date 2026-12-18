@@ -8,7 +8,7 @@ FROM --platform=$TARGETPLATFORM rust:1.95.0-alpine AS builder
 ARG VERSION
 
 WORKDIR /src
-RUN apk add --no-cache build-base file
+RUN apk add --no-cache build-base file protobuf-dev
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src

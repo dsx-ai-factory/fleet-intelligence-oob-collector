@@ -278,6 +278,7 @@ mod tests {
             credentials_profile: None,
             username: "user".to_string(),
             password: "password".to_string(),
+            nvos: None,
             labels: Default::default(),
         };
 
@@ -376,6 +377,7 @@ mod tests {
             credentials_profile: None,
             username: "must-not-send".into(),
             password: "must-not-send".into(),
+            nvos: None,
             labels: Default::default(),
         };
         let inventory = source.collect(target.clone()).await;
@@ -490,6 +492,7 @@ mod tests {
             credentials_profile: None,
             username: "user".to_string(),
             password: "password".to_string(),
+            nvos: None,
             labels: Default::default(),
         };
 
@@ -547,6 +550,7 @@ mod tests {
             credentials_profile: None,
             username: "user".to_string(),
             password: "password".to_string(),
+            nvos: None,
             labels: Default::default(),
         };
 

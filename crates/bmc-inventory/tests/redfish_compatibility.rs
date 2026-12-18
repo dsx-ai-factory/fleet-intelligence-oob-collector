@@ -116,6 +116,7 @@ impl Fixture {
                 credentials_profile: None,
                 username: "fixture".into(),
                 password: "fixture".into(),
+                nvos: None,
                 labels: Default::default(),
             },
             requests,
