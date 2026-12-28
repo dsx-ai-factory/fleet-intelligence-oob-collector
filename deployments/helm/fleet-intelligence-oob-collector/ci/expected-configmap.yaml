@@ -33,26 +33,23 @@ data:
 
     [[targets]]
     kind = "compute"
-    name = "node-01"
-    labels = {  }
-    [targets.bmc]
     ip = "192.0.2.10"
     mac = "00:11:22:33:44:55"
+    name = "node-01"
     credentials_profile = "bmc"
+    labels = {  }
 
     [[targets]]
     kind = "nvswitch"
-    name = "switch-01"
-    labels = {  }
-    [targets.bmc]
     ip = "192.0.2.11"
     mac = "00:11:22:33:44:56"
+    name = "switch-01"
     credentials_profile = "switch"
+    labels = {  }
 
     [[targets]]
     kind = "power_shelf"
-    name = "shelf-01"
-    labels = {  }
-    [targets.bmc]
     ip = "192.0.2.12"
     mac = "00:11:22:33:44:57"
+    name = "shelf-01"
+    labels = {  }

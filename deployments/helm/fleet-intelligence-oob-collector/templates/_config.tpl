@@ -97,15 +97,13 @@ file = "/run/secrets/bmc/credentials.json"
 {{ range .Values.inventory.targets }}
 [[targets]]
 kind = {{ default "unknown" .kind | toJson }}
-{{ with trim (.name | default "") }}name = {{ toJson . }}
+ip = {{ .address | toJson }}
+mac = {{ .mac | toJson }}
+{{ with .port }}port = {{ . }}
+{{ end }}{{ with trim (.name | default "") }}name = {{ toJson . }}
 {{ end }}{{ with trim (.computeZone | default "") }}compute_zone = {{ toJson . }}
 {{ end }}{{ with trim (.nodeGroup | default "") }}node_group = {{ toJson . }}
+{{ end }}{{ with trim (.credentialsProfile | default "") }}credentials_profile = {{ toJson . }}
 {{ end }}{{ include "fleet-intelligence-oob-collector.tomlLabels" (default dict .labels) }}
-[targets.bmc]
-ip = {{ .bmc.ip | toJson }}
-mac = {{ .bmc.mac | toJson }}
-{{ with .bmc.port }}port = {{ . }}
-{{ end }}{{ with trim (.bmc.credentialsProfile | default "") }}credentials_profile = {{ toJson . }}
-{{ end -}}
 {{ end }}
 {{- end -}}

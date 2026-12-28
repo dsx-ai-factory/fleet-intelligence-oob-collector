@@ -146,7 +146,7 @@ affinity:
 {{- end -}}
 {{- $seen := dict -}}
 {{- range .Values.inventory.targets -}}
-{{- $mac := upper (replace "-" "" (replace ":" "" .bmc.mac)) -}}
+{{- $mac := upper (replace "-" "" (replace ":" "" .mac)) -}}
 {{- if hasKey $seen $mac -}}{{- fail "inventory.targets contains a duplicate BMC MAC" -}}{{- end -}}
 {{- $_ := set $seen $mac true -}}
 {{- end -}}

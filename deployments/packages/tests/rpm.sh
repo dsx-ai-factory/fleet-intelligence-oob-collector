@@ -55,7 +55,6 @@ logs_sse_max_backoff_seconds = 60
 file = "/etc/fleetint-oob/credentials/credentials.json"
 [[targets]]
 kind = "compute"
-[targets.bmc]
 credentials_profile = "bmc"
 ip = "127.0.0.1"
 mac = "02:00:00:00:00:01"

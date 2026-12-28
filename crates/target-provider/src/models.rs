@@ -23,7 +23,7 @@ pub enum TargetKind {
 }
 
 /// One managed device with its placement and credential-free management connection.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct Target {
     pub kind: TargetKind,
     pub name: Option<String>,
@@ -36,11 +36,10 @@ pub struct Target {
 }
 
 /// Connection details for a target's BMC. The MAC identifies the device to Fleet Intelligence.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct BmcEndpoint {
     pub ip: IpAddr,
     pub port: Option<u16>,
-    #[serde(serialize_with = "serialize_mac")]
     pub mac: MacAddress,
     /// A reference into the separate credential store, never credential values.
     pub credentials_profile: Option<String>,
@@ -64,10 +63,6 @@ pub(crate) fn parse_bmc_mac(value: &str) -> Option<MacAddress> {
         return None;
     }
     value.parse().ok()
-}
-
-fn serialize_mac<S: serde::Serializer>(mac: &MacAddress, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(mac)
 }
 
 impl BmcEndpoint {

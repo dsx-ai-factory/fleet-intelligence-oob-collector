@@ -66,7 +66,23 @@ pub fn write_discovery_json(
     targets: &[Target],
     mut output: impl std::io::Write,
 ) -> Result<(), TargetSourceError> {
-    serde_json::to_writer_pretty(&mut output, targets)?;
+    // Keep the CLI contract independent of the internal target structure.
+    let records: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            serde_json::json!({
+                "ip": target.bmc.ip,
+                "mac": target.bmc.mac.to_string(),
+                "name": target.name,
+                "kind": target.kind,
+                "compute_zone": target.compute_zone,
+                "node_group": target.node_group,
+                "labels": target.labels,
+                "credentials_profile": target.bmc.credentials_profile,
+            })
+        })
+        .collect();
+    serde_json::to_writer_pretty(&mut output, &records)?;
     output.write_all(b"\n")?;
     Ok(())
 }
@@ -90,14 +106,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovery_keeps_device_metadata_separate_from_the_bmc_connection() {
+    fn discovery_preserves_flat_fields_and_omits_the_connection_port() {
         let config = serde_json::from_value(serde_json::json!([{
             "kind": "nvswitch", "name": "switch-1", "node_group": "row-1",
-            "labels": {"rack": "a"},
-            "bmc": {
-                "ip": "2001:db8::1", "port": 8443,
-                "mac": "02-aB-00-00-00-01", "credentials_profile": "switch"
-            }
+            "labels": {"rack": "a"}, "ip": "2001:db8::1", "port": 8443,
+            "mac": "02-aB-00-00-00-01", "credentials_profile": "switch"
         }]))
         .unwrap();
         let source = StaticTargetSource::from_config(config, "targets").unwrap();
@@ -108,10 +121,8 @@ mod tests {
             serde_json::json!([{
                 "kind": "nvswitch", "name": "switch-1", "node_group": "row-1",
                 "compute_zone": null, "labels": {"rack": "a"},
-                "bmc": {
-                    "ip": "2001:db8::1", "port": 8443, "mac": "02:AB:00:00:00:01",
-                    "credentials_profile": "switch"
-                }
+                "ip": "2001:db8::1", "mac": "02:AB:00:00:00:01",
+                "credentials_profile": "switch"
             }])
         );
     }
@@ -121,7 +132,7 @@ mod tests {
         let records = tokio::spawn(async {
             let name = normalize_value("name", Some(" node-01 ".into()))?;
             let config = serde_json::from_value(serde_json::json!([{
-                "bmc": {"ip": "192.0.2.1", "mac": "00:11:22:33:44:55"}, "name": name
+                "ip": "192.0.2.1", "mac": "00:11:22:33:44:55", "name": name
             }]))?;
             let source = StaticTargetSource::from_config(config, "targets")?;
             let targets = source.discover().await?;

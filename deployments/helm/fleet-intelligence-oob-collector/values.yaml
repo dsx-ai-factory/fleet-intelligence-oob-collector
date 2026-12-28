@@ -3,14 +3,13 @@
 
 # Shared hardware inventory.
 inventory:
-  # bmc.ip is the BMC IP. bmc.mac also keys credential overrides.
+  # address is the BMC IP; mac also keys credential overrides.
   targets: []
   # - kind: compute # compute | nvswitch | power_shelf | unknown
   #   name: node-01
-  #   bmc:
-  #     ip: 192.0.2.10
-  #     mac: "00:11:22:33:44:55"
-  #     credentialsProfile: compute # Profile name in the credentials file.
+  #   address: 192.0.2.10
+  #   mac: "00:11:22:33:44:55"
+  #   credentialsProfile: compute # Profile name in the credentials file.
   computeZone: "" # Default compute zone for every static target; leave empty for NICo.
   nodeGroup: "" # Default node group for every static target; leave empty for NICo.
   labels: {} # Default labels applied to every target.

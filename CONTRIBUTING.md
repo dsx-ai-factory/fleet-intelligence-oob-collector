@@ -111,22 +111,21 @@ file = "credentials.json"
 [[targets]]
 kind = "compute"
 name = "node-01"
-labels = { rack = "rack-12" }
-[targets.bmc]
 ip = "192.0.2.10"
 port = 443
 mac = "00:11:22:33:44:55"
 credentials_profile = "compute"
+labels = { rack = "rack-12" }
 ```
 
 | TOML field | Helm value |
 | --- | --- |
 | `compute_zone`, `node_group`, `labels` | `inventory.computeZone`, `inventory.nodeGroup`, `inventory.labels` |
 | `credentials.file` | Set by the chart to the mounted Secret. A relative path is resolved from the directory containing the TOML file. |
-| `targets[].bmc.ip` | `inventory.targets[].bmc.ip` |
-| `targets[].bmc.credentials_profile` | `inventory.targets[].bmc.credentialsProfile` |
+| `targets[].ip` | `inventory.targets[].address` |
+| `targets[].credentials_profile` | `inventory.targets[].credentialsProfile` |
 | `targets[].compute_zone`, `targets[].node_group` | `inventory.targets[].computeZone`, `inventory.targets[].nodeGroup` |
-| `targets[].kind`, `name`, `bmc.port`, `bmc.mac`, `labels` | Same names under `inventory.targets[]` |
+| `targets[].kind`, `name`, `port`, `mac`, `labels` | Same names under `inventory.targets[]` |
 
 Unlike Helm, the TOML file accepts a MAC with mixed separators. The collector reports MACs as uppercase with colons and doesn't rewrite the file.
 
@@ -138,7 +137,7 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 
 | Command | What it does |
 | --- | --- |
-| `discover` | Lists devices without reading BMC passwords or querying hardware. Each JSON array entry has a nested `bmc` object with `ip`, `port`, `mac`, and `credentials_profile`. |
+| `discover` | Lists devices without reading BMC passwords or querying hardware. Each JSON array entry includes `ip`, `mac`, and `credentials_profile` alongside device metadata. |
 | `inventory` | Collects once and prints a table. Add `--format json` for JSON or `--detail` for more columns. |
 | `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. |
 | `render-nico-config --output nico.toml` | Generates NICo configuration that references the credentials file without copying passwords. The Helm chart runs it in NICo's init container. |

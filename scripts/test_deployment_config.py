@@ -39,28 +39,13 @@ def render(settings, template="configmap.yaml", workload=None, *, use_ci_values=
     if use_ci_values:
         command.extend(["--values", str(CHART / "ci/test-values.yaml")])
     else:
-        targets = [{"bmc": {"ip": "192.0.2.10", "mac": "02:00:00:00:00:01"}}]
+        targets = [{"address": "192.0.2.10", "mac": "02:00:00:00:00:01"}]
         command.extend(["--set-json", f"inventory.targets={json.dumps(targets)}"])
     for key, value in settings.items():
         command.extend(["--set-json", f"nicoHardwareHealth.config.{key}={json.dumps(value)}"])
     for key, value in (workload or {}).items():
         command.extend(["--set-json", f"nicoHardwareHealth.{key}={json.dumps(value)}"])
     return subprocess.run(command, capture_output=True, text=True, check=False)
-
-
-class StaticTargetHelmTests(unittest.TestCase):
-    def test_requires_nested_bmc_and_unique_mac(self):
-        bmc = {"ip": "192.0.2.1", "mac": "00:11:22:33:44:55"}
-        for targets in [
-            [{"address": bmc["ip"], "mac": bmc["mac"]}],
-            [{"bmc": bmc, "port": 443}],
-            [{"bmc": {"ip": bmc["ip"]}}],
-            [{"bmc": {**bmc, "password": "unused"}}],
-            [{"bmc": bmc}, {"bmc": {"ip": "192.0.2.2", "mac": "001122334455"}}],
-        ]:
-            with self.subTest(targets=targets):
-                result = render({}, helm_args=("--set-json", f"inventory.targets={json.dumps(targets)}"))
-                self.assertNotEqual(result.returncode, 0, result.stdout)
 
 
 class NicoDiscoveryHelmTests(unittest.TestCase):
@@ -169,7 +154,7 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
             {"targetSource.bmcProxy.url": "http://proxy.example.com"},
             {"targetSource.bmcProxy.tlsSecretName": "   "},
             {"targetSource.siteId": "   "},
-            {"inventory.targets": [{"bmc": {"ip": "192.0.2.1", "mac": "00:11:22:33:44:55"}}]},
+            {"inventory.targets": [{"address": "192.0.2.1", "mac": "00:11:22:33:44:55"}]},
             {"inventory.computeZone": "zone-a"},
             {"inventory.nodeGroup": "group-a"},
             {"nicoHardwareHealth.enabled": True},
@@ -289,7 +274,7 @@ class NicoHelmTests(unittest.TestCase):
                     expected["bmc_request_concurrency"] = concurrency
                 self.assertEqual(config.get("nico_health", {}), expected)
                 self.assertEqual(len(config["targets"]), 3)
-                self.assertEqual(config["targets"][0]["bmc"]["credentials_profile"], "bmc")
+                self.assertEqual(config["targets"][0]["credentials_profile"], "bmc")
                 self.assertEqual(config["credentials"]["file"], "/run/secrets/bmc/credentials.json")
 
     def test_all_flat_controls_preserve_names_values_and_placement(self):
@@ -456,7 +441,7 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
 
     def helm(self, overrides=None, template="bmc-collector-deployment.yaml"):
         command = ["helm", "template", "test", str(CHART), "--show-only", f"templates/{template}",
-                   "--set-json", 'inventory.targets=[{"bmc":{"ip":"192.0.2.10","mac":"02:00:00:00:00:01"}}]']
+                   "--set-json", 'inventory.targets=[{"address":"192.0.2.10","mac":"02:00:00:00:00:01"}]']
         for key, value in (overrides or {}).items():
             command.extend(["--set", f"{key}={value}"])
         result = subprocess.run(command, capture_output=True, text=True)

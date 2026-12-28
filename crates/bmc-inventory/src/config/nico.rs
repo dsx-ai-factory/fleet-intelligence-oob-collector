@@ -289,12 +289,12 @@ mod tests {
             node_group = "gb200-training"
 
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "compute"
             name = "node-01"
-            bmc.ip = "10.0.0.1"
-            bmc.mac = " AA-BB-CC-DD-EE-FF "
-            bmc.port = 8443
+            ip = "10.0.0.1"
+            mac = " AA-BB-CC-DD-EE-FF "
+            port = 8443
             labels = { site = "dev" }
             "#,
             "test.toml",
@@ -381,9 +381,9 @@ mod tests {
             logs_auto_retry_sse_after_downgrade = false
 
             [[targets]]
-            bmc.credentials_profile = "bmc"
-            bmc.ip = "192.0.2.10"
-            bmc.mac = "02:00:00:00:00:01"
+            credentials_profile = "bmc"
+            ip = "192.0.2.10"
+            mac = "02:00:00:00:00:01"
             "#,
             "test.toml",
         )
@@ -418,7 +418,7 @@ mod tests {
         let settings = include_str!("../../tests/fixtures/nico-health-settings.toml");
         let settings = settings.replace("\n[", "\n[nico_health.");
         let collector = parse_test_config(
-            &format!("[nico_health]\n{settings}\n[[targets]]\nbmc.ip = '192.0.2.1'\nbmc.mac = '00:11:22:33:44:55'\nbmc.credentials_profile = 'bmc'"),
+            &format!("[nico_health]\n{settings}\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\ncredentials_profile = 'bmc'"),
             "test.toml",
         ).unwrap();
         let native = render_nico_config(&collector, &NicoConfigOptions::default()).unwrap();
@@ -462,7 +462,7 @@ mod tests {
             }
             let collector = parse_test_config(
                 &format!(
-                    "{settings}\n[[targets]]\nbmc.ip = '192.0.2.1'\nbmc.mac = '00:11:22:33:44:55'\nbmc.credentials_profile = 'bmc'"
+                    "{settings}\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\ncredentials_profile = 'bmc'"
                 ),
                 "test.toml",
             ).expect("collector config");
@@ -524,28 +524,28 @@ mod tests {
         let collector = parse_test_config(
             r#"
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "unknown"
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "02:00:0a:00:00:01"
+            ip = "10.0.0.1"
+            mac = "02:00:0a:00:00:01"
 
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "compute"
-            bmc.ip = "10.0.0.2"
-            bmc.mac = "02:00:0a:00:00:02"
+            ip = "10.0.0.2"
+            mac = "02:00:0a:00:00:02"
 
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "nvswitch"
-            bmc.ip = "10.0.0.3"
-            bmc.mac = "02:00:0a:00:00:03"
+            ip = "10.0.0.3"
+            mac = "02:00:0a:00:00:03"
 
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "power_shelf"
-            bmc.ip = "10.0.0.4"
-            bmc.mac = "02:00:0a:00:00:04"
+            ip = "10.0.0.4"
+            mac = "02:00:0a:00:00:04"
             "#,
             "test.toml",
         )
@@ -573,10 +573,10 @@ mod tests {
         let collector = parse_test_config(
             r#"
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "compute"
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "02:00:0a:00:00:01"
+            ip = "10.0.0.1"
+            mac = "02:00:0a:00:00:01"
             "#,
             "test.toml",
         )
@@ -620,10 +620,10 @@ mod tests {
             firmware_refresh_interval_seconds = 7200
 
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "compute"
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "02:00:0a:00:00:01"
+            ip = "10.0.0.1"
+            mac = "02:00:0a:00:00:01"
             "#,
             "test.toml",
         )
@@ -658,10 +658,10 @@ mod tests {
         let collector = parse_test_config(
             r#"
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "compute"
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "02:00:0a:00:00:01"
+            ip = "10.0.0.1"
+            mac = "02:00:0a:00:00:01"
             "#,
             "test.toml",
         )
@@ -687,10 +687,10 @@ mod tests {
         let collector = parse_test_config(
             r#"
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "compute"
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "02:00:0a:00:00:01"
+            ip = "10.0.0.1"
+            mac = "02:00:0a:00:00:01"
             "#,
             "test.toml",
         )
@@ -707,10 +707,10 @@ mod tests {
         let collector = parse_test_config(
             r#"
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "compute"
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "02:00:0a:00:00:01"
+            ip = "10.0.0.1"
+            mac = "02:00:0a:00:00:01"
             "#,
             "test.toml",
         )
@@ -730,10 +730,10 @@ mod tests {
         let collector = parse_test_config(
             r#"
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "compute"
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "02:00:0a:00:00:01"
+            ip = "10.0.0.1"
+            mac = "02:00:0a:00:00:01"
             "#,
             "test.toml",
         )
@@ -765,10 +765,10 @@ mod tests {
         let collector = parse_test_config(
             r#"
             [[targets]]
-            bmc.credentials_profile = "bmc"
+            credentials_profile = "bmc"
             kind = "compute"
-            bmc.ip = "2001:db8::1"
-            bmc.mac = "00:11:22:33:44:55"
+            ip = "2001:db8::1"
+            mac = "00:11:22:33:44:55"
             "#,
             "test.toml",
         )

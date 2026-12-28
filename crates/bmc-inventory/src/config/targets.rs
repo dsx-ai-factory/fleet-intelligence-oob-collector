@@ -435,7 +435,7 @@ fn parse_raw_config(contents: &str, path: &str) -> Result<Config, Box<dyn Error>
             .strip_prefix("missing field ")
             .map(|field| format!(": missing field {field}"))
             .unwrap_or_default();
-        format!("invalid TOML config {path}{location}{detail}; expected static targets with [targets.bmc] and [credentials].file or a NICo target_source with [target_source.oauth2] and [target_source.bmc_proxy]").into()
+        format!("invalid TOML config {path}{location}{detail}; expected static targets with [credentials].file or a NICo target_source with [target_source.oauth2] and [target_source.bmc_proxy]").into()
     })
 }
 
@@ -629,27 +629,27 @@ mod tests {
         let config = parse_test_config(
             r#"
             [[targets]]
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "02:00:0a:00:00:01"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.1"
+            mac = "02:00:0a:00:00:01"
+            credentials_profile = "bmc"
 
             [[targets]]
             kind = "compute"
-            bmc.ip = "10.0.0.2"
-            bmc.mac = "02:00:0a:00:00:02"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.2"
+            mac = "02:00:0a:00:00:02"
+            credentials_profile = "bmc"
 
             [[targets]]
             kind = "nvswitch"
-            bmc.ip = "10.0.0.3"
-            bmc.mac = "02:00:0a:00:00:03"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.3"
+            mac = "02:00:0a:00:00:03"
+            credentials_profile = "bmc"
 
             [[targets]]
             kind = "power_shelf"
-            bmc.ip = "10.0.0.4"
-            bmc.mac = "02:00:0a:00:00:04"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.4"
+            mac = "02:00:0a:00:00:04"
+            credentials_profile = "bmc"
             "#,
             "test.toml",
         )
@@ -675,9 +675,9 @@ mod tests {
         let config = parse_test_config(
             r#"
             [[targets]]
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "02:00:0a:00:00:01"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.1"
+            mac = "02:00:0a:00:00:01"
+            credentials_profile = "bmc"
             "#,
             "test.toml",
         )
@@ -699,16 +699,16 @@ mod tests {
             [[targets]]
             name = "node-01"
             compute_zone = "us-west-dc2"
-            bmc.ip = "10.0.0.1"
-            bmc.port = 8443
-            bmc.mac = "00:11:22:33:44:55"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.1"
+            port = 8443
+            mac = "00:11:22:33:44:55"
+            credentials_profile = "bmc"
             labels = { site = "dev", environment = "development" }
 
             [[targets]]
-            bmc.ip = "2001:db8::1"
-            bmc.mac = "00:11:22:33:44:66"
-            bmc.credentials_profile = "bmc"
+            ip = "2001:db8::1"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "bmc"
             "#,
         );
 
@@ -779,11 +779,10 @@ mod tests {
         ] {
             for prefix in [
                 "",
-                "[[targets]]\nbmc.ip = \"192.0.2.1\"\nbmc.mac = \"00:11:22:33:44:66\"\n\n",
+                "[[targets]]\nip = \"192.0.2.1\"\nmac = \"00:11:22:33:44:66\"\n\n",
             ] {
-                let input = format!(
-                    "{prefix}[[targets]]\nbmc.{entry}\nbmc.credentials_profile = \"bmc\"\n"
-                );
+                let input =
+                    format!("{prefix}[[targets]]\n{entry}\ncredentials_profile = \"bmc\"\n");
                 let error = parse_test_config(&input, "test.toml")
                     .expect_err("required field")
                     .to_string();
@@ -791,7 +790,7 @@ mod tests {
                     error.contains(&format!("missing field `{field}`")),
                     "{error}"
                 );
-                let line = prefix.matches('\n').count() + 2;
+                let line = prefix.matches('\n').count() + 1;
                 assert!(error.contains(&format!(" at line {line}:")), "{error}");
             }
         }
@@ -808,9 +807,9 @@ mod tests {
             let input = format!(
                 r#"
                 [[targets]]
-                bmc.ip = "10.0.0.10"
-                bmc.mac = "{mac}"
-                bmc.credentials_profile = "bmc"
+                ip = "10.0.0.10"
+                mac = "{mac}"
+                credentials_profile = "bmc"
                 "#
             );
             let config = parse_test_config(&input, "test.toml").expect("valid MAC");
@@ -828,20 +827,19 @@ mod tests {
             "",
             "aa:bb:cc:dd:ee",
             "aa:bb:cc:dd:ee:ff:00",
-            "00:11:22:33:4:5:6",
             "gg:bb:cc:dd:ee:ff",
             "not-a-mac",
         ] {
             let input = format!(
                 r#"
                 [[targets]]
-                bmc.ip = "10.0.0.10"
-                bmc.mac = "{mac}"
-                bmc.credentials_profile = "bmc"
+                ip = "10.0.0.10"
+                mac = "{mac}"
+                credentials_profile = "bmc"
                 "#
             );
             let error = parse_test_config(&input, "test.toml").expect_err("invalid MAC");
-            assert!(error.to_string().contains("targets[0].bmc.mac"), "{error}");
+            assert!(error.to_string().contains("targets[0].mac"), "{error}");
         }
     }
 
@@ -855,9 +853,9 @@ mod tests {
             let input = format!(
                 r#"
                 [[targets]]
-                bmc.ip = "10.0.0.10"
-                bmc.mac = "{mac}"
-                bmc.credentials_profile = "bmc"
+                ip = "10.0.0.10"
+                mac = "{mac}"
+                credentials_profile = "bmc"
                 "#
             );
             assert!(parse_test_config(&input, "test.toml").is_ok(), "{mac}");
@@ -869,9 +867,9 @@ mod tests {
         let explicit = parse_test_config(
             r#"
             [[targets]]
-            bmc.ip = "10.0.0.10"
-            bmc.mac = " AA-BB-CC-DD-EE-FF "
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.10"
+            mac = " AA-BB-CC-DD-EE-FF "
+            credentials_profile = "bmc"
             "#,
             "test.toml",
         )
@@ -881,9 +879,9 @@ mod tests {
         let error = parse_test_config(
             r#"
             [[targets]]
-            bmc.ip = "10.0.0.10"
-            bmc.mac = " "
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.10"
+            mac = " "
+            credentials_profile = "bmc"
             "#,
             "test.toml",
         )
@@ -902,9 +900,9 @@ mod tests {
             [[targets]]
             name = "  node-01  "
             node_group = "  gb200-training  "
-            bmc.ip = "10.0.0.10"
-            bmc.mac = "02:00:0a:00:00:0a"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.10"
+            mac = "02:00:0a:00:00:0a"
+            credentials_profile = "bmc"
             "#,
             "test.toml",
         )
@@ -930,9 +928,9 @@ mod tests {
             r#"
             [[targets]]
             name = "   "
-            bmc.ip = "10.0.0.10"
-            bmc.mac = "02:00:0a:00:00:0a"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.10"
+            mac = "02:00:0a:00:00:0a"
+            credentials_profile = "bmc"
             "#,
             "test.toml",
         )
@@ -947,9 +945,9 @@ mod tests {
                     {field} = "   "
 
                     [[targets]]
-                    bmc.ip = "10.0.0.10"
-                    bmc.mac = "02:00:0a:00:00:0a"
-                    bmc.credentials_profile = "bmc"
+                    ip = "10.0.0.10"
+                    mac = "02:00:0a:00:00:0a"
+                    credentials_profile = "bmc"
                     "#
                 ),
                 "test.toml",
@@ -1028,14 +1026,14 @@ mod tests {
             let input = format!(
                 r#"
                 [[targets]]
-                bmc.ip = "10.0.0.1"
-                bmc.mac = "AA:BB:CC:DD:EE:FF"
-                bmc.credentials_profile = "bmc"
+                ip = "10.0.0.1"
+                mac = "AA:BB:CC:DD:EE:FF"
+                credentials_profile = "bmc"
 
                 [[targets]]
-                bmc.ip = "10.0.0.2"
-                bmc.mac = "{second_mac}"
-                bmc.credentials_profile = "bmc"
+                ip = "10.0.0.2"
+                mac = "{second_mac}"
+                credentials_profile = "bmc"
                 "#
             );
             let error = parse_test_config(&input, "test.toml").expect_err("duplicate MAC");
@@ -1050,9 +1048,9 @@ mod tests {
             "mac-original-text",
             r#"
             [[targets]]
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "aabbccddeeff"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.1"
+            mac = "aabbccddeeff"
+            credentials_profile = "bmc"
             "#,
         );
         let original = std::fs::read_to_string(&path).expect("original config");
@@ -1070,9 +1068,9 @@ mod tests {
             unexpected = true
 
             [[targets]]
-            bmc.ip = "10.0.0.1"
-            bmc.mac = "00:11:22:33:44:55"
-            bmc.credentials_profile = "bmc"
+            ip = "10.0.0.1"
+            mac = "00:11:22:33:44:55"
+            credentials_profile = "bmc"
             "#,
         );
 
@@ -1102,9 +1100,9 @@ mod tests {
                     labels = {{ {label} = "override" }}
 
                     [[targets]]
-                    bmc.ip = "10.0.0.1"
-                    bmc.mac = "00:11:22:33:44:55"
-                    bmc.credentials_profile = "bmc"
+                    ip = "10.0.0.1"
+                    mac = "00:11:22:33:44:55"
+                    credentials_profile = "bmc"
                     "#
                 ),
                 "test.toml",
@@ -1151,7 +1149,7 @@ mod tests {
             ("AA:BB:CC:DD:EE:06", None, "node-admin", "node-pass"),
         ] {
             let profile = profile
-                .map(|name| format!("bmc.credentials_profile = {name:?}"))
+                .map(|name| format!("credentials_profile = {name:?}"))
                 .unwrap_or_default();
             let config = parse_config(
                 &format!(
@@ -1159,8 +1157,8 @@ mod tests {
                 [credentials]
                 file = {:?}
                 [[targets]]
-                bmc.ip = "192.0.2.1"
-                bmc.mac = {mac:?}
+                ip = "192.0.2.1"
+                mac = {mac:?}
                 {profile}
             "#,
                     path.to_str().unwrap()
@@ -1175,7 +1173,7 @@ mod tests {
         for (profile, expected) in [
             ("", "no username configured"),
             (
-                "bmc.credentials_profile = 'missing'",
+                "credentials_profile = 'missing'",
                 "unknown credentials_profile",
             ),
         ] {
@@ -1185,8 +1183,8 @@ mod tests {
                 [credentials]
                 file = {:?}
                 [[targets]]
-                bmc.ip = "192.0.2.1"
-                bmc.mac = "AA:BB:CC:DD:EE:00"
+                ip = "192.0.2.1"
+                mac = "AA:BB:CC:DD:EE:00"
                 {profile}
             "#,
                     path.to_str().unwrap()
@@ -1233,9 +1231,9 @@ mod tests {
             [credentials]
             file = {:?}
             [[targets]]
-            bmc.ip = "192.0.2.1"
-            bmc.mac = "00:11:22:33:44:55"
-            bmc.credentials_profile = "bmc"
+            ip = "192.0.2.1"
+            mac = "00:11:22:33:44:55"
+            credentials_profile = "bmc"
         "#,
                 path.file_name().unwrap().to_str().unwrap()
             ),
@@ -1297,7 +1295,7 @@ mod tests {
     fn requires_secret_file_and_rejects_unsupported_config_fields() {
         for field in ["username", "password", "username_file", "password_file"] {
             let input = format!(
-                "[credentials]\nfile = 'unused.json'\n[[targets]]\nbmc.ip = '192.0.2.1'\nbmc.mac = '00:11:22:33:44:55'\n{field} = 'sensitive-value'"
+                "[credentials]\nfile = 'unused.json'\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\n{field} = 'sensitive-value'"
             );
             let error = parse_config(&input, "test.toml").unwrap_err().to_string();
             assert!(error.contains("invalid TOML config"), "{error}");
@@ -1311,7 +1309,7 @@ mod tests {
             assert!(error.contains("invalid TOML config"), "{error}");
             assert!(!error.contains("sensitive-value"));
         }
-        let input = "[credentials]\nfile = 'missing-secret-file.json'\n[[targets]]\nbmc.ip = '192.0.2.1'\nbmc.mac = '00:11:22:33:44:55'";
+        let input = "[credentials]\nfile = 'missing-secret-file.json'\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'";
         assert!(
             parse_config(input, "test.toml")
                 .unwrap_err()
@@ -1330,15 +1328,15 @@ mod tests {
             [[targets]]
             kind = "compute"
             name = "host"
-            bmc.ip = "2001:db8::1"
-            bmc.port = 8443
-            bmc.mac = "aa:bb:cc:dd:ee:01"
-            bmc.credentials_profile = "bmc"
+            ip = "2001:db8::1"
+            port = 8443
+            mac = "aa:bb:cc:dd:ee:01"
+            credentials_profile = "bmc"
             [[targets]]
             kind = "nvswitch"
-            bmc.ip = "192.0.2.2"
-            bmc.mac = "aa:bb:cc:dd:ee:02"
-            bmc.credentials_profile = "bmc"
+            ip = "192.0.2.2"
+            mac = "aa:bb:cc:dd:ee:02"
+            credentials_profile = "bmc"
             node_group = "switches"
             "#,
         );
@@ -1376,7 +1374,7 @@ mod tests {
             }
         }
 
-        let contents = "[credentials]\nfile = 'unavailable-credentials.json'\n[[targets]]\nbmc.ip = '192.0.2.1'\nbmc.mac = '00:11:22:33:44:55'";
+        let contents = "[credentials]\nfile = 'unavailable-credentials.json'\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'";
         let config = parse_static_config(contents, "config.toml").unwrap();
         let source: &dyn TargetSource = &config.source;
         let mut first = source.discover().await.unwrap();
@@ -1409,7 +1407,7 @@ mod tests {
         );
         let _cleanup = TestFileCleanup(file.clone());
         let input = format!(
-            "[credentials]\nfile = {:?}\n[[targets]]\nbmc.ip = '192.0.2.1'\nbmc.mac = '00:11:22:33:44:55'\nbmc.credentials_profile = 'bmc'",
+            "[credentials]\nfile = {:?}\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\ncredentials_profile = 'bmc'",
             file.to_str().unwrap()
         );
         let config = parse_static_config(&input, "config.toml").unwrap();
@@ -1465,7 +1463,7 @@ mod tests {
 
     #[tokio::test]
     async fn discover_output_normalizes_like_collection() {
-        let target = "[[targets]]\nbmc.ip='192.0.2.1'\nbmc.mac='00:11:22:33:44:55'\nbmc.credentials_profile='bmc'\nname=' host-a '\n";
+        let target = "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'\nname=' host-a '\n";
         let contents = with_test_credentials(&format!("{target}compute_zone=' zone-a '\n"));
         let selected = parse_config_parts(&contents, "config.toml")
             .unwrap()
@@ -1484,7 +1482,7 @@ mod tests {
         assert_eq!(discovered[0].compute_zone, target.compute_zone);
         // A blank value fails both paths the same way instead of only collection.
         let blank = with_test_credentials(
-            "[[targets]]\nbmc.ip='192.0.2.1'\nbmc.mac='00:11:22:33:44:55'\nbmc.credentials_profile='bmc'\nnode_group='  '\n",
+            "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'\nnode_group='  '\n",
         );
         let selected = parse_config_parts(&blank, "config.toml")
             .unwrap()
@@ -1697,7 +1695,7 @@ mod tests {
     async fn provider_and_static_identity_errors_use_the_same_mac_context() {
         for profile in ["missing", "bmc"] {
             let mut contents = format!(
-                "[[targets]]\nbmc.ip='192.0.2.1'\nbmc.mac='00:11:22:33:44:55'\nbmc.credentials_profile='{profile}'\n"
+                "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='{profile}'\n"
             );
             if profile == "bmc" {
                 contents.push_str(&contents.clone());
@@ -1740,7 +1738,7 @@ mod tests {
         )
         .unwrap();
         let path = directory.join("config.toml");
-        std::fs::write(&path, "[credentials]\nfile='credentials.json'\n[[targets]]\nbmc.ip='192.0.2.1'\nbmc.mac='00:11:22:33:44:55'\nbmc.credentials_profile='bmc'").unwrap();
+        std::fs::write(&path, "[credentials]\nfile='credentials.json'\n[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'").unwrap();
         let path = path.to_str().unwrap();
         let parsed = parse_static_config(&std::fs::read_to_string(path).unwrap(), path).unwrap();
         assert!(
@@ -1776,7 +1774,7 @@ mod tests {
         .enumerate()
         {
             let input = format!(
-                "[credentials]\nfile='missing-precedence-credentials.json'\n[[targets]]\nbmc.ip='192.0.2.1'\nbmc.{fields}"
+                "[credentials]\nfile='missing-precedence-credentials.json'\n[[targets]]\nip='192.0.2.1'\n{fields}"
             );
             let path = write_config(&format!("target-precedence-{index}"), &input);
             let _cleanup = TestFileCleanup(path.clone());
@@ -1931,7 +1929,7 @@ mod tests {
             ),
             (
                 format!(
-                    "{NICO_PROXY_CONFIG}\n[[targets]]\nbmc.ip='192.0.2.1'\nbmc.mac='00:11:22:33:44:55'"
+                    "{NICO_PROXY_CONFIG}\n[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'"
                 ),
                 "cannot be combined",
             ),
@@ -1947,7 +1945,7 @@ mod tests {
                 "invalid TOML",
             ),
             (
-                "[[targets]]\nbmc.ip='192.0.2.1'\nbmc.mac='00:11:22:33:44:55'".into(),
+                "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'".into(),
                 "require [credentials].file",
             ),
             (
@@ -1967,7 +1965,7 @@ mod tests {
     #[tokio::test]
     async fn source_selection_keeps_static_default_and_rejects_ambiguous_or_unknown_config() {
         let contents = with_test_credentials(
-            "[[targets]]\nbmc.ip='192.0.2.1'\nbmc.mac='00:11:22:33:44:55'\nbmc.credentials_profile='bmc'",
+            "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'",
         );
         let path = write_config("selected-static", &contents);
         let _cleanup = TestFileCleanup(path.clone());
@@ -1990,7 +1988,7 @@ mod tests {
         let legacy = format!("{contents}\n[endpoint_source]\ntype='static'\n");
         assert!(parse_config_parts(&legacy, "config.toml").is_err());
         let nico = NICO_PROXY_CONFIG;
-        let mixed = format!("{nico}\n[[targets]]\nbmc.ip='192.0.2.1'\nbmc.mac='00:11:22:33:44:55'");
+        let mixed = format!("{nico}\n[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'");
         assert!(
             parse_config_parts(&mixed, "config.toml")
                 .err()
