@@ -378,7 +378,7 @@ targetSource:
     noProxy: ""
 ```
 
-All three forward-proxy blocks accept `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. `allProxy` supplies the fallback for an unset protocol-specific proxy URL. Proxy URLs must not contain credentials. An HTTP CONNECT proxy for HTTPS destinations uses an `http://` URL in `httpsProxy`. An unset or disabled block means direct access for that route. Backend egress, BMC collection, and endpoint discovery use separate settings:
+All three forward-proxy blocks accept `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. `allProxy` supplies the fallback for an unset protocol-specific proxy URL. Proxy URLs must not contain credentials. An HTTP CONNECT proxy for HTTPS destinations uses an `http://` URL in `httpsProxy`. An unset or disabled block means direct access for that route. Backend egress, BMC collection, and target discovery use separate settings.
 
 | Traffic | Route |
 | --- | --- |

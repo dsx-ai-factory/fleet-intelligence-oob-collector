@@ -102,3 +102,15 @@ pub struct OAuth2Config {
     #[serde(default)]
     pub scopes: Vec<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bmc_mac;
+
+    #[test]
+    fn rejects_extra_mac_group_even_at_the_expected_length() {
+        let malformed = "00:11:22:33:4:5:6";
+        assert_eq!(malformed.len(), 17);
+        assert_eq!(parse_bmc_mac(malformed), None);
+    }
+}
