@@ -33,7 +33,26 @@ impl Drop for ConfigDirectory {
 async fn discover_needs_neither_passwords_nor_hardware_access() {
     let directory = ConfigDirectory::new();
     let config = directory.0.join("config.toml");
-    std::fs::write(&config, "node_group='configured-group'\n[credentials]\nfile='missing-credentials.json'\n[[targets]]\nip='192.0.2.10'\nport=8443\nmac='02:00:00:00:00:01'\nname='fixture-host'\ncredentials_profile='bmc'\n").unwrap();
+    std::fs::write(
+        &config,
+        r#"
+        node_group = "configured-group"
+        [credentials]
+        file = "missing-credentials.json"
+
+        [[targets]]
+        ip = "192.0.2.10"
+        port = 8443
+        mac = "02:00:00:00:00:01"
+        name = "fixture-host"
+        credentials_profile = "bmc"
+
+        [[targets]]
+        ip = "2001:db8::1"
+        mac = "02:00:00:00:00:02"
+        "#,
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
         .env("FLEETINT_TARGET_SOURCE_HTTPS_PROXY", "invalid-unused-proxy")
         .arg("discover")
@@ -47,13 +66,28 @@ async fn discover_needs_neither_passwords_nor_hardware_access() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let output = String::from_utf8(output.stdout).unwrap();
-    assert!(output.contains("192.0.2.10") && output.contains("02:00:00:00:00:01"));
-    assert!(output.contains("fixture-host"));
-    assert!(!output.contains(r#""bmc":"#));
-    assert!(!output.contains(r#""port":"#));
-    assert!(output.contains(r#""node_group": "configured-group""#));
-    assert!(!output.contains("password"));
+    let targets: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        targets,
+        serde_json::json!([
+            {
+                "kind": "unknown", "name": "fixture-host", "node_group": "configured-group",
+                "compute_zone": null, "labels": {},
+                "bmc": {
+                    "ip": "192.0.2.10", "port": 8443, "mac": "02:00:00:00:00:01",
+                    "credentials_profile": "bmc"
+                }
+            },
+            {
+                "kind": "unknown", "name": null, "node_group": "configured-group",
+                "compute_zone": null, "labels": {},
+                "bmc": {
+                    "ip": "2001:db8::1", "port": null, "mac": "02:00:00:00:00:02",
+                    "credentials_profile": null
+                }
+            }
+        ])
+    );
 }
 
 #[tokio::test]

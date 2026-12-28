@@ -420,6 +420,7 @@ dependencies = [
  "clap",
  "futures",
  "reqwest",
+ "serde_json",
  "target-provider",
  "tokio",
  "tracing",

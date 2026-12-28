@@ -66,23 +66,7 @@ pub fn write_discovery_json(
     targets: &[Target],
     mut output: impl std::io::Write,
 ) -> Result<(), TargetSourceError> {
-    // Keep the CLI contract independent of the internal target structure.
-    let records: Vec<_> = targets
-        .iter()
-        .map(|target| {
-            serde_json::json!({
-                "ip": target.bmc.ip,
-                "mac": target.bmc.mac.to_string(),
-                "name": target.name,
-                "kind": target.kind,
-                "compute_zone": target.compute_zone,
-                "node_group": target.node_group,
-                "labels": target.labels,
-                "credentials_profile": target.bmc.credentials_profile,
-            })
-        })
-        .collect();
-    serde_json::to_writer_pretty(&mut output, &records)?;
+    serde_json::to_writer_pretty(&mut output, targets)?;
     output.write_all(b"\n")?;
     Ok(())
 }
@@ -106,7 +90,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovery_preserves_flat_fields_and_omits_the_connection_port() {
+    fn discovery_groups_connection_details_under_bmc() {
         let config = serde_json::from_value(serde_json::json!([{
             "kind": "nvswitch", "name": "switch-1", "node_group": "row-1",
             "labels": {"rack": "a"}, "ip": "2001:db8::1", "port": 8443,
@@ -121,10 +105,27 @@ mod tests {
             serde_json::json!([{
                 "kind": "nvswitch", "name": "switch-1", "node_group": "row-1",
                 "compute_zone": null, "labels": {"rack": "a"},
-                "ip": "2001:db8::1", "mac": "02:AB:00:00:00:01",
-                "credentials_profile": "switch"
+                "bmc": {
+                    "ip": "2001:db8::1", "port": 8443, "mac": "02:AB:00:00:00:01",
+                    "credentials_profile": "switch"
+                }
             }])
         );
+    }
+
+    #[test]
+    fn identity_follows_the_bmc_mac_across_address_and_name_changes() {
+        let config = serde_json::from_value(serde_json::json!([
+            {"ip": "192.0.2.1", "mac": "00:11:22:33:44:55"},
+            {"ip": "192.0.2.2", "mac": "001122334455", "name": "renamed", "port": 8443},
+            {"ip": "192.0.2.1", "mac": "00:11:22:33:44:66"}
+        ]))
+        .unwrap();
+        let source = StaticTargetSource::from_config(config, "targets").unwrap();
+        let targets = source.targets();
+        assert_eq!(targets[0].id(), targets[0].bmc.mac);
+        assert_eq!(targets[0].id(), targets[1].id());
+        assert_ne!(targets[0].id(), targets[2].id());
     }
 
     #[tokio::test]

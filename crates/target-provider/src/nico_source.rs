@@ -420,11 +420,8 @@ fn drop_identity_conflicts(candidates: Vec<Candidate>, skips: &mut Skips) -> Vec
     }
     // The shared value is logged so the other record can be found in NICo.
     let conflict = |target: &Target| {
-        if macs[&target.bmc.mac] > 1 {
-            Some((
-                SkipReason::DuplicateBmcMac,
-                Some(target.bmc.mac.to_string()),
-            ))
+        if macs[&target.id()] > 1 {
+            Some((SkipReason::DuplicateBmcMac, Some(target.id().to_string())))
         } else if ips[&target.bmc.ip] > 1 {
             Some((SkipReason::DuplicateBmcIp, Some(target.bmc.ip.to_string())))
         } else {

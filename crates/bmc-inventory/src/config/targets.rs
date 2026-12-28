@@ -29,7 +29,7 @@ use target_provider::credentials::{CredentialStore, CredentialsConfig};
 use target_provider::nico_source::{NicoRestConfig, NicoRestTargetSource};
 use target_provider::normalize_value as normalize_config_value;
 use target_provider::static_source::StaticTargetConfig;
-use target_provider::{StaticTargetSource, Target as DiscoveredTarget, TargetSource};
+use target_provider::{StaticTargetSource, Target, TargetSource};
 
 const MAX_NICO_LABELS: usize = 32;
 const OOB_LABEL_NAME: &str = "oob";
@@ -76,7 +76,7 @@ const RESERVED_NICO_LABELS: &[&str] = &[
 
 #[derive(Clone, Debug)]
 pub struct CollectorConfig {
-    pub targets: Vec<Target>,
+    pub targets: Vec<ResolvedTarget>,
     pub credentials_file: Option<PathBuf>,
     pub bmc_proxy: Option<bmc_dispatch::proxy::BmcProxyConfig>,
     pub nico_health: NicoHealthSettings,
@@ -91,7 +91,7 @@ pub struct SourceConfig {
 impl SourceConfig {
     /// Discover targets with effective placement applied, without reading BMC
     /// credentials. Use this for diagnostics such as the `discover` command.
-    pub async fn discover(&self) -> Result<Vec<DiscoveredTarget>, Box<dyn Error>> {
+    pub async fn discover(&self) -> Result<Vec<Target>, Box<dyn Error>> {
         let targets = self
             .source
             .discover()
@@ -105,7 +105,7 @@ impl SourceConfig {
                     .settings
                     .defaults
                     .effective(target, &format!("targets[{index}]"))?;
-                Ok(DiscoveredTarget {
+                Ok(Target {
                     name,
                     compute_zone,
                     node_group,
@@ -147,7 +147,7 @@ impl TargetDefaults {
     /// Effective compute zone and node group, chosen independently: the
     /// target's own value, else the configured default. Discovery sources
     /// reject configured defaults, so discovered placement is used as is.
-    fn placement(&self, target: &DiscoveredTarget) -> (Option<String>, Option<String>) {
+    fn placement(&self, target: &Target) -> (Option<String>, Option<String>) {
         (
             target
                 .compute_zone
@@ -164,7 +164,7 @@ impl TargetDefaults {
     /// The `discover` command shares this so its output matches collection.
     fn effective(
         &self,
-        target: &DiscoveredTarget,
+        target: &Target,
         context: &str,
     ) -> Result<EffectivePlacement, Box<dyn Error>> {
         let (compute_zone, node_group) = self.placement(target);
@@ -204,7 +204,7 @@ impl TargetConfig {
 
     fn resolve_targets(
         &self,
-        targets: &[DiscoveredTarget],
+        targets: &[Target],
         credentials: Option<&CredentialStore>,
     ) -> Result<CollectorConfig, Box<dyn Error>> {
         Ok(CollectorConfig {
@@ -216,8 +216,10 @@ impl TargetConfig {
     }
 }
 
+/// Collection-ready device with effective placement and resolved BMC access.
+/// Direct connections carry credentials. Proxy connections use the shared proxy configuration.
 #[derive(Clone)]
-pub struct Target {
+pub struct ResolvedTarget {
     pub kind: TargetKind,
     pub name: Option<String>,
     pub compute_zone: Option<String>,
@@ -232,10 +234,10 @@ pub struct Target {
     pub labels: BTreeMap<String, String>,
 }
 
-impl fmt::Debug for Target {
+impl fmt::Debug for ResolvedTarget {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Target")
+            .debug_struct("ResolvedTarget")
             .field("kind", &self.kind)
             .field("name", &self.name)
             .field("compute_zone", &self.compute_zone)
@@ -511,7 +513,7 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     })
 }
 
-fn require_targets(targets: &[DiscoveredTarget]) -> Result<(), Box<dyn Error>> {
+fn require_targets(targets: &[Target]) -> Result<(), Box<dyn Error>> {
     if targets.is_empty() {
         return Err("no BMC targets found in target source".into());
     }
@@ -520,16 +522,16 @@ fn require_targets(targets: &[DiscoveredTarget]) -> Result<(), Box<dyn Error>> {
 
 // Apply the same defaults, credential rules, and derived labels to every source.
 fn resolve_targets(
-    targets: &[DiscoveredTarget],
+    targets: &[Target],
     credentials: Option<&CredentialStore>,
     defaults: &TargetDefaults,
-) -> Result<Vec<Target>, Box<dyn Error>> {
+) -> Result<Vec<ResolvedTarget>, Box<dyn Error>> {
     require_targets(targets)?;
     let mut macs = HashSet::new();
     let mut resolved = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
         let context = format!("targets[{index}]");
-        let identity = format!("{context} (BMC {})", target.bmc.mac);
+        let identity = format!("{context} (BMC {})", target.id());
         let (username, password) = if let Some(credentials) = credentials {
             let account = credentials
                 .resolve(target.bmc.mac, target.bmc.credentials_profile.as_deref())
@@ -568,10 +570,10 @@ fn resolve_targets(
                 labels.insert(key.into(), value.clone());
             }
         }
-        if !macs.insert(target.bmc.mac) {
-            return Err(format!("{identity}: duplicates BMC MAC {}", target.bmc.mac).into());
+        if !macs.insert(target.id()) {
+            return Err(format!("{identity}: duplicates BMC MAC {}", target.id()).into());
         }
-        resolved.push(Target {
+        resolved.push(ResolvedTarget {
             kind: target.kind,
             name,
             compute_zone,
@@ -1445,8 +1447,8 @@ mod tests {
         }
     }
 
-    fn provider_target() -> DiscoveredTarget {
-        DiscoveredTarget {
+    fn provider_target() -> Target {
+        Target {
             kind: TargetKind::Compute,
             name: Some("original".into()),
             compute_zone: Some("original-zone".into()),

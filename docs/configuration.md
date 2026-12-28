@@ -8,7 +8,25 @@ For DEB/RPM installations, use the [Linux package guide](host-configuration.md).
 
 ## Target source
 
-Run `bmc-collector discover --config config.toml` to inspect the selected devices without reading BMC passwords or contacting hardware. Each entry in the JSON array includes the device kind, name, placement, and labels. The same entry includes `ip`, `mac`, and `credentials_profile`. The configured port is used for collection and omitted from discovery output.
+Run `bmc-collector discover --config config.toml` to inspect the selected devices without reading BMC passwords or contacting hardware. Each entry in the JSON array includes the device kind, name, placement, and labels. The `bmc` object groups connection details in the output. An omitted port or credential profile appears as `null`. A profile name identifies the account configuration without exposing its credentials.
+
+```json
+[
+  {
+    "kind": "compute",
+    "name": "node-01",
+    "compute_zone": "us-west-dc1",
+    "node_group": "gb200-training",
+    "bmc": {
+      "ip": "192.0.2.10",
+      "port": 8443,
+      "mac": "00:11:22:33:44:55",
+      "credentials_profile": "compute"
+    },
+    "labels": { "rack": "rack-12" }
+  }
+]
+```
 
 NICo REST discovery and its OAuth2 token requests share the optional forward-proxy settings under `targetSource.proxy`. This route is separate from backend egress, static BMC forward proxies, and the NICo mTLS BMC proxy. Leave it disabled for direct discovery access. When running the CLI directly, export `FLEETINT_TARGET_SOURCE_HTTP_PROXY`, `FLEETINT_TARGET_SOURCE_HTTPS_PROXY`, and optional `FLEETINT_TARGET_SOURCE_NO_PROXY`; unset proxy URLs mean direct access. See [proxy and TLS](#proxy-and-tls) for a complete values example.
 

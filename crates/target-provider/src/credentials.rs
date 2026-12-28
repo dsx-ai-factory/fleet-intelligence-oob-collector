@@ -287,8 +287,8 @@ mod tests {
             assert!(!json.contains(secret));
         }
         let records: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(records[0]["credentials_profile"], "compute");
-        assert!(records[0].get("username").is_none());
-        assert!(records[0].get("password").is_none());
+        assert_eq!(records[0]["bmc"]["credentials_profile"], "compute");
+        assert!(records[0]["bmc"].get("username").is_none());
+        assert!(records[0]["bmc"].get("password").is_none());
     }
 }
