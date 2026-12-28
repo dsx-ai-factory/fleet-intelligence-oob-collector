@@ -42,7 +42,7 @@ struct Cli {
 enum Command {
     #[command(about = "Collect BMC data and write it to local output")]
     Inventory(InventoryArgs),
-    #[command(about = "List discovered endpoints without BMC credentials or hardware queries")]
+    #[command(about = "List discovered targets without BMC credentials or hardware queries")]
     Discover(DiscoverArgs),
     #[command(about = "Continuously collect BMC data and export it to Fleet Intelligence")]
     Run(RuntimeArgs),
@@ -238,8 +238,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     match cli.command {
         Command::Discover(args) => {
             let selected = config::load_source_config(&args.config).await?;
-            let endpoints = selected.discover().await?;
-            endpoint_provider::write_discovery_json(&endpoints, std::io::stdout().lock())
+            let targets = selected.discover().await?;
+            target_provider::write_discovery_json(&targets, std::io::stdout().lock())
                 .map_err(|error| error as Box<dyn Error>)?;
         }
         Command::Inventory(args) => {

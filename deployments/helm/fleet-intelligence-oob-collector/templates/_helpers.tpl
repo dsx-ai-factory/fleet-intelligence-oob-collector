@@ -113,7 +113,7 @@ affinity:
 {{- end }}
 
 {{- define "fleet-intelligence-oob-collector.validate" -}}
-{{- if eq (default dict .Values.endpointSource).type "nico" -}}
+{{- if eq (default dict .Values.targetSource).type "nico" -}}
 {{- if not .Values.bmcCollector.enabled -}}{{- fail "NICo discovery requires bmcCollector.enabled=true" -}}{{- end -}}
 {{- if .Values.inventory.targets -}}{{- fail "NICo discovery requires inventory.targets to be empty" -}}{{- end -}}
 {{- if or (trim (.Values.inventory.computeZone | default "")) (trim (.Values.inventory.nodeGroup | default "")) -}}{{- fail "NICo discovery takes compute zone and node group from NICo sites; leave inventory.computeZone and inventory.nodeGroup empty" -}}{{- end -}}

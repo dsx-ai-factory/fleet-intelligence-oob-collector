@@ -196,7 +196,6 @@ dependencies = [
  "backend-client",
  "bmc-dispatch",
  "bmc-error",
- "endpoint-provider",
  "http-proxy",
  "mac_address",
  "nv-redfish",
@@ -204,6 +203,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "target-provider",
  "time",
  "tokio",
  "toml 0.8.23",
@@ -387,21 +387,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
-name = "endpoint-provider"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "http-proxy",
- "mac_address",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -433,9 +418,9 @@ dependencies = [
  "bmc-error",
  "bmc-inventory",
  "clap",
- "endpoint-provider",
  "futures",
  "reqwest",
+ "target-provider",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1866,6 +1851,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "target-provider"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "http-proxy",
+ "mac_address",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

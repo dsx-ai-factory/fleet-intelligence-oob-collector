@@ -1,7 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared data and authentication configuration for endpoint sources.
+//! Shared data and authentication configuration for target sources.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EndpointKind {
+pub enum TargetKind {
     #[default]
     Unknown,
     Compute,
@@ -22,24 +22,35 @@ pub enum EndpointKind {
     PowerShelf,
 }
 
-/// Credential-free BMC connection and placement information. The BMC MAC remains
-/// the Fleet Intelligence identity, regardless of where the endpoint came from.
-#[derive(Clone, Debug)]
-pub struct Endpoint {
-    pub kind: EndpointKind,
+/// One managed device with its placement and credential-free management connection.
+#[derive(Clone, Debug, Serialize)]
+pub struct Target {
+    pub kind: TargetKind,
     pub name: Option<String>,
     pub compute_zone: Option<String>,
     pub node_group: Option<String>,
-    pub ip: IpAddr,
-    pub port: Option<u16>,
-    pub mac: MacAddress,
-    /// A reference into the separate credential store, never credential values.
-    pub credentials_profile: Option<String>,
-    /// Provider/user labels only. Derived labels are built during finalization.
+    /// The management connection used for Redfish collection.
+    pub bmc: BmcEndpoint,
+    /// User labels only. The collector adds derived labels during resolution.
     pub labels: BTreeMap<String, String>,
 }
 
-impl Endpoint {
+/// Connection details for a target's BMC. The MAC identifies the device to Fleet Intelligence.
+#[derive(Clone, Debug, Serialize)]
+pub struct BmcEndpoint {
+    pub ip: IpAddr,
+    pub port: Option<u16>,
+    #[serde(serialize_with = "serialize_mac")]
+    pub mac: MacAddress,
+    /// A reference into the separate credential store, never credential values.
+    pub credentials_profile: Option<String>,
+}
+
+fn serialize_mac<S: serde::Serializer>(mac: &MacAddress, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(mac)
+}
+
+impl BmcEndpoint {
     /// Address expected by the Redfish transport, with brackets around IPv6.
     pub fn address(&self) -> String {
         match (self.ip, self.port) {
@@ -51,8 +62,8 @@ impl Endpoint {
     }
 }
 
-/// Shared immutable listing. Cloning a snapshot does not copy its endpoints.
-pub type EndpointSnapshot = Arc<[Endpoint]>;
+/// Shared immutable listing. Cloning a snapshot does not copy its targets.
+pub type TargetSnapshot = Arc<[Target]>;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

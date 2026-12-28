@@ -24,12 +24,12 @@ use mac_address::MacAddress;
 use serde::Deserialize;
 
 use super::{NicoHealthSettings, TargetKind};
-use endpoint_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
-use endpoint_provider::credentials::{CredentialStore, CredentialsConfig};
-use endpoint_provider::nico_source::{NicoRestConfig, NicoRestEndpointSource};
-use endpoint_provider::normalize_value as normalize_config_value;
-use endpoint_provider::static_source::StaticEndpointConfig;
-use endpoint_provider::{Endpoint, EndpointSource, StaticEndpointSource};
+use target_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
+use target_provider::credentials::{CredentialStore, CredentialsConfig};
+use target_provider::nico_source::{NicoRestConfig, NicoRestTargetSource};
+use target_provider::normalize_value as normalize_config_value;
+use target_provider::static_source::StaticTargetConfig;
+use target_provider::{StaticTargetSource, Target as DiscoveredTarget, TargetSource};
 
 const MAX_NICO_LABELS: usize = 32;
 const OOB_LABEL_NAME: &str = "oob";
@@ -82,78 +82,78 @@ pub struct CollectorConfig {
     pub nico_health: NicoHealthSettings,
 }
 
-/// Selected endpoint source paired with shared settings, before discovery.
+/// Selected target source paired with shared settings, before discovery.
 pub struct SourceConfig {
-    pub source: Box<dyn EndpointSource>,
-    pub settings: EndpointConfig,
+    pub source: Box<dyn TargetSource>,
+    pub settings: TargetConfig,
 }
 
 impl SourceConfig {
-    /// Discover endpoints with effective placement applied, without reading BMC
+    /// Discover targets with effective placement applied, without reading BMC
     /// credentials. Use this for diagnostics such as the `discover` command.
-    pub async fn discover(&self) -> Result<Vec<Endpoint>, Box<dyn Error>> {
-        let endpoints = self
+    pub async fn discover(&self) -> Result<Vec<DiscoveredTarget>, Box<dyn Error>> {
+        let targets = self
             .source
             .discover()
             .await
             .map_err(|error| error as Box<dyn Error>)?;
-        endpoints
+        targets
             .iter()
             .enumerate()
-            .map(|(index, endpoint)| {
+            .map(|(index, target)| {
                 let (name, compute_zone, node_group) = self
                     .settings
                     .defaults
-                    .effective(endpoint, &format!("targets[{index}]"))?;
-                Ok(Endpoint {
+                    .effective(target, &format!("targets[{index}]"))?;
+                Ok(DiscoveredTarget {
                     name,
                     compute_zone,
                     node_group,
-                    ..endpoint.clone()
+                    ..target.clone()
                 })
             })
             .collect()
     }
 }
 
-/// Static endpoint definitions paired with provider-independent settings.
+/// Static target definitions paired with provider-independent settings.
 struct StaticConfig {
-    source: StaticEndpointSource,
-    settings: EndpointConfig,
+    source: StaticTargetSource,
+    settings: TargetConfig,
 }
 
 /// Shared collection settings, independent of static targets or provider type.
 #[derive(Clone, Debug)]
-pub struct EndpointConfig {
+pub struct TargetConfig {
     // Absolute and rooted at the config directory. Private so a relative path
     // cannot be substituted and accidentally resolved from the working directory.
     credentials_file: Option<PathBuf>,
     bmc_proxy: Option<bmc_dispatch::proxy::BmcProxyConfig>,
     pub nico_health: NicoHealthSettings,
-    defaults: EndpointDefaults,
+    defaults: TargetDefaults,
 }
 
 /// Normalized `(name, compute_zone, node_group)` for one target.
 type EffectivePlacement = (Option<String>, Option<String>, Option<String>);
 
 #[derive(Clone, Debug)]
-struct EndpointDefaults {
+struct TargetDefaults {
     compute_zone: Option<String>,
     node_group: Option<String>,
     labels: BTreeMap<String, String>,
 }
 
-impl EndpointDefaults {
+impl TargetDefaults {
     /// Effective compute zone and node group, chosen independently: the
-    /// endpoint's own value, else the configured default. Discovery sources
+    /// target's own value, else the configured default. Discovery sources
     /// reject configured defaults, so discovered placement is used as is.
-    fn placement(&self, endpoint: &Endpoint) -> (Option<String>, Option<String>) {
+    fn placement(&self, target: &DiscoveredTarget) -> (Option<String>, Option<String>) {
         (
-            endpoint
+            target
                 .compute_zone
                 .clone()
                 .or_else(|| self.compute_zone.clone()),
-            endpoint
+            target
                 .node_group
                 .clone()
                 .or_else(|| self.node_group.clone()),
@@ -164,12 +164,12 @@ impl EndpointDefaults {
     /// The `discover` command shares this so its output matches collection.
     fn effective(
         &self,
-        endpoint: &Endpoint,
+        target: &DiscoveredTarget,
         context: &str,
     ) -> Result<EffectivePlacement, Box<dyn Error>> {
-        let (compute_zone, node_group) = self.placement(endpoint);
+        let (compute_zone, node_group) = self.placement(target);
         Ok((
-            normalize_config_value(&format!("{context}.name"), endpoint.name.clone())
+            normalize_config_value(&format!("{context}.name"), target.name.clone())
                 .map_err(|error| error as Box<dyn Error>)?,
             normalize_config_value(&format!("{context}.compute_zone"), compute_zone)
                 .map_err(|error| error as Box<dyn Error>)?,
@@ -179,18 +179,18 @@ impl EndpointDefaults {
     }
 }
 
-impl EndpointConfig {
+impl TargetConfig {
     /// Discover from any provider and apply shared Fleet normalization and
     /// credentials. No static target definitions are needed.
     pub async fn resolve_from(
         &self,
-        source: &dyn EndpointSource,
+        source: &dyn TargetSource,
     ) -> Result<CollectorConfig, Box<dyn Error>> {
-        let endpoints = source
+        let targets = source
             .discover()
             .await
             .map_err(|error| error as Box<dyn Error>)?;
-        require_endpoints(&endpoints)?;
+        require_targets(&targets)?;
         let credentials = match &self.credentials_file {
             Some(file) => Some(
                 CredentialStore::load_async(file)
@@ -199,16 +199,16 @@ impl EndpointConfig {
             ),
             None => None,
         };
-        self.resolve_endpoints(&endpoints, credentials.as_ref())
+        self.resolve_targets(&targets, credentials.as_ref())
     }
 
-    fn resolve_endpoints(
+    fn resolve_targets(
         &self,
-        endpoints: &[Endpoint],
+        targets: &[DiscoveredTarget],
         credentials: Option<&CredentialStore>,
     ) -> Result<CollectorConfig, Box<dyn Error>> {
         Ok(CollectorConfig {
-            targets: resolve_endpoints(endpoints, credentials, &self.defaults)?,
+            targets: resolve_targets(targets, credentials, &self.defaults)?,
             credentials_file: self.credentials_file.clone(),
             bmc_proxy: self.bmc_proxy.clone(),
             nico_health: self.nico_health.clone(),
@@ -263,9 +263,9 @@ struct Config {
     #[serde(default)]
     credentials: Option<CredentialsConfig>,
     #[serde(default)]
-    targets: Vec<StaticEndpointConfig>,
+    targets: Vec<StaticTargetConfig>,
     #[serde(default)]
-    endpoint_source: SourceSelection,
+    target_source: SourceSelection,
 }
 
 #[derive(Default, Deserialize)]
@@ -315,7 +315,7 @@ pub fn load_target_credentials(
 pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
     let contents = tokio::fs::read_to_string(path).await?;
     let raw = parse_raw_config(&contents, path)?;
-    if !matches!(raw.endpoint_source, SourceSelection::Static) {
+    if !matches!(raw.target_source, SourceSelection::Static) {
         let selected = prepare_config(raw, path)?.into_source()?;
         return selected
             .settings
@@ -334,14 +334,14 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
     .await
     .map_err(|error| error as Box<dyn Error>)?;
     let config = parsed.into_static()?;
-    let endpoints = config
+    let targets = config
         .source
         .discover()
         .await
         .map_err(|error| error as Box<dyn Error>)?;
     config
         .settings
-        .resolve_endpoints(&endpoints, Some(&credentials))
+        .resolve_targets(&targets, Some(&credentials))
 }
 
 pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
@@ -357,12 +357,12 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
     let config = parsed.into_static()?;
     config
         .settings
-        .resolve_endpoints(config.source.endpoints(), Some(&credentials))
+        .resolve_targets(config.source.targets(), Some(&credentials))
 }
 
 struct ParsedConfig {
-    targets: Vec<StaticEndpointConfig>,
-    settings: EndpointConfig,
+    targets: Vec<StaticTargetConfig>,
+    settings: TargetConfig,
     source: SourceSelection,
 }
 
@@ -373,7 +373,7 @@ fn parse_static_parts(contents: &str, path: &str) -> Result<ParsedConfig, Box<dy
 }
 
 fn require_static_targets(config: &Config, path: &str) -> Result<(), Box<dyn Error>> {
-    if !matches!(config.endpoint_source, SourceSelection::Static) {
+    if !matches!(config.target_source, SourceSelection::Static) {
         return Err("this configuration tool supports static targets only; use the collector or discover command for NICo REST".into());
     }
     if config.targets.is_empty() {
@@ -387,14 +387,17 @@ impl ParsedConfig {
         match self.source {
             SourceSelection::Nico(config) => Ok(SourceConfig {
                 source: Box::new(
-                    NicoRestEndpointSource::new(config.discovery)
+                    NicoRestTargetSource::new(config.discovery)
                         .map_err(|error| error as Box<dyn Error>)?,
                 ),
                 settings: self.settings,
             }),
             SourceSelection::Static => {
                 if self.targets.is_empty() {
-                    return Err("no BMC targets found; configure [[targets]] for the static endpoint source".into());
+                    return Err(
+                        "no BMC targets found; configure [[targets]] for the static target source"
+                            .into(),
+                    );
                 }
                 let config = self.into_static()?;
                 Ok(SourceConfig {
@@ -407,7 +410,7 @@ impl ParsedConfig {
 
     fn into_static(self) -> Result<StaticConfig, Box<dyn Error>> {
         Ok(StaticConfig {
-            source: StaticEndpointSource::from_config(self.targets, "targets")
+            source: StaticTargetSource::from_config(self.targets, "targets")
                 .map_err(|error| error as Box<dyn Error>)?,
             settings: self.settings,
         })
@@ -432,22 +435,22 @@ fn parse_raw_config(contents: &str, path: &str) -> Result<Config, Box<dyn Error>
             .strip_prefix("missing field ")
             .map(|field| format!(": missing field {field}"))
             .unwrap_or_default();
-        format!("invalid TOML config {path}{location}{detail}; expected static targets with [credentials].file or a NICo endpoint_source with [endpoint_source.oauth2] and [endpoint_source.bmc_proxy]").into()
+        format!("invalid TOML config {path}{location}{detail}; expected static targets with [credentials].file or a NICo target_source with [target_source.oauth2] and [target_source.bmc_proxy]").into()
     })
 }
 
 fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dyn Error>> {
-    if matches!(config.endpoint_source, SourceSelection::Nico(_)) {
+    if matches!(config.target_source, SourceSelection::Nico(_)) {
         if !config.targets.is_empty() {
-            return Err("NICo REST endpoint_source cannot be combined with [[targets]]".into());
+            return Err("NICo REST target_source cannot be combined with [[targets]]".into());
         }
         // Each discovered machine takes placement from its NICo site. A single
         // configured value would put every site in one group.
         if config.compute_zone.is_some() || config.node_group.is_some() {
-            return Err("NICo REST endpoint_source takes compute_zone and node_group from NICo sites; remove the top-level compute_zone and node_group".into());
+            return Err("NICo REST target_source takes compute_zone and node_group from NICo sites; remove the top-level compute_zone and node_group".into());
         }
     }
-    match &config.endpoint_source {
+    match &config.target_source {
         SourceSelection::Nico(_) => {
             if config.credentials.is_some() {
                 return Err("NICo mode uses bmc_proxy mTLS; remove [credentials]".into());
@@ -468,7 +471,7 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     let nico_health = config.nico_health.unwrap_or_default();
     nico_health.validate()?;
     validate_nico_labels("labels", &config.labels)?;
-    let defaults = EndpointDefaults {
+    let defaults = TargetDefaults {
         compute_zone: normalize_config_value("compute_zone", config.compute_zone)
             .map_err(|error| error as Box<dyn Error>)?,
         node_group: normalize_config_value("node_group", config.node_group)
@@ -476,7 +479,7 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
         labels: config.labels,
     };
     let config_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
-    let bmc_proxy = if let SourceSelection::Nico(source) = &mut config.endpoint_source {
+    let bmc_proxy = if let SourceSelection::Nico(source) = &mut config.target_source {
         for path in [
             &mut source.discovery.oauth2.client_id_file,
             &mut source.discovery.oauth2.client_secret_file,
@@ -498,8 +501,8 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
         .transpose()?;
     Ok(ParsedConfig {
         targets: config.targets,
-        source: config.endpoint_source,
-        settings: EndpointConfig {
+        source: config.target_source,
+        settings: TargetConfig {
             credentials_file,
             bmc_proxy,
             nico_health,
@@ -508,33 +511,32 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     })
 }
 
-fn require_endpoints(endpoints: &[Endpoint]) -> Result<(), Box<dyn Error>> {
-    if endpoints.is_empty() {
-        return Err("no BMC targets found in endpoint source".into());
+fn require_targets(targets: &[DiscoveredTarget]) -> Result<(), Box<dyn Error>> {
+    if targets.is_empty() {
+        return Err("no BMC targets found in target source".into());
     }
     Ok(())
 }
 
-// The single discovery-to-target boundary for every provider. Endpoints contain
-// only raw/user labels; normalized fields and derived labels exist on Target.
-fn resolve_endpoints(
-    endpoints: &[Endpoint],
+// Apply the same defaults, credential rules, and derived labels to every source.
+fn resolve_targets(
+    targets: &[DiscoveredTarget],
     credentials: Option<&CredentialStore>,
-    defaults: &EndpointDefaults,
+    defaults: &TargetDefaults,
 ) -> Result<Vec<Target>, Box<dyn Error>> {
-    require_endpoints(endpoints)?;
+    require_targets(targets)?;
     let mut macs = HashSet::new();
-    let mut targets = Vec::with_capacity(endpoints.len());
-    for (index, endpoint) in endpoints.iter().enumerate() {
+    let mut resolved = Vec::with_capacity(targets.len());
+    for (index, target) in targets.iter().enumerate() {
         let context = format!("targets[{index}]");
-        let identity = format!("{context} (BMC {})", endpoint.mac);
+        let identity = format!("{context} (BMC {})", target.bmc.mac);
         let (username, password) = if let Some(credentials) = credentials {
-            let resolved = credentials
-                .resolve(endpoint.mac, endpoint.credentials_profile.as_deref())
+            let account = credentials
+                .resolve(target.bmc.mac, target.bmc.credentials_profile.as_deref())
                 .map_err(|error| format!("{identity}: {error}"))?;
-            (resolved.username, resolved.password)
+            (account.username, account.password)
         } else {
-            if endpoint.credentials_profile.is_some() {
+            if target.bmc.credentials_profile.is_some() {
                 return Err(format!(
                     "{identity}: NICo proxy targets cannot specify credentials_profile"
                 )
@@ -542,9 +544,9 @@ fn resolve_endpoints(
             }
             (String::new(), String::new())
         };
-        let (name, compute_zone, node_group) = defaults.effective(endpoint, &context)?;
+        let (name, compute_zone, node_group) = defaults.effective(target, &context)?;
         let mut labels = defaults.labels.clone();
-        labels.extend(endpoint.labels.clone());
+        labels.extend(target.labels.clone());
         validate_nico_labels(&format!("{context}.labels"), &labels)?;
         let internal_label_count = 1
             + usize::from(name.is_some())
@@ -566,25 +568,25 @@ fn resolve_endpoints(
                 labels.insert(key.into(), value.clone());
             }
         }
-        if !macs.insert(endpoint.mac) {
-            return Err(format!("{identity}: duplicates BMC MAC {}", endpoint.mac).into());
+        if !macs.insert(target.bmc.mac) {
+            return Err(format!("{identity}: duplicates BMC MAC {}", target.bmc.mac).into());
         }
-        targets.push(Target {
-            kind: endpoint.kind,
+        resolved.push(Target {
+            kind: target.kind,
             name,
             compute_zone,
             node_group,
-            ip: endpoint.ip,
-            port: endpoint.port,
-            mac: endpoint.mac,
-            address: endpoint.address(),
-            credentials_profile: endpoint.credentials_profile.clone(),
+            ip: target.bmc.ip,
+            port: target.bmc.port,
+            mac: target.bmc.mac,
+            address: target.bmc.address(),
+            credentials_profile: target.bmc.credentials_profile.clone(),
             username,
             password,
             labels,
         });
     }
-    Ok(targets)
+    Ok(resolved)
 }
 
 fn validate_nico_labels(
@@ -1363,10 +1365,10 @@ mod tests {
     async fn discovery_precedes_credentials_and_source_errors_abort_resolution() {
         struct FailedSource;
         #[async_trait::async_trait]
-        impl EndpointSource for FailedSource {
+        impl TargetSource for FailedSource {
             async fn discover(
                 &self,
-            ) -> Result<endpoint_provider::EndpointSnapshot, endpoint_provider::EndpointSourceError>
+            ) -> Result<target_provider::TargetSnapshot, target_provider::TargetSourceError>
             {
                 Err("discovery unavailable".into())
             }
@@ -1374,7 +1376,7 @@ mod tests {
 
         let contents = "[credentials]\nfile = 'unavailable-credentials.json'\n[[targets]]\nip = '192.0.2.1'\nmac = '00:11:22:33:44:55'";
         let config = parse_static_config(contents, "config.toml").unwrap();
-        let source: &dyn EndpointSource = &config.source;
+        let source: &dyn TargetSource = &config.source;
         let mut first = source.discover().await.unwrap();
         let second = source.discover().await.unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &second));
@@ -1400,7 +1402,7 @@ mod tests {
     #[tokio::test]
     async fn provider_listing_uses_shared_credential_overrides_and_duplicate_validation() {
         let file = write_credential(
-            "endpoint-provider",
+            "target-provider",
             r#"{"profiles":{"bmc":{"username":"shared","password":"shared"}},"overrides":{"00:11:22:33:44:66":{"password":"individual"}}}"#,
         );
         let _cleanup = TestFileCleanup(file.clone());
@@ -1409,16 +1411,16 @@ mod tests {
             file.to_str().unwrap()
         );
         let config = parse_static_config(&input, "config.toml").unwrap();
-        let mut endpoint = config.source.endpoints()[0].clone();
-        endpoint.mac = "00:11:22:33:44:66".parse().unwrap();
-        endpoint.ip = "192.0.2.2".parse().unwrap();
-        let provider = StaticEndpointSource::new(vec![endpoint.clone()]);
+        let mut target = config.source.targets()[0].clone();
+        target.bmc.mac = "00:11:22:33:44:66".parse().unwrap();
+        target.bmc.ip = "192.0.2.2".parse().unwrap();
+        let provider = StaticTargetSource::new(vec![target.clone()]);
         let resolved = config.settings.resolve_from(&provider).await.unwrap();
         assert_eq!(resolved.targets.len(), 1);
-        assert_eq!(resolved.targets[0].ip, endpoint.ip);
+        assert_eq!(resolved.targets[0].ip, target.bmc.ip);
         assert_eq!(resolved.targets[0].username, "shared");
         assert_eq!(resolved.targets[0].password, "individual");
-        let duplicate = StaticEndpointSource::new(vec![endpoint.clone(), endpoint]);
+        let duplicate = StaticTargetSource::new(vec![target.clone(), target]);
         assert!(
             config
                 .settings
@@ -1432,28 +1434,29 @@ mod tests {
 
     // This intentionally implements the interface independently of the static
     // adapter so provider tests exercise the shared boundary, not TOML mapping.
-    struct ProviderSource(endpoint_provider::EndpointSnapshot);
+    struct ProviderSource(target_provider::TargetSnapshot);
 
     #[async_trait::async_trait]
-    impl EndpointSource for ProviderSource {
+    impl TargetSource for ProviderSource {
         async fn discover(
             &self,
-        ) -> Result<endpoint_provider::EndpointSnapshot, endpoint_provider::EndpointSourceError>
-        {
+        ) -> Result<target_provider::TargetSnapshot, target_provider::TargetSourceError> {
             Ok(self.0.clone())
         }
     }
 
-    fn provider_endpoint() -> Endpoint {
-        Endpoint {
+    fn provider_target() -> DiscoveredTarget {
+        DiscoveredTarget {
             kind: TargetKind::Compute,
             name: Some("original".into()),
             compute_zone: Some("original-zone".into()),
             node_group: Some("original-group".into()),
-            ip: "192.0.2.1".parse().unwrap(),
-            port: None,
-            mac: "00:11:22:33:44:55".parse().unwrap(),
-            credentials_profile: Some("bmc".into()),
+            bmc: target_provider::BmcEndpoint {
+                ip: "192.0.2.1".parse().unwrap(),
+                port: None,
+                mac: "00:11:22:33:44:55".parse().unwrap(),
+                credentials_profile: Some("bmc".into()),
+            },
             labels: BTreeMap::from([("rack".into(), "rack-1".into())]),
         }
     }
@@ -1503,12 +1506,12 @@ mod tests {
         let settings = parse_config_parts(&with_test_credentials(""), "config.toml")
             .unwrap()
             .settings;
-        let mut placed = provider_endpoint();
+        let mut placed = provider_target();
         placed.compute_zone = Some(" site-zone ".into());
         placed.node_group = Some("site-group".into());
-        let mut unplaced = provider_endpoint();
-        unplaced.mac = "00:11:22:33:44:66".parse().unwrap();
-        unplaced.ip = "192.0.2.2".parse().unwrap();
+        let mut unplaced = provider_target();
+        unplaced.bmc.mac = "00:11:22:33:44:66".parse().unwrap();
+        unplaced.bmc.ip = "192.0.2.2".parse().unwrap();
         unplaced.compute_zone = None;
         unplaced.node_group = None;
         let selected = SourceConfig {
@@ -1556,10 +1559,10 @@ mod tests {
         let config = parse_config_parts(&contents, "config.toml")
             .unwrap()
             .settings;
-        let existing = provider_endpoint();
+        let existing = provider_target();
         let mut newly_discovered = existing.clone();
-        newly_discovered.mac = "00:11:22:33:44:56".parse().unwrap();
-        newly_discovered.ip = "192.0.2.2".parse().unwrap();
+        newly_discovered.bmc.mac = "00:11:22:33:44:56".parse().unwrap();
+        newly_discovered.bmc.ip = "192.0.2.2".parse().unwrap();
         let resolved = config
             .resolve_from(&ProviderSource(vec![existing, newly_discovered].into()))
             .await
@@ -1593,15 +1596,15 @@ mod tests {
                 .to_string()
                 .contains("no BMC targets")
         );
-        let original = provider_endpoint();
+        let original = provider_target();
         assert!(!original.labels.contains_key("oob"));
         assert!(!original.labels.contains_key("machine_name"));
-        let mut endpoint = original.clone();
-        endpoint.name = Some(" new-name ".into());
-        endpoint.compute_zone = Some(" new-zone ".into());
-        endpoint.node_group = None;
-        endpoint.labels.insert("site".into(), "provider".into());
-        let source = ProviderSource(vec![endpoint.clone()].into());
+        let mut discovered = original.clone();
+        discovered.name = Some(" new-name ".into());
+        discovered.compute_zone = Some(" new-zone ".into());
+        discovered.node_group = None;
+        discovered.labels.insert("site".into(), "provider".into());
+        let source = ProviderSource(vec![discovered.clone()].into());
         let resolved = config.resolve_from(&source).await.unwrap();
         assert_eq!(
             resolved
@@ -1627,8 +1630,8 @@ mod tests {
             assert_eq!(target.labels.get(key).map(String::as_str), Some(value));
         }
         // Clearing the name on the next snapshot cannot retain a derived label.
-        endpoint.name = None;
-        let source = ProviderSource(vec![endpoint].into());
+        discovered.name = None;
+        let source = ProviderSource(vec![discovered].into());
         let resolved = config.resolve_from(&source).await.unwrap();
         assert!(!resolved.targets[0].labels.contains_key("machine_name"));
         assert_eq!(original.name.as_deref(), Some("original"));
@@ -1640,7 +1643,7 @@ mod tests {
         let config = parse_config_parts(&contents, "config.toml")
             .unwrap()
             .settings;
-        let endpoint = provider_endpoint();
+        let target = provider_target();
         let cases = [
             (BTreeMap::from([("oob".into(), "false".into())]), "reserved"),
             (
@@ -1659,16 +1662,16 @@ mod tests {
             ),
         ];
         for (labels, expected) in cases {
-            let mut endpoint = endpoint.clone();
-            endpoint.labels = labels;
-            let source = ProviderSource(vec![endpoint].into());
+            let mut target = target.clone();
+            target.labels = labels;
+            let source = ProviderSource(vec![target].into());
             let error = config.resolve_from(&source).await.unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
             assert!(error.contains("targets[0].labels"), "{error}");
         }
-        let mut endpoint = endpoint.clone();
-        endpoint.credentials_profile = Some("missing".into());
-        let source = ProviderSource(vec![endpoint].into());
+        let mut target = target.clone();
+        target.bmc.credentials_profile = Some("missing".into());
+        let source = ProviderSource(vec![target].into());
         let error = config.resolve_from(&source).await.unwrap_err().to_string();
         assert!(error.contains("targets[0]"));
         assert!(error.contains("00:11:22:33:44:55"));
@@ -1678,7 +1681,7 @@ mod tests {
     #[tokio::test]
     async fn empty_provider_is_rejected_before_reading_credentials() {
         let config = parse_config_parts(
-            "[credentials]\nfile='nonexistent-endpoint-credentials.json'",
+            "[credentials]\nfile='nonexistent-target-credentials.json'",
             "config.toml",
         )
         .unwrap()
@@ -1726,7 +1729,7 @@ mod tests {
     #[tokio::test]
     async fn async_loading_roots_relative_credentials_at_the_config_directory() {
         let directory =
-            std::env::temp_dir().join(format!("fleetint-endpoint-path-{}", std::process::id()));
+            std::env::temp_dir().join(format!("fleetint-target-path-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let _cleanup = TestDirectoryCleanup(directory.clone());
         std::fs::write(
@@ -1773,7 +1776,7 @@ mod tests {
             let input = format!(
                 "[credentials]\nfile='missing-precedence-credentials.json'\n[[targets]]\nip='192.0.2.1'\n{fields}"
             );
-            let path = write_config(&format!("endpoint-precedence-{index}"), &input);
+            let path = write_config(&format!("target-precedence-{index}"), &input);
             let _cleanup = TestFileCleanup(path.clone());
             let path = path.to_str().unwrap();
             let sync_error = load_config(path).unwrap_err().to_string();
@@ -1831,15 +1834,15 @@ mod tests {
     const NICO_PROXY_CONFIG: &str = r#"
         [labels]
         environment = "production"
-        [endpoint_source]
+        [target_source]
         type = "nico"
         api_url = "https://nico.example.com/v2"
         org = "example"
-        [endpoint_source.oauth2]
+        [target_source.oauth2]
         token_url = "https://idp.example.com/token"
         client_id_file = "oauth-id"
         client_secret_file = "oauth-secret"
-        [endpoint_source.bmc_proxy]
+        [target_source.bmc_proxy]
         url = "https://proxy.example.com:1079"
         ca_cert_file = "proxy-ca.pem"
         client_cert_file = "client.pem"
@@ -1856,11 +1859,11 @@ mod tests {
             proxy.client_key_file,
             path.parent().unwrap().join("client.key")
         );
-        let mut endpoint = provider_endpoint();
-        endpoint.credentials_profile = None;
+        let mut target = provider_target();
+        target.bmc.credentials_profile = None;
         let resolved = parsed
             .settings
-            .resolve_from(&ProviderSource(vec![endpoint.clone()].into()))
+            .resolve_from(&ProviderSource(vec![target.clone()].into()))
             .await
             .unwrap();
         assert!(resolved.targets[0].username.is_empty());
@@ -1875,11 +1878,11 @@ mod tests {
         );
         assert!(resolved.credentials_file.is_none());
         assert!(resolved.bmc_proxy.is_some());
-        endpoint.credentials_profile = Some("bmc".into());
-        let mac = endpoint.mac;
+        target.bmc.credentials_profile = Some("bmc".into());
+        let mac = target.bmc.mac;
         let error = parsed
             .settings
-            .resolve_from(&ProviderSource(vec![endpoint].into()))
+            .resolve_from(&ProviderSource(vec![target].into()))
             .await
             .unwrap_err()
             .to_string();
@@ -1898,18 +1901,18 @@ mod tests {
         for (input, expected) in [
             (
                 NICO_PROXY_CONFIG
-                    .split("[endpoint_source.bmc_proxy]")
+                    .split("[target_source.bmc_proxy]")
                     .next()
                     .unwrap()
                     .to_string(),
                 "invalid TOML",
             ),
             (
-                NICO_PROXY_CONFIG.replace("[endpoint_source.oauth2]", "[oauth2]"),
+                NICO_PROXY_CONFIG.replace("[target_source.oauth2]", "[oauth2]"),
                 "invalid TOML",
             ),
             (
-                NICO_PROXY_CONFIG.replace("[endpoint_source.bmc_proxy]", "[bmc_proxy]"),
+                NICO_PROXY_CONFIG.replace("[target_source.bmc_proxy]", "[bmc_proxy]"),
                 "invalid TOML",
             ),
             (
@@ -1969,10 +1972,10 @@ mod tests {
         let selected = load_source_config(path.to_str().unwrap()).await.unwrap();
         let snapshot = selected.source.discover().await.unwrap();
         assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0].mac.to_string(), "00:11:22:33:44:55");
+        assert_eq!(snapshot[0].bmc.mac.to_string(), "00:11:22:33:44:55");
         let resolved = load_config_async(path.to_str().unwrap()).await.unwrap();
         assert_eq!(resolved.targets[0].username, "admin");
-        let explicit_static = format!("{contents}\n[endpoint_source]\ntype='static'\n");
+        let explicit_static = format!("{contents}\n[target_source]\ntype='static'\n");
         std::fs::write(&path, explicit_static).unwrap();
         assert_eq!(
             load_config_async(path.to_str().unwrap())
@@ -1982,6 +1985,8 @@ mod tests {
                 .len(),
             1
         );
+        let legacy = format!("{contents}\n[endpoint_source]\ntype='static'\n");
+        assert!(parse_config_parts(&legacy, "config.toml").is_err());
         let nico = NICO_PROXY_CONFIG;
         let mixed = format!("{nico}\n[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'");
         assert!(
@@ -2002,8 +2007,8 @@ mod tests {
         for invalid in [
             nico.replace("type = \"nico\"", "type = \"netbox\""),
             nico.replace(
-                "[endpoint_source.oauth2]",
-                "[endpoint_source.oauth2]\npassword='private-value'",
+                "[target_source.oauth2]",
+                "[target_source.oauth2]\npassword='private-value'",
             ),
             nico.replace("client_id_file = \"oauth-id\"", "client_id_file = \"\""),
         ] {

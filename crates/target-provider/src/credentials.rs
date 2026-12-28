@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use mac_address::MacAddress;
 use serde::Deserialize;
 
-use crate::EndpointSourceError;
+use crate::TargetSourceError;
 
-/// Location of the shared BMC credentials file, separate from endpoint metadata.
+/// Location of the shared BMC credentials file, separate from target metadata.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialsConfig {
@@ -51,7 +51,7 @@ pub struct CredentialStore {
 
 impl CredentialStore {
     /// Read the supplied path as-is; use CredentialsConfig::resolve_path for config-relative paths.
-    pub fn load(path: &Path) -> Result<Self, EndpointSourceError> {
+    pub fn load(path: &Path) -> Result<Self, TargetSourceError> {
         let content = std::fs::read_to_string(path).map_err(|error| {
             format!(
                 "failed to read credentials.file {}: {error}",
@@ -62,7 +62,7 @@ impl CredentialStore {
     }
 
     /// Async equivalent of load, using exactly the same path interpretation.
-    pub async fn load_async(path: &Path) -> Result<Self, EndpointSourceError> {
+    pub async fn load_async(path: &Path) -> Result<Self, TargetSourceError> {
         let content = tokio::fs::read_to_string(path).await.map_err(|error| {
             format!(
                 "failed to read credentials.file {}: {error}",
@@ -72,7 +72,7 @@ impl CredentialStore {
         Self::parse(&content, path)
     }
 
-    fn parse(content: &str, path: &Path) -> Result<Self, EndpointSourceError> {
+    fn parse(content: &str, path: &Path) -> Result<Self, TargetSourceError> {
         let credentials: CredentialFile = serde_json::from_str(content).map_err(|error| {
             // serde errors can contain secrets (for example, an invalid field type).
             format!(
@@ -101,7 +101,7 @@ impl CredentialStore {
         &self,
         mac: MacAddress,
         profile: Option<&str>,
-    ) -> Result<BasicAuthCredentials, EndpointSourceError> {
+    ) -> Result<BasicAuthCredentials, TargetSourceError> {
         let profile = profile
             .map(|name| {
                 self.profiles
@@ -213,7 +213,7 @@ mod tests {
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let directory = TemporaryDirectory(std::env::temp_dir().join(format!(
-            "endpoint-provider-credentials-{}-{}",
+            "target-provider-credentials-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         )));
@@ -260,37 +260,36 @@ mod tests {
 
     #[tokio::test]
     async fn resolved_basic_auth_is_redacted_and_excluded_from_discovery_output() {
-        let source = crate::StaticEndpointSource::from_config(
+        let source = crate::StaticTargetSource::from_config(
             serde_json::from_value(serde_json::json!([{
                 "ip": "192.0.2.1", "mac": MAC, "credentials_profile": "compute"
             }]))
             .unwrap(),
-            "endpoints",
+            "targets",
         )
         .unwrap();
-        let endpoints = crate::EndpointSource::discover(&source).await.unwrap();
+        let targets = crate::TargetSource::discover(&source).await.unwrap();
         let store = CredentialStore::parse(
             r#"{"profiles":{"compute":{"username":"fixture-private-user","password":"fixture-private-password"}}}"#,
             Path::new("credentials.json")
         ).unwrap();
-        let endpoint = endpoints[0].clone();
-        let credentials = tokio::spawn(async move {
-            store.resolve(endpoint.mac, endpoint.credentials_profile.as_deref())
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let bmc = targets[0].bmc.clone();
+        let credentials =
+            tokio::spawn(async move { store.resolve(bmc.mac, bmc.credentials_profile.as_deref()) })
+                .await
+                .unwrap()
+                .unwrap();
         let debug = format!("{credentials:?}");
         let mut output = Vec::new();
-        crate::write_discovery_json(&endpoints, &mut output).unwrap();
+        crate::write_discovery_json(&targets, &mut output).unwrap();
         let json = String::from_utf8(output).unwrap();
         for secret in [&credentials.username, &credentials.password] {
             assert!(!debug.contains(secret));
             assert!(!json.contains(secret));
         }
         let records: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(records[0]["credentials_profile"], "compute");
-        assert!(records[0].get("username").is_none());
-        assert!(records[0].get("password").is_none());
+        assert_eq!(records[0]["bmc"]["credentials_profile"], "compute");
+        assert!(records[0]["bmc"].get("username").is_none());
+        assert!(records[0]["bmc"].get("password").is_none());
     }
 }

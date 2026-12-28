@@ -51,13 +51,13 @@ def render(settings, template="configmap.yaml", workload=None, *, use_ci_values=
 class NicoDiscoveryHelmTests(unittest.TestCase):
     def render(self, **overrides):
         settings = {
-            "endpointSource.type": "nico",
-            "endpointSource.apiUrl": "https://nico.example.com/v2",
-            "endpointSource.org": "example-org",
-            "endpointSource.oauth2.credentialsSecretName": "nico-oauth2-credentials",
-            "endpointSource.oauth2.tokenUrl": "https://idp.example.com/token",
-            "endpointSource.bmcProxy.url": "https://proxy.example.com:1079",
-            "endpointSource.bmcProxy.tlsSecretName": "nico-bmc-proxy-client",
+            "targetSource.type": "nico",
+            "targetSource.apiUrl": "https://nico.example.com/v2",
+            "targetSource.org": "example-org",
+            "targetSource.oauth2.credentialsSecretName": "nico-oauth2-credentials",
+            "targetSource.oauth2.tokenUrl": "https://idp.example.com/token",
+            "targetSource.bmcProxy.url": "https://proxy.example.com:1079",
+            "targetSource.bmcProxy.tlsSecretName": "nico-bmc-proxy-client",
             "nicoHardwareHealth.enabled": False,
             "otelGateway.enabled": False,
         } | overrides
@@ -78,7 +78,7 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
         self.assertNotIn("targets", config)
-        self.assertEqual(config["endpoint_source"], {
+        self.assertEqual(config["target_source"], {
             "type": "nico", "api_url": "https://nico.example.com/v2", "org": "example-org",
             "timeout_seconds": 30,
             "oauth2": {
@@ -102,33 +102,33 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
         self.assertIn("mountPath: /run/secrets/nico-bmc-proxy", result.stdout)
 
     def test_optional_nico_site_is_rendered_for_scoped_discovery(self):
-        result = self.render(**{"endpointSource.siteId": "site-a"})
+        result = self.render(**{"targetSource.siteId": "site-a"})
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
-        self.assertEqual(config["endpoint_source"]["site_id"], "site-a")
+        self.assertEqual(config["target_source"]["site_id"], "site-a")
 
     def test_configured_oauth2_scopes_are_rendered(self):
-        result = self.render(**{"endpointSource.oauth2.scopes": ["inventory.read", "site.read"]})
+        result = self.render(**{"targetSource.oauth2.scopes": ["inventory.read", "site.read"]})
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
-        self.assertEqual(config["endpoint_source"]["oauth2"]["scopes"], ["inventory.read", "site.read"])
+        self.assertEqual(config["target_source"]["oauth2"]["scopes"], ["inventory.read", "site.read"])
 
     def test_null_oauth2_scopes_render_as_an_empty_toml_array(self):
-        result = self.render(**{"endpointSource.oauth2.scopes": None})
+        result = self.render(**{"targetSource.oauth2.scopes": None})
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
-        self.assertEqual(config["endpoint_source"]["oauth2"]["scopes"], [])
+        self.assertEqual(config["target_source"]["oauth2"]["scopes"], [])
 
     def test_missing_timeout_renders_the_default(self):
         # An omitted discovery budget uses its default.
-        result = self.render(**{"endpointSource.timeoutSeconds": None})
+        result = self.render(**{"targetSource.timeoutSeconds": None})
         self.assertEqual(result.returncode, 0, result.stderr)
         contents = result.stdout.split("  collector.toml: |\n", 1)[1].split("\n---", 1)[0]
         config = tomllib.loads(textwrap.dedent(contents))
-        self.assertEqual(config["endpoint_source"]["timeout_seconds"], 30)
+        self.assertEqual(config["target_source"]["timeout_seconds"], 30)
 
     def test_unicode_blank_placement_is_omitted_not_rendered_empty(self):
         # The schema pattern treats only ASCII as blank, while Helm's trim also
@@ -144,15 +144,16 @@ class NicoDiscoveryHelmTests(unittest.TestCase):
                     self.assertNotIn("node_group", config)
 
     def test_discovery_rejects_missing_access_and_ambiguous_deployments(self):
-        cases = [{f"endpointSource.{key}": ""} for key in ("apiUrl", "org", "oauth2.tokenUrl", "oauth2.credentialsSecretName", "bmcProxy.url", "bmcProxy.tlsSecretName")]
+        cases = [{f"targetSource.{key}": ""} for key in ("apiUrl", "org", "oauth2.tokenUrl", "oauth2.credentialsSecretName", "bmcProxy.url", "bmcProxy.tlsSecretName")]
         cases.extend([
-            {"endpointSource.credentialsProfile": "bmc"},
-            {"endpointSource.unexpectedSetting": "unused"},
-            {"endpointSource.oauth2.unexpectedSetting": "unused"},
-            {"endpointSource.bmcProxy.unexpectedSetting": "unused"},
-            {"endpointSource.bmcProxy.url": "http://proxy.example.com"},
-            {"endpointSource.bmcProxy.tlsSecretName": "   "},
-            {"endpointSource.siteId": "   "},
+            {"endpointSource.type": "nico"},
+            {"targetSource.credentialsProfile": "bmc"},
+            {"targetSource.unexpectedSetting": "unused"},
+            {"targetSource.oauth2.unexpectedSetting": "unused"},
+            {"targetSource.bmcProxy.unexpectedSetting": "unused"},
+            {"targetSource.bmcProxy.url": "http://proxy.example.com"},
+            {"targetSource.bmcProxy.tlsSecretName": "   "},
+            {"targetSource.siteId": "   "},
             {"inventory.targets": [{"address": "192.0.2.1", "mac": "00:11:22:33:44:55"}]},
             {"inventory.computeZone": "zone-a"},
             {"inventory.nodeGroup": "group-a"},
@@ -170,7 +171,7 @@ class NicoHelmTests(unittest.TestCase):
         # Missing optional source settings do not change static rendering.
         # Helm removes null keys during value coalescing.
         expected = (CHART / "ci/expected-configmap.yaml").read_text()
-        for missing in ["endpointSource", "endpointSource.type", "endpointSource.oauth2", "endpointSource.bmcProxy"]:
+        for missing in ["targetSource", "targetSource.type", "targetSource.oauth2", "targetSource.bmcProxy"]:
             with self.subTest(missing=missing):
                 result = subprocess.run([
                     "helm", "template", "test", str(CHART),
@@ -500,8 +501,8 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
             "proxy.httpsProxy": "http://backend.example.com:3129", "proxy.noProxy": "backend.internal",
             "bmcCollector.proxy.enabled": "true", "bmcCollector.proxy.httpProxy": "http://bmc.example.com:4128",
             "bmcCollector.proxy.httpsProxy": "http://bmc.example.com:4129", "bmcCollector.proxy.noProxy": "bmc.internal",
-            "endpointSource.proxy.enabled": "true", "endpointSource.proxy.httpProxy": "http://source.example.com:5128",
-            "endpointSource.proxy.httpsProxy": "http://source.example.com:5129", "endpointSource.proxy.noProxy": "source.internal",
+            "targetSource.proxy.enabled": "true", "targetSource.proxy.httpProxy": "http://source.example.com:5128",
+            "targetSource.proxy.httpsProxy": "http://source.example.com:5129", "targetSource.proxy.noProxy": "source.internal",
         }
         def variables(template, overrides=None):
             rendered = self.helm(settings | (overrides or {}), template)
@@ -515,7 +516,7 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
         for suffix, expected in (("HTTP_PROXY", "http://source.example.com:5128"),
                                  ("HTTPS_PROXY", "http://source.example.com:5129"),
                                  ("NO_PROXY", "source.internal")):
-            self.assertEqual(collector[f"FLEETINT_ENDPOINT_SOURCE_{suffix}"], expected)
+            self.assertEqual(collector[f"FLEETINT_TARGET_SOURCE_{suffix}"], expected)
         self.assertNotIn("HTTP_PROXY", collector)
         self.assertNotIn("bmc.example.com", str(gateway))
         self.assertNotIn("backend.example.com", str(nico))
@@ -529,8 +530,8 @@ printf 'service_key=%s\\n' "${FLEETINT_SERVICE_KEY-}"
         disabled_collector = variables("bmc-collector-deployment.yaml", {"proxy.enabled": "false"})
         self.assertEqual(disabled_collector["FLEETINT_BACKEND_HTTPS_PROXY"], "")
         self.assertEqual(disabled_collector["FLEETINT_BMC_HTTPS_PROXY"], "http://bmc.example.com:4129")
-        disabled_source = variables("bmc-collector-deployment.yaml", {"endpointSource.proxy.enabled": "false"})
-        self.assertEqual(disabled_source["FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY"], "")
+        disabled_source = variables("bmc-collector-deployment.yaml", {"targetSource.proxy.enabled": "false"})
+        self.assertEqual(disabled_source["FLEETINT_TARGET_SOURCE_HTTPS_PROXY"], "")
         self.assertEqual(disabled_source["FLEETINT_BACKEND_HTTPS_PROXY"], "http://backend.example.com:3129")
         fallback = variables("bmc-collector-deployment.yaml", {
             "proxy.httpProxy": "", "proxy.httpsProxy": "", "proxy.allProxy": "socks5://fallback.example.com:1080"})

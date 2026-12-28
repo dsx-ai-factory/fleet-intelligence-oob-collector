@@ -33,12 +33,9 @@ impl Drop for ConfigDirectory {
 async fn discover_needs_neither_passwords_nor_hardware_access() {
     let directory = ConfigDirectory::new();
     let config = directory.0.join("config.toml");
-    std::fs::write(&config, "node_group='configured-group'\n[credentials]\nfile='missing-credentials.json'\n[[targets]]\nip='192.0.2.10'\nmac='02:00:00:00:00:01'\nname='fixture-host'\ncredentials_profile='bmc'\n").unwrap();
+    std::fs::write(&config, "node_group='configured-group'\n[credentials]\nfile='missing-credentials.json'\n[[targets]]\nip='192.0.2.10'\nport=8443\nmac='02:00:00:00:00:01'\nname='fixture-host'\ncredentials_profile='bmc'\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
-        .env(
-            "FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY",
-            "invalid-unused-proxy",
-        )
+        .env("FLEETINT_TARGET_SOURCE_HTTPS_PROXY", "invalid-unused-proxy")
         .arg("discover")
         .arg("--config")
         .arg(config)
@@ -53,8 +50,9 @@ async fn discover_needs_neither_passwords_nor_hardware_access() {
     let output = String::from_utf8(output.stdout).unwrap();
     assert!(output.contains("192.0.2.10") && output.contains("02:00:00:00:00:01"));
     assert!(output.contains("fixture-host"));
-    // Discover output shows the effective placement that collection will use.
-    assert!(output.contains("\"node_group\": \"configured-group\""));
+    assert!(output.contains(r#""bmc": {"#));
+    assert!(output.contains(r#""port": 8443"#));
+    assert!(output.contains(r#""node_group": "configured-group""#));
     assert!(!output.contains("password"));
 }
 
@@ -77,7 +75,7 @@ async fn renderer_rejects_discovery_config_before_writing_or_contacting_the_api(
 }
 
 #[tokio::test]
-async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
+async fn target_source_proxy_is_independent_and_has_its_own_bypass_list() {
     use std::process::Stdio;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -141,14 +139,14 @@ async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
             // Leave both scoped proxies empty in the default-direct case.
             // An explicit HTTP proxy would also suppress reqwest's ambient discovery.
             .env(
-                "FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY",
+                "FLEETINT_TARGET_SOURCE_HTTP_PROXY",
                 if proxy_enabled { &ambient_url } else { "" },
             )
             .env(
-                "FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY",
+                "FLEETINT_TARGET_SOURCE_HTTPS_PROXY",
                 if proxy_enabled { &proxy_url } else { "" },
             )
-            .env("FLEETINT_ENDPOINT_SOURCE_NO_PROXY", bypass)
+            .env("FLEETINT_TARGET_SOURCE_NO_PROXY", bypass)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -217,7 +215,7 @@ async fn endpoint_source_proxy_is_independent_and_has_its_own_bypass_list() {
             timeout(Duration::from_millis(50), ambient_proxy.accept())
                 .await
                 .is_err(),
-            "endpoint source must never connect to another scope's or an ambient proxy"
+            "target source must never connect to another scope's or an ambient proxy"
         );
     }
 }
