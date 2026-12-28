@@ -46,6 +46,26 @@ pub struct BmcEndpoint {
     pub credentials_profile: Option<String>,
 }
 
+/// Validate the full identity before parsing. The MAC parser can silently
+/// ignore trailing groups when the input is 17 bytes long.
+pub(crate) fn parse_bmc_mac(value: &str) -> Option<MacAddress> {
+    let valid = match value.len() {
+        12 => value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        17 => value.bytes().enumerate().all(|(i, byte)| {
+            if i % 3 == 2 {
+                matches!(byte, b':' | b'-')
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        }),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    value.parse().ok()
+}
+
 fn serialize_mac<S: serde::Serializer>(mac: &MacAddress, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(mac)
 }

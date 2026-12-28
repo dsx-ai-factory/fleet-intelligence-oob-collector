@@ -68,12 +68,13 @@ file = "/etc/fleetint-oob/credentials/credentials.json"
 [[targets]]
 kind = "compute"
 name = "node-01"
+[targets.bmc]
 ip = "192.0.2.10"
 mac = "02:00:00:00:00:01"
 credentials_profile = "compute"
 ```
 
-Add one `[[targets]]` entry per BMC. The collector and NICo use this shared target list and credential file.
+Add one `[[targets]]` entry per device with its own `[targets.bmc]` table. The collector and NICo use this shared target list and credential file.
 
 ### Set the service key
 

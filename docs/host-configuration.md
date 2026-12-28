@@ -31,10 +31,11 @@ file = "/etc/fleetint-oob/credentials/credentials.json"
 [[targets]]
 kind = "compute"
 name = "node-01"
+labels = { rack = "rack-12" }
+[targets.bmc]
 ip = "192.0.2.10"
 mac = "02:00:00:00:00:01"
 credentials_profile = "compute"
-labels = { rack = "rack-12" }
 ```
 
 Replace the example values before starting services. Both the collector and NICo read this file.
@@ -43,12 +44,12 @@ Replace the example values before starting services. Both the collector and NICo
 | --- | --- | --- |
 | `credentials.file` | Yes | Path to the shared JSON credentials file. Relative paths resolve beside `config.toml`. |
 | `targets` | Yes | One or more `[[targets]]` entries. |
-| `targets[].ip` | Yes | BMC IPv4/IPv6 address, without scheme or port. The TOML name is `ip`; Helm uses `address`. |
-| `targets[].mac` | Yes | Real BMC MAC address; duplicate MACs are rejected. |
-| `targets[].credentials_profile` | Usually | Name of a credential profile. A per-MAC override can provide credentials instead. |
+| `targets[].bmc.ip` | Yes | BMC IPv4/IPv6 address, without scheme or port. |
+| `targets[].bmc.mac` | Yes | Real BMC MAC address; duplicate MACs are rejected. |
+| `targets[].bmc.credentials_profile` | Usually | Name of a credential profile. A per-MAC override can provide credentials instead. |
 | `targets[].kind` | No | `compute`, `nvswitch`, `power_shelf`, or `unknown` (default). |
 | `targets[].name` | No | Inventory display name and NICo `machine_name` label. |
-| `targets[].port` | No | Redfish port; omission uses HTTPS port 443. |
+| `targets[].bmc.port` | No | Redfish port; omission uses HTTPS port 443. |
 | `compute_zone`, `node_group` | No | Defaults for placement; use names from your Fleet Intelligence account. |
 | `targets[].compute_zone`, `targets[].node_group` | No | Override placement for one target. |
 | `labels`, `targets[].labels` | No | Shared and per-target telemetry labels; a target value overrides the shared value. |
@@ -365,6 +366,7 @@ file = "credentials.json"
 
 [[targets]]
 kind = "compute"
+[targets.bmc]
 ip = "$bmc_ip"
 mac = "$bmc_mac"
 credentials_profile = "diagnostics"

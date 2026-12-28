@@ -1944,9 +1944,9 @@ mod tests {
                 file = {credentials_path:?}
 
                 [[targets]]
-                ip = "10.0.0.1"
-                mac = "00-11-22-33-44-55"
-                credentials_profile = "bmc"
+                bmc.ip = "10.0.0.1"
+                bmc.mac = "00-11-22-33-44-55"
+                bmc.credentials_profile = "bmc"
             "#
             ),
         )

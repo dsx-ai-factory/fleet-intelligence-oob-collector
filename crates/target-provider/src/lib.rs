@@ -93,8 +93,11 @@ mod tests {
     fn discovery_keeps_device_metadata_separate_from_the_bmc_connection() {
         let config = serde_json::from_value(serde_json::json!([{
             "kind": "nvswitch", "name": "switch-1", "node_group": "row-1",
-            "labels": {"rack": "a"}, "ip": "2001:db8::1", "port": 8443,
-            "mac": "02-aB-00-00-00-01", "credentials_profile": "switch"
+            "labels": {"rack": "a"},
+            "bmc": {
+                "ip": "2001:db8::1", "port": 8443,
+                "mac": "02-aB-00-00-00-01", "credentials_profile": "switch"
+            }
         }]))
         .unwrap();
         let source = StaticTargetSource::from_config(config, "targets").unwrap();
@@ -118,7 +121,7 @@ mod tests {
         let records = tokio::spawn(async {
             let name = normalize_value("name", Some(" node-01 ".into()))?;
             let config = serde_json::from_value(serde_json::json!([{
-                "ip": "192.0.2.1", "mac": "00:11:22:33:44:55", "name": name
+                "bmc": {"ip": "192.0.2.1", "mac": "00:11:22:33:44:55"}, "name": name
             }]))?;
             let source = StaticTargetSource::from_config(config, "targets")?;
             let targets = source.discover().await?;

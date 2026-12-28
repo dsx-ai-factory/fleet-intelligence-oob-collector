@@ -95,7 +95,7 @@ impl Runtime {
         )
         .expect("write test credentials");
         let targets = (1..=target_count).map(|index| format!(
-            "[[targets]]\nip = \"127.0.0.1\"\nport = {bmc_port}\nmac = \"02:00:00:00:00:{index:02X}\"\ncredentials_profile = \"bmc\"\n"
+            "[[targets]]\nbmc.ip = \"127.0.0.1\"\nbmc.port = {bmc_port}\nbmc.mac = \"02:00:00:00:00:{index:02X}\"\nbmc.credentials_profile = \"bmc\"\n"
         )).collect::<String>();
         std::fs::write(
             &config,

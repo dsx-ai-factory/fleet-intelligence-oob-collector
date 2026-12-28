@@ -36,7 +36,7 @@ impl ConfigDirectory {
         .unwrap();
         std::fs::write(
             directory.join("config.toml"),
-            format!("[credentials]\nfile = 'credentials.json'\n[[targets]]\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '{MAC}'\ncredentials_profile = 'bmc'\n"),
+            format!("[credentials]\nfile = 'credentials.json'\n[[targets]]\nbmc.ip = '127.0.0.1'\nbmc.port = {bmc_port}\nbmc.mac = '{MAC}'\nbmc.credentials_profile = 'bmc'\n"),
         )
         .unwrap();
         Self(directory)

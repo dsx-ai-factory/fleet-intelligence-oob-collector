@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           gateway_image=$(helm template test deployments/helm/fleet-intelligence-oob-collector \
-            --set-json 'inventory.targets=[{"address":"192.0.2.10","mac":"02:00:00:00:00:01"}]' \
+            --set-json 'inventory.targets=[{"bmc":{"ip":"192.0.2.10","mac":"02:00:00:00:00:01"}}]' \
             --show-only templates/otel-gateway-deployment.yaml | sed -n 's/^[[:space:]]*image: "\([^"]*\)"$/\1/p')
           python3 scripts/check-notice.py --gateway-image "$gateway_image"
           python3 -m unittest discover -s scripts -p 'test_notice.py'

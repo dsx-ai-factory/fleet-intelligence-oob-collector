@@ -84,9 +84,8 @@ impl CredentialStore {
         })?;
         let mut normalized = BTreeMap::new();
         for (key, fields) in credentials.overrides {
-            let mac = key
-                .parse::<MacAddress>()
-                .map_err(|_| "invalid MAC key in credentials.file overrides")?;
+            let mac = super::models::parse_bmc_mac(&key)
+                .ok_or("invalid MAC key in credentials.file overrides")?;
             if normalized.insert(mac.to_string(), fields).is_some() {
                 return Err("duplicate MAC key in credentials.file overrides".into());
             }
@@ -262,7 +261,7 @@ mod tests {
     async fn resolved_basic_auth_is_redacted_and_excluded_from_discovery_output() {
         let source = crate::StaticTargetSource::from_config(
             serde_json::from_value(serde_json::json!([{
-                "ip": "192.0.2.1", "mac": MAC, "credentials_profile": "compute"
+                "bmc": {"ip": "192.0.2.1", "mac": MAC, "credentials_profile": "compute"}
             }]))
             .unwrap(),
             "targets",

@@ -10,9 +10,10 @@ The chart is published as `fleet-intelligence-oob-collector` at `https://helm.ng
 inventory:
   targets:
     - kind: compute
-      address: 192.0.2.10
-      mac: "00:11:22:33:44:55"
-      credentialsProfile: compute
+      bmc:
+        ip: 192.0.2.10
+        mac: "00:11:22:33:44:55"
+        credentialsProfile: compute
 credentials:
   existingSecret: fleet-intelligence-bmc-credentials
   secretKey: credentials.json
@@ -23,7 +24,7 @@ backend:
     secretKey: service-key
 ```
 
-Each target needs a unique BMC MAC and an IP address in `address`. Set `port` separately if the BMC doesn't use the HTTPS default. `kind` is `compute`, `nvswitch`, `power_shelf`, or `unknown` (the default).
+Each target needs a unique BMC MAC and an IP address in `bmc.ip`. Set `bmc.port` separately if the BMC doesn't use the HTTPS default. `kind` is `compute`, `nvswitch`, `power_shelf`, or `unknown` (the default).
 
 The two Secrets hold the [BMC credentials file](../../../credentials.example.json) and the service key for Fleet Intelligence with the **Enroll Machines** scope. Create them by hand, or sync them from Vault or OpenBao with the [examples](../examples/) and the [credentials guide](../../../docs/credentials.md).
 

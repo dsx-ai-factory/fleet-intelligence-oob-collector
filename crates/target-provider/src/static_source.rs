@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use async_trait::async_trait;
-use mac_address::MacAddress;
 use serde::Deserialize;
 
 use super::{BmcEndpoint, Target, TargetKind, TargetSnapshot, TargetSource, TargetSourceError};
@@ -25,36 +24,40 @@ pub struct StaticTargetConfig {
     compute_zone: Option<String>,
     #[serde(default)]
     node_group: Option<String>,
+    bmc: StaticBmcConfig,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticBmcConfig {
     ip: IpAddr,
     #[serde(default)]
     port: Option<u16>,
     mac: String,
     #[serde(default)]
     credentials_profile: Option<String>,
-    #[serde(default)]
-    labels: BTreeMap<String, String>,
 }
 
 impl StaticTargetConfig {
     fn into_target(self, context: &str) -> Result<Target, TargetSourceError> {
-        let mac = self.mac;
+        let mac = self.bmc.mac;
         if mac.trim().is_empty() {
-            return Err(format!("{context}.mac cannot be blank").into());
+            return Err(format!("{context}.bmc.mac cannot be blank").into());
         }
-        let mac = mac
-            .trim()
-            .parse::<MacAddress>()
-            .map_err(|error| format!("{context}.mac is invalid: {error}"))?;
+        let mac = super::models::parse_bmc_mac(mac.trim())
+            .ok_or_else(|| format!("{context}.bmc.mac is invalid"))?;
         Ok(Target {
             kind: self.kind.unwrap_or_default(),
             name: self.name,
             compute_zone: self.compute_zone,
             node_group: self.node_group,
             bmc: BmcEndpoint {
-                ip: self.ip,
-                port: self.port,
+                ip: self.bmc.ip,
+                port: self.bmc.port,
                 mac,
-                credentials_profile: self.credentials_profile,
+                credentials_profile: self.bmc.credentials_profile,
             },
             labels: self.labels,
         })
@@ -113,15 +116,17 @@ mod tests {
             {
                 "kind": "compute",
                 "name": "node-01",
-                "ip": "2001:db8::1",
-                "port": 8443,
-                "mac": " aa-bb-cc-dd-ee-ff ",
                 "compute_zone": "zone-01",
                 "node_group": "group-01",
-                "credentials_profile": "compute",
+                "bmc": {
+                    "ip": "2001:db8::1",
+                    "port": 8443,
+                    "mac": " aa-bb-cc-dd-ee-ff ",
+                    "credentials_profile": "compute"
+                },
                 "labels": { "rack": "rack-01" }
             },
-            { "ip": "192.0.2.2", "mac": "001122334455" }
+            { "bmc": { "ip": "192.0.2.2", "mac": "001122334455" } }
         ]))
         .unwrap();
         let source = StaticTargetSource::from_config(config, "targets").unwrap();
@@ -149,11 +154,24 @@ mod tests {
     }
 
     #[test]
+    fn static_config_rejects_flat_and_mixed_connection_fields() {
+        let flat = json!({"ip": "192.0.2.1", "mac": "00:11:22:33:44:55"});
+        assert!(serde_json::from_value::<StaticTargetConfig>(flat.clone()).is_err());
+        for invalid in [
+            json!({"bmc": flat, "port": 443}),
+            json!({"bmc": flat, "credentials_profile": "compute"}),
+            json!({"bmc": {"ip": "192.0.2.1", "mac": "00:11:22:33:44:55", "password": "unused"}}),
+        ] {
+            assert!(serde_json::from_value::<StaticTargetConfig>(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn static_config_requires_mac_during_deserialization() {
         for mac in [None, Some(serde_json::Value::Null)] {
-            let mut target = json!({"ip": "192.0.2.1"});
+            let mut target = json!({ "bmc": {"ip": "192.0.2.1"} });
             if let Some(mac) = mac {
-                target["mac"] = mac;
+                target["bmc"]["mac"] = mac;
             }
             assert!(serde_json::from_value::<StaticTargetConfig>(target).is_err());
         }
@@ -162,12 +180,12 @@ mod tests {
     #[test]
     fn invalid_mac_errors_identify_the_configured_target() {
         for (mac, expected) in [(" ", "blank"), ("invalid", "invalid")] {
-            let target = json!({ "ip": "192.0.2.1", "mac": mac });
+            let target = json!({ "bmc": { "ip": "192.0.2.1", "mac": mac } });
             let config = serde_json::from_value(json!([target])).unwrap();
             let error = StaticTargetSource::from_config(config, "targets")
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("targets[0].mac"), "{error}");
+            assert!(error.contains("targets[0].bmc.mac"), "{error}");
             assert!(error.contains(expected), "{error}");
         }
     }
@@ -181,7 +199,7 @@ mod tests {
             "bmc_proxy",
             "nico_health",
         ] {
-            let mut target = json!({ "ip": "192.0.2.1", "mac": "00:11:22:33:44:55" });
+            let mut target = json!({ "bmc": { "ip": "192.0.2.1", "mac": "00:11:22:33:44:55" } });
             target[field] = json!("unused");
             assert!(
                 serde_json::from_value::<StaticTargetConfig>(target).is_err(),

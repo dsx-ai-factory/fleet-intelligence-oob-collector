@@ -33,7 +33,7 @@ impl Drop for ConfigDirectory {
 async fn discover_needs_neither_passwords_nor_hardware_access() {
     let directory = ConfigDirectory::new();
     let config = directory.0.join("config.toml");
-    std::fs::write(&config, "node_group='configured-group'\n[credentials]\nfile='missing-credentials.json'\n[[targets]]\nip='192.0.2.10'\nport=8443\nmac='02:00:00:00:00:01'\nname='fixture-host'\ncredentials_profile='bmc'\n").unwrap();
+    std::fs::write(&config, "node_group='configured-group'\n[credentials]\nfile='missing-credentials.json'\n[[targets]]\nbmc.ip='192.0.2.10'\nbmc.port=8443\nbmc.mac='02:00:00:00:00:01'\nname='fixture-host'\nbmc.credentials_profile='bmc'\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
         .env("FLEETINT_TARGET_SOURCE_HTTPS_PROXY", "invalid-unused-proxy")
         .arg("discover")

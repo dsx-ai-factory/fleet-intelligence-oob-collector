@@ -9,18 +9,21 @@ inventory:
   targets:
   - kind: compute
     name: node-01
-    mac: 00:11:22:33:44:55
-    credentialsProfile: " bmc " # Snapshot verifies surrounding whitespace is trimmed.
-    address: 192.0.2.10
+    bmc:
+      mac: 00:11:22:33:44:55
+      credentialsProfile: " bmc " # Snapshot verifies surrounding whitespace is trimmed.
+      ip: 192.0.2.10
   - kind: nvswitch
     name: switch-01
-    mac: 00:11:22:33:44:56
-    credentialsProfile: switch
-    address: 192.0.2.11
+    bmc:
+      mac: 00:11:22:33:44:56
+      credentialsProfile: switch
+      ip: 192.0.2.11
   - kind: power_shelf
     name: shelf-01
-    mac: 00:11:22:33:44:57
-    address: 192.0.2.12
+    bmc:
+      mac: 00:11:22:33:44:57
+      ip: 192.0.2.12
 credentials:
   existingSecret: bmc-credentials-test
   secretKey: shared.json

@@ -111,21 +111,22 @@ file = "credentials.json"
 [[targets]]
 kind = "compute"
 name = "node-01"
+labels = { rack = "rack-12" }
+[targets.bmc]
 ip = "192.0.2.10"
 port = 443
 mac = "00:11:22:33:44:55"
 credentials_profile = "compute"
-labels = { rack = "rack-12" }
 ```
 
 | TOML field | Helm value |
 | --- | --- |
 | `compute_zone`, `node_group`, `labels` | `inventory.computeZone`, `inventory.nodeGroup`, `inventory.labels` |
 | `credentials.file` | Set by the chart to the mounted Secret. A relative path is resolved from the directory containing the TOML file. |
-| `targets[].ip` | `inventory.targets[].address` |
-| `targets[].credentials_profile` | `inventory.targets[].credentialsProfile` |
+| `targets[].bmc.ip` | `inventory.targets[].bmc.ip` |
+| `targets[].bmc.credentials_profile` | `inventory.targets[].bmc.credentialsProfile` |
 | `targets[].compute_zone`, `targets[].node_group` | `inventory.targets[].computeZone`, `inventory.targets[].nodeGroup` |
-| `targets[].kind`, `name`, `port`, `mac`, `labels` | Same names under `inventory.targets[]` |
+| `targets[].kind`, `name`, `bmc.port`, `bmc.mac`, `labels` | Same names under `inventory.targets[]` |
 
 Unlike Helm, the TOML file accepts a MAC with mixed separators. The collector reports MACs as uppercase with colons and doesn't rewrite the file.
 

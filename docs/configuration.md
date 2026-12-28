@@ -78,34 +78,37 @@ inventory:
   targets:
     - kind: compute
       name: node-01
-      address: 192.0.2.10
-      mac: "00:11:22:33:44:55"
-      credentialsProfile: compute
+      bmc:
+        ip: 192.0.2.10
+        mac: "00:11:22:33:44:55"
+        credentialsProfile: compute
       labels:
         rack: rack-12
     - kind: nvswitch
       name: switch-tray-01
-      address: 192.0.2.11
-      mac: "02:00:0a:00:00:0b"
-      credentialsProfile: nvswitch
+      bmc:
+        ip: 192.0.2.11
+        mac: "02:00:0a:00:00:0b"
+        credentialsProfile: nvswitch
     - kind: power_shelf
       name: power-shelf-01
-      address: 192.0.2.12
-      port: 8443
-      mac: "02:00:0a:00:00:0c"
-      credentialsProfile: power_shelf
+      bmc:
+        ip: 192.0.2.12
+        port: 8443
+        mac: "02:00:0a:00:00:0c"
+        credentialsProfile: power_shelf
 ```
 
 You need at least one target. The chart rejects fields it doesn't recognize, so a typo fails the install instead of being ignored.
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `address` | Yes | IPv4 or IPv6 address of the BMC, with no scheme or port. |
-| `mac` | Yes | MAC address of the BMC. See [target identity](#target-identity). |
-| `port` | No | Redfish port. Defaults to the HTTPS port. |
+| `bmc.ip` | Yes | IPv4 or IPv6 address of the BMC, with no scheme or port. |
+| `bmc.mac` | Yes | MAC address of the BMC. See [target identity](#target-identity). |
+| `bmc.port` | No | Redfish port. Defaults to the HTTPS port. |
 | `kind` | No | `compute`, `nvswitch`, `power_shelf`, or `unknown` (the default). |
 | `name` | No | Display name, shown as the inventory `name` and the NICo `machine_name` label. |
-| `credentialsProfile` | No | Profile to use from the credentials file. Optional only when a MAC override supplies the credentials. |
+| `bmc.credentialsProfile` | No | Profile to use from the credentials file. Optional only when a MAC override supplies the credentials. |
 | `computeZone` | No | Overrides `inventory.computeZone` for this target. See [placement](#placement). |
 | `nodeGroup` | No | Overrides `inventory.nodeGroup` for this target. |
 | `labels` | No | Extra telemetry labels for this target. See [labels](#labels). |
@@ -136,13 +139,15 @@ inventory:
   nodeGroup: gb200-training
   targets:
     - name: node-01
-      address: 192.0.2.10
-      mac: "02:00:0a:00:00:0a"
-      credentialsProfile: compute
+      bmc:
+        ip: 192.0.2.10
+        mac: "02:00:0a:00:00:0a"
+        credentialsProfile: compute
     - name: node-02
-      address: 192.0.2.11
-      mac: "02:00:0a:00:00:0b"
-      credentialsProfile: compute
+      bmc:
+        ip: 192.0.2.11
+        mac: "02:00:0a:00:00:0b"
+        credentialsProfile: compute
       computeZone: us-west-dc2
       nodeGroup: gb200-inference
 ```
@@ -194,7 +199,7 @@ The chart mounts the file into the collector and NICo at `/run/secrets/bmc/crede
 For each BMC, the collector and NICo look up each field (`username`, `password`) in this order:
 
 1. The override for that BMC's MAC, if there is one.
-2. The profile named in the target's `credentialsProfile`.
+2. The profile named in the target's `bmc.credentialsProfile`.
 
 A field that is missing or `null` in the override comes from the profile. An empty string `""` is a real value: it is used as-is and doesn't fall back to the profile. There is no default profile.
 

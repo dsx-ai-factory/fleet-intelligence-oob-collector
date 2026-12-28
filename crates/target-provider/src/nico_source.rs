@@ -727,7 +727,7 @@ impl Machine {
             .map(|ip| ip.to_canonical())
             // An unspecified address is a placeholder, never a reachable BMC.
             .filter(|ip| !ip.is_unspecified());
-        candidate.mac = bmc.mac.and_then(|mac| mac.parse::<MacAddress>().ok());
+        candidate.mac = bmc.mac.as_deref().and_then(super::models::parse_bmc_mac);
         let (ip, mac, hostname) = (candidate.ip, candidate.mac, self.hostname);
         candidate.target = (|| {
             let ip = ip.ok_or(SkipReason::InvalidBmcIp)?;
