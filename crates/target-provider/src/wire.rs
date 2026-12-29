@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use crate::{Target as DiscoveredTarget, TargetKind};
+use crate::TargetKind;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize)]
@@ -32,7 +32,7 @@ pub(super) struct Bmc {
 }
 
 impl Target {
-    pub(super) fn new(target: &DiscoveredTarget, bmc_https: bool) -> Self {
+    pub(super) fn new(target: &crate::Target, bmc_https: bool) -> Self {
         Self {
             id: target.id().to_string(),
             kind: target.kind,

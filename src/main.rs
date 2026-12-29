@@ -36,13 +36,17 @@ enum ServerMode {
     Unix,
 }
 
+const DEFAULT_TARGET_SOCKET: &str = "/run/fleetint/targets.sock";
+
 #[derive(Debug, Args)]
 struct ServerArgs {
     /// Target API listener; disabled unless explicitly enabled.
     #[arg(long = "server-mode", value_enum, default_value = "none")]
     mode: ServerMode,
-    /// Unix socket path (unix only; default /run/fleetint/endpoints.sock).
-    #[arg(long = "server-socket")]
+    #[arg(
+        long = "server-socket",
+        help = format!("Unix socket path for the target API (default {DEFAULT_TARGET_SOCKET} in Unix mode)")
+    )]
     socket: Option<std::path::PathBuf>,
 }
 
@@ -58,8 +62,7 @@ impl TryFrom<ServerArgs> for target_provider::Config {
                 target_provider::ServerMode::None
             }
             ServerMode::Unix => target_provider::ServerMode::Unix(
-                args.socket
-                    .unwrap_or_else(|| "/run/fleetint/endpoints.sock".into()),
+                args.socket.unwrap_or_else(|| DEFAULT_TARGET_SOCKET.into()),
             ),
         };
         Ok(Self {
@@ -355,7 +358,7 @@ mod server_tests {
             "bmc-collector",
             "run",
             "--server-socket",
-            "/tmp/endpoints.sock",
+            "/tmp/targets.sock",
         ])
         .unwrap();
         let Command::Run(args) = cli.command else {
@@ -375,7 +378,7 @@ mod server_tests {
         let config: target_provider::Config = args.server.try_into().unwrap();
         assert_eq!(
             config.mode,
-            target_provider::ServerMode::Unix("/run/fleetint/endpoints.sock".into())
+            target_provider::ServerMode::Unix("/run/fleetint/targets.sock".into())
         );
         assert!(!config.insecure_tls);
     }
@@ -397,7 +400,7 @@ mod server_tests {
             "--server-mode",
             "unix",
             "--server-socket",
-            "/tmp/endpoints.sock",
+            "/tmp/targets.sock",
         ])
         .unwrap();
         let Command::Run(args) = cli.command else {
@@ -406,8 +409,7 @@ mod server_tests {
         let config: target_provider::Config = args.server.try_into().unwrap();
         assert_eq!(
             config.mode,
-            target_provider::ServerMode::Unix("/tmp/endpoints.sock".into())
+            target_provider::ServerMode::Unix("/tmp/targets.sock".into())
         );
-        assert!(Cli::try_parse_from(["bmc-collector", "serve-endpoints"]).is_err());
     }
 }

@@ -738,7 +738,7 @@ mod tests {
     #[tokio::test]
     async fn served_targets_merge_shared_labels_and_keep_unnamed_devices() {
         let path = write_test_config(
-            "served-endpoint-labels",
+            "served-target-labels",
             r#"
             compute_zone = "zone-default"
             labels = { site = "shared", owner = "default-owner" }

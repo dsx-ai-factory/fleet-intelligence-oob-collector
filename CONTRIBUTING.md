@@ -170,7 +170,7 @@ Target serving is opt-in and accepts these `run` options. These settings current
 | Option | Default | Description |
 | --- | --- | --- |
 | `--server-mode` | `none` | `none` or `unix`. |
-| `--server-socket` | `/run/fleetint/endpoints.sock` in Unix mode | Unix socket with mode `0660`; its parent directory must exist. Rejected unless `--server-mode unix`. |
+| `--server-socket` | `/run/fleetint/targets.sock` in Unix mode | Unix socket with mode `0660`; its parent directory must exist. Rejected unless `--server-mode unix`. |
 
 Session requests use `--insecure-tls` like collection, use their own BMC client, and bypass inventory/attestation per-BMC request limits.
 

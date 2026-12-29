@@ -18,7 +18,7 @@ struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "ep-cli-{}-{}",
+            "target-cli-{}-{}",
             std::process::id(),
             NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
         ));
@@ -38,7 +38,7 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         let directory = Directory::new();
         let config = directory.0.join("config.toml");
         let credentials = directory.0.join("credentials.json");
-        let socket = directory.0.join("api.sock");
+        let socket = directory.0.join("targets.sock");
         let origin = "http://localhost";
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bmc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -190,7 +190,7 @@ async fn startup_failure_stops_both_runtime_tasks() {
         )
         .unwrap();
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let socket = directory.0.join("api.sock");
+        let socket = directory.0.join("targets.sock");
         let _occupied = if fail_server {
             Some(std::os::unix::net::UnixListener::bind(&socket).unwrap())
         } else {

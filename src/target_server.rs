@@ -67,7 +67,7 @@ mod server_source_tests {
     #[tokio::test]
     async fn reloads_target_definitions_and_rejects_credential_path_changes() {
         let directory = std::env::temp_dir().join(format!(
-            "ep-source-{}-{}",
+            "target-source-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

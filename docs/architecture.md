@@ -77,10 +77,10 @@ Serve targets and shared Redfish session tokens alongside collection:
 
 ```bash
 bmc-collector run --config config.toml --backend-url https://api.example.com \
-  --server-mode unix --server-socket /run/fleetint/endpoints.sock
+  --server-mode unix
 ```
 
-Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. For Unix serving, create the socket's parent directory and arrange shared group access for the collector and NICo health. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
+Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Unix mode listens on `/run/fleetint/targets.sock` unless you set `--server-socket`. Create the socket’s parent directory and arrange shared group access for the collector and NICo health. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
 
 | Route | Request and response |
 | --- | --- |

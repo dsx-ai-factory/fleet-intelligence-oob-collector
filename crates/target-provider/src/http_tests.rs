@@ -195,7 +195,7 @@ impl Fixture {
 
 fn socket_path() -> PathBuf {
     std::env::temp_dir().join(format!(
-        "ep-{}-{}.sock",
+        "targets-{}-{}.sock",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
