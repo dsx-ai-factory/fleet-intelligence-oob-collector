@@ -1,17 +1,21 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::path::PathBuf;
+use std::time::Duration;
+
 use super::{Shutdown, config};
 
 pub(super) async fn run(
     path: String,
-    server: target_provider::Config,
+    socket: Option<PathBuf>,
+    insecure_tls: bool,
     mut shutdown: Shutdown,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if server.mode == target_provider::ServerMode::None {
+    let Some(socket) = socket else {
         shutdown.wait().await;
         return Ok(());
-    }
+    };
     let selected = tokio::select! {
         biased;
         () = shutdown.wait() => return Ok(()),
@@ -25,19 +29,24 @@ pub(super) async fn run(
         path,
         credentials_file: credentials_file.clone(),
     });
-    target_provider::serve(source, credentials_file, server, async move {
-        shutdown.wait().await;
-        Ok(())
-    })
-    .await
-    .map_err(|error| error as Box<dyn std::error::Error>)
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(insecure_tls)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    target_provider::serve(source, credentials_file, socket, client, shutdown.wait())
+        .await
+        .map_err(|error| error as Box<dyn std::error::Error>)
 }
 
 // Enclosing TOML parsing stays in the collector. The provider only sees its own
 // source interface; each refresh reloads target definitions and placement.
 struct ServerSource {
     path: String,
-    credentials_file: Option<std::path::PathBuf>,
+    credentials_file: Option<PathBuf>,
 }
 
 #[async_trait::async_trait]
@@ -63,6 +72,20 @@ impl target_provider::TargetSource for ServerSource {
 mod server_source_tests {
     use super::*;
     use target_provider::TargetSource;
+
+    #[tokio::test]
+    async fn disabled_server_waits_for_shutdown_without_loading_config() {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let server = run(String::new(), None, false, Shutdown(receiver));
+        tokio::pin!(server);
+        tokio::select! {
+            biased;
+            result = &mut server => panic!("disabled server returned early: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        sender.send_replace(true);
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn reloads_target_definitions_and_rejects_credential_path_changes() {

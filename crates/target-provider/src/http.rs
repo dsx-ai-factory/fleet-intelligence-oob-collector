@@ -30,36 +30,6 @@ const SNAPSHOT_TTL: Duration = Duration::from_secs(120);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CONCURRENT_LOGOUTS: usize = 32;
 
-/// Select whether and where the target API listens.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum ServerMode {
-    /// Do not load provider configuration or open a listener.
-    #[default]
-    None,
-    /// Serve HTTP through this Unix socket (mode 0660).
-    Unix(PathBuf),
-}
-
-/// Target-provider settings, independent of CLI parsing.
-#[derive(Clone, Debug)]
-pub struct Config {
-    pub mode: ServerMode,
-    /// Skip BMC certificate verification for session requests.
-    pub insecure_tls: bool,
-    /// Use HTTPS for BMCs; HTTP is available for local fixtures.
-    pub bmc_https: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            mode: ServerMode::None,
-            insecure_tls: false,
-            bmc_https: true,
-        }
-    }
-}
-
 pub(crate) struct ManagedTarget {
     pub(crate) record: Target,
     pub(crate) discovered: crate::Target,
@@ -80,7 +50,6 @@ struct Registry {
 pub(crate) struct Provider {
     registry: RwLock<Registry>,
     pub(crate) hardware: reqwest::Client,
-    pub(crate) bmc_https: bool,
 }
 
 fn same_credentials(a: Option<&BasicAuthCredentials>, b: Option<&BasicAuthCredentials>) -> bool {
@@ -120,7 +89,7 @@ impl Provider {
         let mut registry = self.registry.write().await;
         let mut targets = BTreeMap::new();
         for target in snapshot.iter() {
-            let record = Target::new(target, self.bmc_https);
+            let record = Target::new(target);
             if target.bmc.port == Some(0)
                 || targets.contains_key(&record.id)
                 || addresses.contains(&(target.bmc.ip, record.bmc.port))
@@ -316,36 +285,26 @@ async fn get_session(
 
 /// Serve discovery and session grants until the caller requests shutdown.
 ///
-/// The caller owns source configuration and process signals. Credentials are
-/// reloaded at each refresh. Disabled mode performs no discovery or file I/O.
+/// The caller supplies a dedicated BMC client with redirects and ambient proxies
+/// disabled. Credentials are reloaded at each refresh.
 pub async fn serve(
     source: Arc<dyn TargetSource>,
     credentials_file: Option<PathBuf>,
-    config: Config,
-    shutdown: impl Future<Output = io::Result<()>>,
+    path: PathBuf,
+    hardware: reqwest::Client,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<(), TargetSourceError> {
-    let ServerMode::Unix(path) = config.mode else {
-        return Ok(());
-    };
-    let hardware = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(config.insecure_tls)
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()?;
     let provider = Arc::new(Provider {
         registry: RwLock::new(Registry {
             valid_until: now(),
             targets: BTreeMap::new(),
         }),
         hardware,
-        bmc_https: config.bmc_https,
     });
     tokio::pin!(shutdown);
     tokio::select! {
         biased;
-        result = &mut shutdown => { result?; return Ok(()); },
+        () = &mut shutdown => return Ok(()),
         result = provider.refresh(source.as_ref(), credentials_file.as_deref()) => result?,
     }
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
@@ -364,14 +323,14 @@ pub async fn serve(
     loop {
         tokio::select! {
             result = &mut server => return result.map_err(Into::into),
-            result = &mut shutdown => { result?; break; },
+            () = &mut shutdown => break,
             _ = refresh.tick() => {
                 // Finish discovery before accepting it. Failed refreshes never
                 // change membership or extend the last good snapshot's deadline.
                 let result = provider.refresh(source.as_ref(), credentials_file.as_deref());
                 tokio::select! {
                     result = &mut server => return result.map_err(Into::into),
-                    result = &mut shutdown => { result?; break; },
+                    () = &mut shutdown => break,
                     result = result => {
                         if let Err(error) = result {
                             tracing::warn!(%error, "target refresh failed; retaining snapshot until expiry");

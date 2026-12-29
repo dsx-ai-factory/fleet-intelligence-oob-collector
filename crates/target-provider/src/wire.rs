@@ -32,7 +32,7 @@ pub(super) struct Bmc {
 }
 
 impl Target {
-    pub(super) fn new(target: &crate::Target, bmc_https: bool) -> Self {
+    pub(super) fn new(target: &crate::Target) -> Self {
         Self {
             id: target.id().to_string(),
             kind: target.kind,
@@ -43,7 +43,7 @@ impl Target {
             bmc: Bmc {
                 mac: target.bmc.mac.to_string(),
                 ip: target.bmc.ip,
-                port: target.bmc.port.unwrap_or(if bmc_https { 443 } else { 80 }),
+                port: target.bmc.port.unwrap_or(443),
             },
         }
     }

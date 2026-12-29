@@ -141,7 +141,8 @@ impl Provider {
             .credentials
             .as_ref()
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let scheme = if self.bmc_https { "https" } else { "http" };
+        // Only the in-crate Redfish fixtures use plain HTTP.
+        let scheme = if cfg!(test) { "http" } else { "https" };
         let origin = Url::parse(&format!("{scheme}://{}/", target.discovered.bmc.address()))
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let response = self

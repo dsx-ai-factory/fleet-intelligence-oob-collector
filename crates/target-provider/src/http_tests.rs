@@ -134,7 +134,6 @@ impl Fixture {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
-            bmc_https: false,
         });
         provider
             .accept(
@@ -521,15 +520,9 @@ async fn unix_shutdown_deletes_cached_session_before_returning() {
     let task = tokio::spawn(serve(
         Arc::new(crate::StaticTargetSource::new(fixture.targets().await)),
         Some(file.clone()),
-        Config {
-            mode: ServerMode::Unix(path.clone()),
-            bmc_https: false,
-            ..Config::default()
-        },
-        async {
-            stopped.await.unwrap();
-            Ok(())
-        },
+        path.clone(),
+        fixture.provider.hardware.clone(),
+        async { stopped.await.unwrap() },
     ));
     tokio::time::timeout(Duration::from_secs(3), async {
         while !path.exists() {
@@ -591,14 +584,9 @@ async fn unix_shutdown_deadline_is_a_clean_stop_with_an_incomplete_request() {
     let task = tokio::spawn(serve(
         Arc::new(crate::StaticTargetSource::new(Vec::new())),
         None,
-        Config {
-            mode: ServerMode::Unix(path.clone()),
-            ..Config::default()
-        },
-        async {
-            stopped.await.unwrap();
-            Ok(())
-        },
+        path.clone(),
+        reqwest::Client::new(),
+        async { stopped.await.unwrap() },
     ));
     let mut connection = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -625,7 +613,7 @@ async fn unix_shutdown_deadline_is_a_clean_stop_with_an_incomplete_request() {
 }
 
 #[tokio::test]
-async fn disabled_server_does_no_discovery_and_shutdown_cancels_initial_discovery() {
+async fn shutdown_cancels_initial_discovery() {
     struct Pending;
     #[async_trait::async_trait]
     impl TargetSource for Pending {
@@ -633,23 +621,13 @@ async fn disabled_server_does_no_discovery_and_shutdown_cancels_initial_discover
             std::future::pending().await
         }
     }
-    serve(
-        Arc::new(Pending),
-        None,
-        Config::default(),
-        std::future::pending(),
-    )
-    .await
-    .unwrap();
     let path = socket_path();
     serve(
         Arc::new(Pending),
         None,
-        Config {
-            mode: ServerMode::Unix(path.clone()),
-            ..Config::default()
-        },
-        async { Ok(()) },
+        path.clone(),
+        reqwest::Client::new(),
+        std::future::ready(()),
     )
     .await
     .unwrap();
@@ -885,39 +863,27 @@ async fn renamed_profile_keeps_its_session_when_the_new_profile_is_missing() {
 
 #[tokio::test]
 async fn transport_default_port_is_shared_by_discovery_deduplication_and_login() {
-    for (https, expected_port) in [(false, 80), (true, 443)] {
-        let fixture = Fixture::new().await;
-        let provider = Arc::new(Provider {
-            registry: RwLock::new(Registry {
-                valid_until: now(),
-                targets: BTreeMap::new(),
-            }),
-            hardware: fixture.provider.hardware.clone(),
-            bmc_https: https,
-        });
-        let mut targets = fixture.targets().await;
-        targets[0].bmc.port = None;
-        let mut duplicate = targets[0].clone();
-        duplicate.bmc.mac = "00:11:22:33:44:66".parse().unwrap();
-        duplicate.bmc.port = Some(expected_port);
-        targets.push(duplicate);
-        let mut explicit = targets[0].clone();
-        explicit.bmc.mac = "00:11:22:33:44:77".parse().unwrap();
-        explicit.bmc.port = Some(8443);
-        targets.push(explicit);
-        provider
-            .accept(targets.into(), Some(&credentials("fixture-password")))
-            .await
-            .unwrap();
-        let registry = provider.registry.read().await;
-        assert_eq!(registry.targets.len(), 2);
-        assert_eq!(registry.targets[MAC].record.bmc.port, expected_port);
-        assert_eq!(
-            registry.targets[MAC].discovered.bmc.port,
-            Some(expected_port)
-        );
-        assert_eq!(registry.targets["00:11:22:33:44:77"].record.bmc.port, 8443);
-    }
+    let fixture = Fixture::new().await;
+    let provider = &fixture.provider;
+    let mut targets = fixture.targets().await;
+    targets[0].bmc.port = None;
+    let mut duplicate = targets[0].clone();
+    duplicate.bmc.mac = "00:11:22:33:44:66".parse().unwrap();
+    duplicate.bmc.port = Some(443);
+    targets.push(duplicate);
+    let mut explicit = targets[0].clone();
+    explicit.bmc.mac = "00:11:22:33:44:77".parse().unwrap();
+    explicit.bmc.port = Some(8443);
+    targets.push(explicit);
+    provider
+        .accept(targets.into(), Some(&credentials("fixture-password")))
+        .await
+        .unwrap();
+    let registry = provider.registry.read().await;
+    assert_eq!(registry.targets.len(), 2);
+    assert_eq!(registry.targets[MAC].record.bmc.port, 443);
+    assert_eq!(registry.targets[MAC].discovered.bmc.port, Some(443));
+    assert_eq!(registry.targets["00:11:22:33:44:77"].record.bmc.port, 8443);
 }
 
 #[tokio::test]

@@ -12,11 +12,11 @@ use std::error::Error;
 
 use async_trait::async_trait;
 
-pub mod http;
+mod http;
 mod session;
 mod wire;
 
-pub use http::{Config, ServerMode, serve};
+pub use http::serve;
 
 pub mod credentials;
 pub mod models;

@@ -50,25 +50,15 @@ struct ServerArgs {
     socket: Option<std::path::PathBuf>,
 }
 
-impl TryFrom<ServerArgs> for target_provider::Config {
-    type Error = String;
-
-    fn try_from(args: ServerArgs) -> Result<Self, Self::Error> {
-        let mode = match args.mode {
-            ServerMode::None => {
-                if args.socket.is_some() {
-                    return Err("--server-socket requires --server-mode unix".into());
-                }
-                target_provider::ServerMode::None
+impl ServerArgs {
+    fn into_socket(self) -> Result<Option<std::path::PathBuf>, &'static str> {
+        match (self.mode, self.socket) {
+            (ServerMode::None, None) => Ok(None),
+            (ServerMode::None, Some(_)) => Err("--server-socket requires --server-mode unix"),
+            (ServerMode::Unix, path) => {
+                Ok(Some(path.unwrap_or_else(|| DEFAULT_TARGET_SOCKET.into())))
             }
-            ServerMode::Unix => target_provider::ServerMode::Unix(
-                args.socket.unwrap_or_else(|| DEFAULT_TARGET_SOCKET.into()),
-            ),
-        };
-        Ok(Self {
-            mode,
-            ..Self::default()
-        })
+        }
     }
 }
 
@@ -293,8 +283,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         Command::Run(args) => {
             let format = InventoryFormat::Json;
-            let insecure_tls = args.collector.insecure_tls;
-            let target_server: target_provider::Config = args.server.try_into()?;
             run_runtime(RuntimeOptions {
                 inventory: args.collector.into_inventory_options(false, format),
                 backend_url: args.backend_url,
@@ -303,10 +291,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 target_retry_delay: (args.target_retry_delay_seconds > 0)
                     .then(|| std::time::Duration::from_secs(args.target_retry_delay_seconds)),
                 log_level,
-                target_server: target_provider::Config {
-                    insecure_tls,
-                    ..target_server
-                },
+                target_socket: args.server.into_socket()?,
             })
             .await?
         }
@@ -364,7 +349,7 @@ mod server_tests {
         let Command::Run(args) = cli.command else {
             panic!("wrong command")
         };
-        assert!(target_provider::Config::try_from(args.server).is_err());
+        assert!(args.server.into_socket().is_err());
         assert!(Cli::try_parse_from(["bmc-collector", "run", "--server-mode", "tcp"]).is_err());
     }
 
@@ -375,12 +360,10 @@ mod server_tests {
             panic!("wrong command")
         };
         assert!(!args.collector.insecure_tls);
-        let config: target_provider::Config = args.server.try_into().unwrap();
         assert_eq!(
-            config.mode,
-            target_provider::ServerMode::Unix("/run/fleetint/targets.sock".into())
+            args.server.into_socket().unwrap(),
+            Some("/run/fleetint/targets.sock".into())
         );
-        assert!(!config.insecure_tls);
     }
 
     #[test]
@@ -389,7 +372,7 @@ mod server_tests {
         let Command::Run(args) = cli.command else {
             panic!("wrong command")
         };
-        assert_eq!(args.server.mode, ServerMode::None);
+        assert_eq!(args.server.into_socket().unwrap(), None);
     }
 
     #[test]
@@ -406,10 +389,9 @@ mod server_tests {
         let Command::Run(args) = cli.command else {
             panic!("wrong command")
         };
-        let config: target_provider::Config = args.server.try_into().unwrap();
         assert_eq!(
-            config.mode,
-            target_provider::ServerMode::Unix("/tmp/targets.sock".into())
+            args.server.into_socket().unwrap(),
+            Some("/tmp/targets.sock".into())
         );
     }
 }

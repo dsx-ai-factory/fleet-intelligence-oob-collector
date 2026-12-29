@@ -91,7 +91,8 @@ pub struct InventoryOptions {
 
 #[derive(Clone, Debug)]
 pub struct RuntimeOptions {
-    pub target_server: target_provider::Config,
+    /// Unix socket for the local target API. None disables serving.
+    pub target_socket: Option<std::path::PathBuf>,
     pub inventory: InventoryOptions,
     pub backend_url: Option<String>,
     pub service_key: Option<String>,
@@ -273,7 +274,8 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
     let (sender, receiver) = watch::channel(false);
     let server = target_server::run(
         options.inventory.config.clone(),
-        options.target_server.clone(),
+        options.target_socket.clone(),
+        options.inventory.insecure_tls,
         Shutdown(receiver.clone()),
     );
     let runtime = run_runtime_until_shutdown(options, Shutdown(receiver));
@@ -306,7 +308,7 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
 async fn load_runtime_targets(
     options: &RuntimeOptions,
 ) -> Result<config::CollectorConfig, Box<dyn Error>> {
-    if options.target_server.mode == target_provider::ServerMode::None {
+    if options.target_socket.is_none() {
         config::load_config_async(&options.inventory.config).await
     } else {
         config::load_provider_collection_config(&options.inventory.config).await
@@ -2003,7 +2005,7 @@ mod tests {
 
     fn reporting_options() -> RuntimeOptions {
         RuntimeOptions {
-            target_server: target_provider::Config::default(),
+            target_socket: None,
             inventory: InventoryOptions {
                 config: "unused-targets.toml".to_string(),
                 insecure_tls: false,
