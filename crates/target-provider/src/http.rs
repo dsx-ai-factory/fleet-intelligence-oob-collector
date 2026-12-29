@@ -28,6 +28,7 @@ use wire::{SessionGrant, SessionRequest, Snapshot, Target};
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const SNAPSHOT_TTL: Duration = Duration::from_secs(120);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_CONCURRENT_LOGOUTS: usize = 32;
 
 /// Select whether and where the target API listens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -198,6 +199,38 @@ impl Provider {
         Ok(())
     }
 
+    async fn retire_all(self: &Arc<Self>) {
+        // Invalidate every binding before waiting for logins. Login workers
+        // hold the session lock while rechecking the registry before a grant.
+        let targets = {
+            let mut registry = self.registry.write().await;
+            registry.valid_until = now();
+            for target in registry.targets.values() {
+                target.active.store(false, Ordering::Release);
+            }
+            std::mem::take(&mut registry.targets)
+        };
+
+        // Avoid opening a connection per BMC at once on large fleets.
+        let mut targets = targets.into_values();
+        let mut cleanup = tokio::task::JoinSet::new();
+        loop {
+            for target in targets
+                .by_ref()
+                .take(MAX_CONCURRENT_LOGOUTS - cleanup.len())
+            {
+                let provider = self.clone();
+                cleanup.spawn(async move { provider.retire_session(&target).await });
+            }
+            let Some(result) = cleanup.join_next().await else {
+                break;
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "BMC session cleanup task failed");
+            }
+        }
+    }
+
     /// Whether a binding may issue tokens now: still live, with resolvable
     /// credentials, under the current (not a captured) snapshot deadline.
     pub(crate) async fn grantable(&self, target: &ManagedTarget) -> bool {
@@ -349,10 +382,17 @@ pub async fn serve(
         }
     }
     let _ = stop.send(true);
-    match tokio::time::timeout(Duration::from_secs(10), server).await {
+    // Share one deadline between HTTP drain and best-effort BMC logout.
+    let drain = async {
+        let ((), result) = tokio::join!(biased; provider.retire_all(), server);
+        result
+    };
+    match tokio::time::timeout(Duration::from_secs(10), drain).await {
         Ok(result) => result?,
         Err(_) => {
-            tracing::warn!("target server shutdown timed out; stopped accepting connections")
+            tracing::warn!(
+                "target server shutdown timed out while draining requests or retiring BMC sessions"
+            )
         }
     }
     Ok(())

@@ -508,6 +508,81 @@ async fn unix_shutdown_preserves_replaced_socket_and_regular_file() {
 }
 
 #[tokio::test]
+async fn unix_shutdown_deletes_cached_session_before_returning() {
+    let fixture = Fixture::new().await;
+    let path = socket_path();
+    let file = path.with_extension("json");
+    std::fs::write(
+        &file,
+        r#"{"profiles":{"fixture":{"username":"fixture-user","password":"fixture-password"}}}"#,
+    )
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve(
+        Arc::new(crate::StaticTargetSource::new(fixture.targets().await)),
+        Some(file.clone()),
+        Config {
+            mode: ServerMode::Unix(path.clone()),
+            bmc_https: false,
+            ..Config::default()
+        },
+        async {
+            stopped.await.unwrap();
+            Ok(())
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !path.exists() {
+            tokio::task::yield_now().await;
+        }
+        let client = reqwest::Client::builder()
+            .unix_socket(path.as_path())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let response = client
+            .post(format!("http://localhost/v1/targets/{MAC}/bmc/token"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 1);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn shutdown_retires_a_login_in_progress_without_granting_a_token() {
+    let fixture = Fixture::new().await;
+    fixture.device.pause_login.store(true, Ordering::SeqCst);
+    let target = fixture.provider.registry.read().await.targets[MAC].clone();
+    let request = fixture.token(json!({}));
+    let shutdown = async {
+        fixture.device.login_started.notified().await;
+        let release = async {
+            while target.active.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            fixture.device.release_login.notify_one();
+        };
+        tokio::join!(fixture.provider.retire_all(), release);
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(request, shutdown)
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn unix_shutdown_deadline_is_a_clean_stop_with_an_incomplete_request() {
     use tokio::io::AsyncWriteExt;
 
