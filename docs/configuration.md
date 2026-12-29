@@ -28,6 +28,16 @@ Run `bmc-collector discover --config config.toml` to inspect the selected device
 ]
 ```
 
+Check stderr for warnings even when `discover` exits with code `0`. Static and NICo discovery skip devices with a missing or invalid BMC IP or MAC, an unspecified IP such as `0.0.0.0` or `::`, or port zero.
+
+Device names are optional. Discovery trims surrounding whitespace and treats blank names as absent. If a name exceeds 1024 bytes after trimming, the collector logs a warning with the BMC MAC and keeps the device with `"name": null`. Invalid placement values are dropped individually. A static target then inherits any configured placement defaults.
+
+Discovery skips every device sharing a BMC MAC or the same IP and effective port. An omitted port counts as `443` for this check. For example, `192.0.2.1` and `::ffff:192.0.2.1` identify the same IP. Two BMCs can share that IP if they have distinct MACs and different ports. A device with a bad MAC still counts toward address conflicts, and a device with a bad IP still counts toward MAC conflicts.
+
+Each `skipping target` warning includes the source and reason, plus the device name, MAC, IP, and configured port when available. The collector omits URL-like device names and arbitrary text in malformed address fields from warnings. NICo warnings also include the machine ID. The static discovery summary reports configured, discovered, and skipped counts. Standard output contains only the JSON array of usable devices. If none remain, `discover` exits with code `1` and writes no JSON.
+
+Invalid TOML, incorrect field types, unknown fields, and invalid global settings still fail the entire load. Collection requires valid labels and credentials for the retained devices. Helm validation and `render-nico-config` remain strict.
+
 NICo REST discovery and its OAuth2 token requests share the optional forward-proxy settings under `targetSource.proxy`. This route is separate from backend egress, static BMC forward proxies, and the NICo mTLS BMC proxy. Leave it disabled for direct discovery access. When running the CLI directly, export `FLEETINT_TARGET_SOURCE_HTTP_PROXY`, `FLEETINT_TARGET_SOURCE_HTTPS_PROXY`, and optional `FLEETINT_TARGET_SOURCE_NO_PROXY`; unset proxy URLs mean direct access. See [proxy and TLS](#proxy-and-tls) for a complete values example.
 
 Static targets are the default and connect directly to BMCs. The BMC proxy is specific to the NICo target source. To discover compute-host BMCs through NICo, omit `inventory.targets` and configure:
@@ -63,7 +73,7 @@ To select the proxy's site explicitly, set `targetSource.siteId` (or `target_sou
 
 Each machine takes its placement from its NICo site: the site's name is its node group, and its lowercased, hyphen-separated country/state/city is its compute zone, such as `usa-az-phoenix`. Leave `inventory.nodeGroup` and `inventory.computeZone` empty; the chart rejects them with NICo discovery, because one value would put every site in the same group. Missing location components are omitted; no usable location leaves compute zone unset. NICo machine labels are ignored.
 
-With organization-wide discovery, the collector matches each returned machine to its listed site for placement. A visible site with no returned machines does not block discovery. Machines that can't be collected safely are skipped after the site checks, and the remaining machines in the selected site are collected. Each skipped machine logs one `skipping NICo machine` warning with its `machine_id` and `reason`; decommissioned machines are logged only at debug level:
+With organization-wide discovery, the collector matches each returned machine to its listed site for placement. A visible site with no returned machines does not block discovery. Machines that can't be collected safely are skipped after the site checks, and the remaining machines in the selected site are collected. Use the `machine_id` and `reason` fields to investigate a skipped machine. Decommissioned machines are logged only at debug level.
 
 | `reason` in the log | What to check in NICo |
 | --- | --- |
@@ -71,9 +81,8 @@ With organization-wide discovery, the collector matches each returned machine to
 | `missing BMC metadata` | That the service identity can read machine BMC metadata. If every machine reports this, discovery fails with `no usable BMC targets`. |
 | `missing, invalid, or unspecified BMC IP` | The machine's BMC IP; a placeholder such as `0.0.0.0` counts as unspecified. |
 | `missing or invalid BMC MAC` | The machine's BMC MAC. |
-| `unusable hostname` | The hostname, which must be at most 1024 bytes. |
-| `BMC MAC shared with another machine` | The record that reports the same MAC, given as `shared_bmc`. Neither machine is collected until one record is corrected, because either could be wrong. |
-| `BMC IP shared with another machine` | The record that reports the same IP, given as `shared_bmc`. Neither machine is collected until one record is corrected. |
+| `BMC MAC shared with another machine` | The record that reports the same `mac`. Neither machine is collected until one record is corrected, because either could be wrong. |
+| `BMC address shared with another machine` | The record that reports the same `ip` and effective port. Neither machine is collected until one record is corrected. |
 
 If a site's name or location can't be used as a node group or compute zone, the collector logs a warning and leaves that value unset for the site's machines. Each successful discovery logs one `NICo discovery completed` line with site, machine, target, and skipped-machine counts.
 

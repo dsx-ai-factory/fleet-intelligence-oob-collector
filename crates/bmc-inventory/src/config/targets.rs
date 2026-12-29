@@ -28,7 +28,7 @@ use target_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
 use target_provider::credentials::{CredentialStore, CredentialsConfig};
 use target_provider::nico_source::{NicoRestConfig, NicoRestTargetSource};
 use target_provider::normalize_value as normalize_config_value;
-use target_provider::static_source::StaticTargetConfig;
+use target_provider::static_source::{StaticTargetConfig, discover_static_targets};
 use target_provider::{StaticTargetSource, Target, TargetSource};
 
 const MAX_NICO_LABELS: usize = 32;
@@ -99,12 +99,8 @@ impl SourceConfig {
             .map_err(|error| error as Box<dyn Error>)?;
         targets
             .iter()
-            .enumerate()
-            .map(|(index, target)| {
-                let (name, compute_zone, node_group) = self
-                    .settings
-                    .defaults
-                    .effective(target, &format!("targets[{index}]"))?;
+            .map(|target| {
+                let (name, compute_zone, node_group) = self.settings.defaults.effective(target)?;
                 Ok(Target {
                     name,
                     compute_zone,
@@ -162,19 +158,16 @@ impl TargetDefaults {
 
     /// Normalized name, compute zone, and node group that collection uses.
     /// The `discover` command shares this so its output matches collection.
-    fn effective(
-        &self,
-        target: &Target,
-        context: &str,
-    ) -> Result<EffectivePlacement, Box<dyn Error>> {
+    fn effective(&self, target: &Target) -> Result<EffectivePlacement, Box<dyn Error>> {
         let (compute_zone, node_group) = self.placement(target);
+        let normalize = |field, value| {
+            normalize_config_value(field, value)
+                .map_err(|error| format!("BMC {}: {error}", target.id()))
+        };
         Ok((
-            normalize_config_value(&format!("{context}.name"), target.name.clone())
-                .map_err(|error| error as Box<dyn Error>)?,
-            normalize_config_value(&format!("{context}.compute_zone"), compute_zone)
-                .map_err(|error| error as Box<dyn Error>)?,
-            normalize_config_value(&format!("{context}.node_group"), node_group)
-                .map_err(|error| error as Box<dyn Error>)?,
+            normalize("name", target.name.clone())?,
+            normalize("compute_zone", compute_zone)?,
+            normalize("node_group", node_group)?,
         ))
     }
 }
@@ -265,7 +258,7 @@ struct Config {
     #[serde(default)]
     credentials: Option<CredentialsConfig>,
     #[serde(default)]
-    targets: Vec<StaticTargetConfig>,
+    targets: Vec<toml::Spanned<StaticTargetConfig>>,
     #[serde(default)]
     target_source: SourceSelection,
 }
@@ -335,13 +328,9 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
     )
     .await
     .map_err(|error| error as Box<dyn Error>)?;
-    let config = parsed.into_static()?;
-    let targets = config
-        .source
-        .discover()
-        .await
-        .map_err(|error| error as Box<dyn Error>)?;
-    config
+    let targets =
+        discover_static_targets(parsed.targets).map_err(|error| error as Box<dyn Error>)?;
+    parsed
         .settings
         .resolve_targets(&targets, Some(&credentials))
 }
@@ -371,6 +360,15 @@ struct ParsedConfig {
 fn parse_static_parts(contents: &str, path: &str) -> Result<ParsedConfig, Box<dyn Error>> {
     let config = parse_raw_config(contents, path)?;
     require_static_targets(&config, path)?;
+    for entry in &config.targets {
+        if let Some(field) = entry.get_ref().missing_field() {
+            let line = contents[..entry.span().start].matches('\n').count() + 1;
+            return Err(format!(
+                "invalid TOML config {path} at line {line}: missing field `{field}`"
+            )
+            .into());
+        }
+    }
     prepare_config(config, path)
 }
 
@@ -401,10 +399,11 @@ impl ParsedConfig {
                             .into(),
                     );
                 }
-                let config = self.into_static()?;
+                let targets = discover_static_targets(self.targets)
+                    .map_err(|error| error as Box<dyn Error>)?;
                 Ok(SourceConfig {
-                    source: Box::new(config.source),
-                    settings: config.settings,
+                    source: Box::new(StaticTargetSource::new(targets)),
+                    settings: self.settings,
                 })
             }
         }
@@ -502,7 +501,11 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
         .map(|credentials| credentials.resolve_path(config_dir))
         .transpose()?;
     Ok(ParsedConfig {
-        targets: config.targets,
+        targets: config
+            .targets
+            .into_iter()
+            .map(toml::Spanned::into_inner)
+            .collect(),
         source: config.target_source,
         settings: TargetConfig {
             credentials_file,
@@ -526,37 +529,35 @@ fn resolve_targets(
     credentials: Option<&CredentialStore>,
     defaults: &TargetDefaults,
 ) -> Result<Vec<ResolvedTarget>, Box<dyn Error>> {
-    require_targets(targets)?;
     let mut macs = HashSet::new();
     let mut resolved = Vec::with_capacity(targets.len());
-    for (index, target) in targets.iter().enumerate() {
-        let context = format!("targets[{index}]");
-        let identity = format!("{context} (BMC {})", target.id());
+    for target in targets {
+        let mac = target.id();
         let (username, password) = if let Some(credentials) = credentials {
             let account = credentials
                 .resolve(target.bmc.mac, target.bmc.credentials_profile.as_deref())
-                .map_err(|error| format!("{identity}: {error}"))?;
+                .map_err(|error| format!("BMC {mac}: {error}"))?;
             (account.username, account.password)
         } else {
             if target.bmc.credentials_profile.is_some() {
                 return Err(format!(
-                    "{identity}: NICo proxy targets cannot specify credentials_profile"
+                    "BMC {mac}: NICo proxy targets cannot specify credentials_profile"
                 )
                 .into());
             }
             (String::new(), String::new())
         };
-        let (name, compute_zone, node_group) = defaults.effective(target, &context)?;
+        let (name, compute_zone, node_group) = defaults.effective(target)?;
         let mut labels = defaults.labels.clone();
         labels.extend(target.labels.clone());
-        validate_nico_labels(&format!("{context}.labels"), &labels)?;
+        validate_nico_labels("labels", &labels).map_err(|error| format!("BMC {mac}: {error}"))?;
         let internal_label_count = 1
             + usize::from(name.is_some())
             + usize::from(compute_zone.is_some())
             + usize::from(node_group.is_some());
         if labels.len() + internal_label_count > MAX_NICO_LABELS {
             return Err(format!(
-                "{context}.labels supports at most {} user-defined NICo labels because {internal_label_count} labels are added internally",
+                "BMC {mac}: labels supports at most {} user-defined NICo labels because {internal_label_count} labels are added internally",
                 MAX_NICO_LABELS - internal_label_count
             ).into());
         }
@@ -570,8 +571,8 @@ fn resolve_targets(
                 labels.insert(key.into(), value.clone());
             }
         }
-        if !macs.insert(target.id()) {
-            return Err(format!("{identity}: duplicates BMC MAC {}", target.id()).into());
+        if !macs.insert(mac) {
+            return Err(format!("target duplicates BMC MAC {mac}").into());
         }
         resolved.push(ResolvedTarget {
             kind: target.kind,
@@ -1040,7 +1041,7 @@ mod tests {
             );
             let error = parse_test_config(&input, "test.toml").expect_err("duplicate MAC");
             assert!(error.to_string().contains("duplicates BMC MAC"), "{error}");
-            assert!(error.to_string().contains("targets[1]"), "{error}");
+            assert!(error.to_string().contains("AA:BB:CC:DD:EE:FF"), "{error}");
         }
     }
 
@@ -1482,14 +1483,13 @@ mod tests {
         assert_eq!(discovered[0].compute_zone.as_deref(), Some("zone-a"));
         assert_eq!(discovered[0].name, target.name);
         assert_eq!(discovered[0].compute_zone, target.compute_zone);
-        // A blank value fails both paths the same way instead of only collection.
-        let blank = with_test_credentials(
-            "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'\nnode_group='  '\n",
-        );
-        let selected = parse_config_parts(&blank, "config.toml")
-            .unwrap()
-            .into_source()
-            .unwrap();
+        // A provider returning a blank value fails both paths the same way.
+        let mut invalid = provider_target();
+        invalid.node_group = Some("  ".into());
+        let selected = SourceConfig {
+            settings: selected.settings,
+            source: Box::new(ProviderSource(vec![invalid].into())),
+        };
         let discover_error = selected.discover().await.unwrap_err().to_string();
         let collection_error = selected
             .settings
@@ -1497,7 +1497,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert_eq!(discover_error, "targets[0].node_group cannot be blank");
+        assert_eq!(
+            discover_error,
+            "BMC 00:11:22:33:44:55: node_group cannot be blank"
+        );
         assert_eq!(collection_error, discover_error);
     }
 
@@ -1669,13 +1672,12 @@ mod tests {
             let source = ProviderSource(vec![target].into());
             let error = config.resolve_from(&source).await.unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
-            assert!(error.contains("targets[0].labels"), "{error}");
+            assert!(error.contains("BMC 00:11:22:33:44:55: labels"), "{error}");
         }
         let mut target = target.clone();
         target.bmc.credentials_profile = Some("missing".into());
         let source = ProviderSource(vec![target].into());
         let error = config.resolve_from(&source).await.unwrap_err().to_string();
-        assert!(error.contains("targets[0]"));
         assert!(error.contains("00:11:22:33:44:55"));
         assert!(error.contains("unknown credentials_profile"));
     }
@@ -1716,7 +1718,7 @@ mod tests {
                 .to_string();
             assert_eq!(provider_error, static_error);
             assert!(
-                provider_error.contains("(BMC 00:11:22:33:44:55):"),
+                provider_error.contains("00:11:22:33:44:55"),
                 "{provider_error}"
             );
             let expected = if profile == "bmc" {
@@ -1763,6 +1765,45 @@ mod tests {
                 Some(directory.join("credentials.json"))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_skips_bad_addresses_before_resolving_profiles_and_renderer_stays_strict() {
+        let input = r#"
+            [[targets]]
+            ip = "invalid"
+            mac = "02:00:00:00:00:01"
+            credentials_profile = "missing"
+            [[targets]]
+            ip = "192.0.2.2"
+            mac = "bad"
+            [[targets]]
+            ip = "192.0.2.3"
+            mac = "02:00:00:00:00:03"
+            credentials_profile = "bmc"
+        "#;
+        let path = write_test_config("partial-static", input);
+        let _cleanup = TestFileCleanup(path.clone());
+        let path = path.to_str().unwrap();
+        let config = load_config_async(path).await.unwrap();
+        assert_eq!(config.targets.len(), 1);
+        assert_eq!(config.targets[0].mac.to_string(), "02:00:00:00:00:03");
+        assert_eq!(config.targets[0].username, "admin");
+        assert!(
+            load_config(path)
+                .unwrap_err()
+                .to_string()
+                .contains("targets[0].ip")
+        );
+
+        let missing = input.replace("bmc", "unknown");
+        std::fs::write(path, with_test_credentials(&missing)).unwrap();
+        let error = load_config_async(path).await.unwrap_err().to_string();
+        assert!(
+            error.contains("BMC 02:00:00:00:00:03")
+                && error.contains("unknown credentials_profile"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1888,10 +1929,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            error.starts_with(&format!("targets[0] (BMC {mac}):")),
-            "{error}"
-        );
+        assert!(error.starts_with(&format!("BMC {mac}:")), "{error}");
         assert!(
             error.contains("cannot specify credentials_profile"),
             "{error}"

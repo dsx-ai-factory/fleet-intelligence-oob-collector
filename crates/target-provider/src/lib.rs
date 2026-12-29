@@ -16,6 +16,7 @@ pub mod credentials;
 pub mod models;
 pub mod nico_source;
 pub mod static_source;
+mod validation;
 
 pub use credentials::{BasicAuthCredentials, CredentialStore, CredentialsConfig};
 pub use models::{BmcEndpoint, OAuth2Config, Target, TargetKind, TargetSnapshot};
@@ -69,6 +70,15 @@ pub fn write_discovery_json(
     serde_json::to_writer_pretty(&mut output, targets)?;
     output.write_all(b"\n")?;
     Ok(())
+}
+
+// Check the original name before formatting can hide URL delimiters but
+// leave userinfo or query values readable in a warning.
+pub(crate) fn diagnostic_name(name: &str) -> Option<String> {
+    if name.contains("//") || name.contains(r"\\") || name.contains(['@', '?']) {
+        return None;
+    }
+    Some(safe_source_reference(name))
 }
 
 // Bound and sanitize provider identifiers before including them in diagnostics.
