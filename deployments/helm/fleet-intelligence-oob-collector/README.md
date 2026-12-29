@@ -29,7 +29,7 @@ The two Secrets hold the [BMC credentials file](../../../credentials.example.jso
 
 See [Fleet Intelligence connection](../../../docs/configuration.md#fleet-intelligence-connection) for how the chart selects the service key Secret.
 
-Configure backend egress with `proxy`, optional static-target BMC forward proxies with `bmcCollector.proxy`, and NICo REST/OAuth2 forwarding with `endpointSource.proxy`. All three blocks accept `enabled`, `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. These are separate from the authenticated NICo BMC proxy in `endpointSource.bmcProxy`. See [proxy and TLS](../../../docs/configuration.md#proxy-and-tls) for routing and native environment variables.
+Configure backend egress with `proxy`, optional static-target BMC forward proxies with `bmcCollector.proxy`, and NICo REST/OAuth2 forwarding with `targetSource.proxy`. All three blocks accept `enabled`, `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. These are separate from the authenticated NICo BMC proxy in `targetSource.bmcProxy`. See [proxy and TLS](../../../docs/configuration.md#proxy-and-tls) for routing and native environment variables.
 
 ## Choosing components
 
@@ -60,4 +60,4 @@ After you change values, run `helm upgrade`. See [rotation and ownership](../../
 
 ## NICo REST target discovery
 
-Set `endpointSource.type=nico` and configure REST access through `endpointSource.apiUrl`, `endpointSource.org`, and `endpointSource.oauth2`. Set `endpointSource.bmcProxy.url` and `endpointSource.bmcProxy.tlsSecretName` (keys `ca.crt`, `tls.crt`, `tls.key`). Optionally set `endpointSource.siteId` to the site served by that proxy. When unset, discovery lists machines across the organization and rejects a listing spanning multiple sites. NICo mode mounts the OAuth2 and proxy TLS Secrets instead of BMC credentials. Omit `inventory.targets` and disable the bundled health and gateway workloads. See [endpoint source configuration](../../../docs/configuration.md#endpoint-source) for the values and Secret requirements.
+Set `targetSource.type=nico` and configure REST access through `targetSource.apiUrl`, `targetSource.org`, and `targetSource.oauth2`. Set `targetSource.bmcProxy.url` and `targetSource.bmcProxy.tlsSecretName` (keys `ca.crt`, `tls.crt`, `tls.key`). Optionally set `targetSource.siteId` to the site served by that proxy. When unset, discovery lists machines across the organization and rejects a listing spanning multiple sites. NICo mode mounts the OAuth2 and proxy TLS Secrets instead of BMC credentials. Omit `inventory.targets` and disable the bundled health and gateway workloads. See [target source configuration](../../../docs/configuration.md#target-source) for the values and Secret requirements.

@@ -188,16 +188,16 @@ async fn sigterm_cancels_pending_nico_discovery_before_enrollment() {
         &config,
         format!(
             r#"
-        [endpoint_source]
+        [target_source]
         type = "nico"
         api_url = "https://nico.example.com/v2"
         org = "example"
         timeout_seconds = 60
-        [endpoint_source.oauth2]
+        [target_source.oauth2]
         token_url = "https://127.0.0.1:{port}/token"
         client_id_file = {credentials:?}
         client_secret_file = {credentials:?}
-        [endpoint_source.bmc_proxy]
+        [target_source.bmc_proxy]
         url = "https://proxy.example.com"
         ca_cert_file = "unused-ca.pem"
         client_cert_file = "unused-client.pem"

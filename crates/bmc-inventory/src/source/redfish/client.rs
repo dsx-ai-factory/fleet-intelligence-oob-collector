@@ -27,7 +27,7 @@ use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
 use url::Url;
 
 use super::resources::collect_report_from_root;
-use crate::config::Target;
+use crate::config::ResolvedTarget;
 use crate::models::{LatencyMeasurement, NodeInventory};
 use crate::source::assembly::assemble;
 use crate::source::tcp_probe::{self, LatencyProbe};
@@ -143,7 +143,7 @@ impl RedfishSource {
         self
     }
 
-    async fn measure_latency(&self, target: &Target) -> Vec<LatencyMeasurement> {
+    async fn measure_latency(&self, target: &ResolvedTarget) -> Vec<LatencyMeasurement> {
         let destination = SocketAddr::new(target.ip, target.port.unwrap_or(DEFAULT_REDFISH_PORT));
         let config = match self.latency_probe {
             LatencyProbe::Disabled => return vec![tcp_probe::disabled(destination)],
@@ -167,7 +167,7 @@ impl RedfishSource {
         vec![measurement]
     }
 
-    async fn collect_report(&self, target: &Target) -> Result<RedfishReport, String> {
+    async fn collect_report(&self, target: &ResolvedTarget) -> Result<RedfishReport, String> {
         let (root, bmc) = self
             .service_root(target)
             .await
@@ -177,7 +177,7 @@ impl RedfishSource {
 
     async fn service_root(
         &self,
-        target: &Target,
+        target: &ResolvedTarget,
     ) -> Result<(ServiceRoot<RedfishBmc>, Arc<RedfishBmc>), Box<dyn Error>> {
         let (credentials, headers) = if self.proxy_url.is_some() {
             let mut headers = reqwest::header::HeaderMap::new();
@@ -211,7 +211,7 @@ impl RedfishSource {
 
 #[async_trait]
 impl InventorySource for RedfishSource {
-    async fn collect(&self, target: Target) -> NodeInventory {
+    async fn collect(&self, target: ResolvedTarget) -> NodeInventory {
         let collected_at = now_rfc3339();
         let result = self.collect_report(&target).await;
         // Probe only targets whose Redfish collection completed.
@@ -266,7 +266,7 @@ mod tests {
         let source = RedfishSource::new(true, Duration::from_secs(5), Arc::new(test_dispatcher()))
             .expect("source")
             .with_latency_probe(LatencyProbe::Enabled(tcp_probe::TcpProbeConfig::default()));
-        let target = Target {
+        let target = ResolvedTarget {
             kind: crate::models::TargetKind::Compute,
             name: None,
             compute_zone: None,
@@ -364,7 +364,7 @@ mod tests {
             }));
         // Plain HTTP is only injected here; production config requires HTTPS.
         source.proxy_url = Some(proxy_url);
-        let target = Target {
+        let target = ResolvedTarget {
             kind: crate::models::TargetKind::Compute,
             name: None,
             compute_zone: None,
@@ -478,7 +478,7 @@ mod tests {
         );
         let source = RedfishSource::new(false, Duration::from_secs(5), Arc::clone(&dispatcher))
             .expect("source");
-        let target = Target {
+        let target = ResolvedTarget {
             kind: crate::models::TargetKind::Compute,
             name: None,
             compute_zone: None,
@@ -535,7 +535,7 @@ mod tests {
         let source = RedfishSource::new(true, Duration::from_secs(5), Arc::new(test_dispatcher()))
             .expect("source")
             .with_latency_probe(LatencyProbe::Disabled);
-        let target = Target {
+        let target = ResolvedTarget {
             kind: crate::models::TargetKind::Compute,
             name: None,
             compute_zone: None,

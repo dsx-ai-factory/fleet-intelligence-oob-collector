@@ -272,13 +272,13 @@ A standalone `*` entry, including one within a comma-separated list, bypasses th
 
 Backend and Redfish clients use only their prefixed variables, ignoring unprefixed `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. The package launchers translate backend variables into standard variables only for the gateway process, and BMC variables only for the NICo health process. When running `bmc-collector` directly, export the prefixed variables in its environment.
 
-For CLI tests with the NICo endpoint source, configure discovery and OAuth2 forwarding with the separate `FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY`, `FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY`, and `FLEETINT_ENDPOINT_SOURCE_NO_PROXY` variables. Discovery ignores backend, BMC, and unprefixed proxy settings. See [endpoint source configuration](configuration.md#endpoint-source); NICo-source production deployments use Helm rather than the Linux packages.
+For CLI tests with the NICo target source, configure discovery and OAuth2 forwarding with the separate `FLEETINT_TARGET_SOURCE_HTTP_PROXY`, `FLEETINT_TARGET_SOURCE_HTTPS_PROXY`, and `FLEETINT_TARGET_SOURCE_NO_PROXY` variables. Discovery ignores backend, BMC, and unprefixed proxy settings. See [target source configuration](configuration.md#target-source); NICo-source production deployments use Helm rather than the Linux packages.
 
 For example, with your local NICo TOML configuration and OAuth2 credential files:
 
 ```bash
-export FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY=http://discovery-proxy.example.com:3128
-export FLEETINT_ENDPOINT_SOURCE_NO_PROXY=localhost,127.0.0.1
+export FLEETINT_TARGET_SOURCE_HTTPS_PROXY=http://discovery-proxy.example.com:3128
+export FLEETINT_TARGET_SOURCE_NO_PROXY=localhost,127.0.0.1
 bmc-collector discover --config config.nico.example.toml
 ```
 

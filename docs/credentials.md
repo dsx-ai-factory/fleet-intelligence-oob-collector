@@ -17,7 +17,7 @@ Three separate logins are involved, and it helps to keep them apart:
 
 For Linux installations, use [host configuration](host-configuration.md#bmc-credentials) for local credential files. The [rotation and ownership](#rotation-and-ownership) reference below applies to both deployment methods.
 
-NICo discovery uses OAuth2 client credentials for the NICo REST API and an mTLS client identity for the BMC proxy. The local BMC password workflow below applies to static targets. See [endpoint source configuration](configuration.md#endpoint-source) for NICo setup.
+NICo discovery uses OAuth2 client credentials for the NICo REST API and an mTLS client identity for the BMC proxy. The local BMC password workflow below applies to static targets. See [target source configuration](configuration.md#target-source) for NICo setup.
 
 ## Before you start
 

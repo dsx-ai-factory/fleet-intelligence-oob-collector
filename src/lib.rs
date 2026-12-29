@@ -497,7 +497,9 @@ async fn run_collection_cycle(
     Ok(())
 }
 
-fn build_attestation_targets(targets: &[config::Target]) -> Vec<attestation_config::Target> {
+fn build_attestation_targets(
+    targets: &[config::ResolvedTarget],
+) -> Vec<attestation_config::Target> {
     targets
         .iter()
         .map(|target| attestation_config::Target {
@@ -1072,7 +1074,7 @@ async fn collect_and_upload_inventory(
     collector_config: CollectorConfig,
     endpoint: String,
     session: &mut BackendSession,
-    targets: Vec<config::Target>,
+    targets: Vec<config::ResolvedTarget>,
     retry: InventoryRetry,
     shutdown: Shutdown,
 ) -> Result<InventorySyncOutcome, Box<dyn Error>> {
@@ -1187,7 +1189,7 @@ async fn collect_and_upload_inventory(
 
 /// Resolves current credentials for an inventory target.
 type TargetCredentialReloader =
-    dyn Fn(&config::Target) -> Result<(String, String), Box<dyn Error>> + Send + Sync;
+    dyn Fn(&config::ResolvedTarget) -> Result<(String, String), Box<dyn Error>> + Send + Sync;
 
 /// A second attempt, later in the cycle, at inventory targets that failed as a
 /// whole.
@@ -1217,7 +1219,7 @@ impl InventoryRetry {
 /// nothing and the first attempt read part of the inventory.
 async fn collect_inventory_with_retry(
     source: &RedfishSource,
-    targets: Vec<config::Target>,
+    targets: Vec<config::ResolvedTarget>,
     concurrency: usize,
     retry: &InventoryRetry,
     sender: tokio::sync::mpsc::Sender<NodeInventory>,
@@ -1629,7 +1631,7 @@ impl Error for UploadError {}
 
 async fn collect_inventory_targets(
     options: &InventoryOptions,
-    targets: Vec<config::Target>,
+    targets: Vec<config::ResolvedTarget>,
     dispatcher: Arc<Dispatcher>,
     proxy: Option<&bmc_dispatch::proxy::BmcProxyConfig>,
 ) -> Result<Vec<NodeInventory>, Box<dyn Error>> {
@@ -1658,7 +1660,7 @@ enum CollectionOrder {
 
 fn inventory_collections<'a>(
     source: &'a RedfishSource,
-    targets: Vec<config::Target>,
+    targets: Vec<config::ResolvedTarget>,
     concurrency: usize,
     order: CollectionOrder,
 ) -> Pin<Box<dyn Stream<Item = NodeInventory> + Send + 'a>> {
@@ -1671,7 +1673,7 @@ fn inventory_collections<'a>(
 
 fn start_dispatcher(
     options: &InventoryOptions,
-    targets: &[config::Target],
+    targets: &[config::ResolvedTarget],
 ) -> Result<Dispatcher, Box<dyn Error>> {
     let target_concurrency = options.target_concurrency.max(1);
     let global_max_in_flight =
@@ -2296,7 +2298,7 @@ mod tests {
             reload_credentials: Box::new(|_| Ok(("user".into(), "good".into()))),
             delay: Some(Duration::ZERO),
         };
-        let target = config::Target {
+        let target = config::ResolvedTarget {
             kind: bmc_inventory::models::TargetKind::Compute,
             name: None,
             compute_zone: None,
@@ -2399,7 +2401,7 @@ mod tests {
             reload_credentials: Box::new(|_| panic!("proxy retries do not reload BMC passwords")),
             delay: Some(Duration::ZERO),
         };
-        let target = config::Target {
+        let target = config::ResolvedTarget {
             kind: bmc_inventory::models::TargetKind::Compute,
             name: None,
             compute_zone: None,
@@ -2438,7 +2440,7 @@ mod tests {
         // `reloaded` is the password in the credentials file at the retry.
         for (reloaded, recovers) in [("good", true), ("bad", false)] {
             let (port, rejected) = spawn_bmc_accepting_good_password(false).await;
-            let target = move |password: &str| config::Target {
+            let target = move |password: &str| config::ResolvedTarget {
                 kind: bmc_inventory::models::TargetKind::Compute,
                 name: None,
                 compute_zone: None,

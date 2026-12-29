@@ -6,14 +6,34 @@ Passwords never go in the values file. They live in a separate [BMC credentials 
 
 For DEB/RPM installations, use the [Linux package guide](host-configuration.md).
 
-## Endpoint source
+## Target source
 
-NICo REST discovery and its OAuth2 token requests share the optional forward-proxy settings under `endpointSource.proxy`. This route is separate from backend egress, static BMC forward proxies, and the NICo mTLS BMC proxy. Leave it disabled for direct discovery access. When running the CLI directly, export `FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY`, `FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY`, and optional `FLEETINT_ENDPOINT_SOURCE_NO_PROXY`; unset proxy URLs mean direct access. See [proxy and TLS](#proxy-and-tls) for a complete values example.
+Run `bmc-collector discover --config config.toml` to inspect the selected devices without reading BMC passwords or contacting hardware. Each entry in the JSON array includes the device kind, name, placement, and labels. The `bmc` object groups connection details in the output. An omitted port or credential profile appears as `null`. A profile name identifies the account configuration without exposing its credentials.
 
-Static targets are the default and connect directly to BMCs. The BMC proxy is specific to the NICo endpoint source. To discover compute-host BMCs through NICo, omit `inventory.targets` and configure:
+```json
+[
+  {
+    "kind": "compute",
+    "name": "node-01",
+    "compute_zone": "us-west-dc1",
+    "node_group": "gb200-training",
+    "bmc": {
+      "ip": "192.0.2.10",
+      "port": 8443,
+      "mac": "00:11:22:33:44:55",
+      "credentials_profile": "compute"
+    },
+    "labels": { "rack": "rack-12" }
+  }
+]
+```
+
+NICo REST discovery and its OAuth2 token requests share the optional forward-proxy settings under `targetSource.proxy`. This route is separate from backend egress, static BMC forward proxies, and the NICo mTLS BMC proxy. Leave it disabled for direct discovery access. When running the CLI directly, export `FLEETINT_TARGET_SOURCE_HTTP_PROXY`, `FLEETINT_TARGET_SOURCE_HTTPS_PROXY`, and optional `FLEETINT_TARGET_SOURCE_NO_PROXY`; unset proxy URLs mean direct access. See [proxy and TLS](#proxy-and-tls) for a complete values example.
+
+Static targets are the default and connect directly to BMCs. The BMC proxy is specific to the NICo target source. To discover compute-host BMCs through NICo, omit `inventory.targets` and configure:
 
 ```yaml
-endpointSource:
+targetSource:
   type: nico
   apiUrl: https://nico.example.com/v2
   org: example-org
@@ -33,13 +53,13 @@ otelGateway:
 
 Your platform supplies the OAuth2 client and a Secret with `client_id` and `client_secret` keys. The identity needs permission to read the configured site, or list visible sites when `siteId` is unset, and read machine BMC metadata. The collector rereads the mounted files and obtains a fresh token for each discovery; `scopes` defaults to `[]`. `timeoutSeconds` limits each HTTP request, including OAuth2, site lookup, and each machine page. It defaults to 30 and accepts 1–3600 seconds. Discovery reads up to 100,000 machines per organization and can take longer than one request timeout while reading all pages. There is no separate timeout for the complete discovery. During collector startup or a later cycle's discovery, `SIGINT` or `SIGTERM` cancels discovery and exits without starting collection. Keep your Fleet Intelligence backend settings and service key. NICo mode requires the authenticated BMC proxy for inventory and attestation and uses no local BMC credential file or profile.
 
-Provide the proxy client identity and CA bundle in `endpointSource.bmcProxy.tlsSecretName`, using the keys `tls.crt`, `tls.key`, and `ca.crt`. NICo must trust and authorize that client identity for the inventory GET requests and attestation measurement POST, data GET, and task-poll GET requests. The collector identifies each BMC with its MAC in a `Forwarded` header; the proxy resolves the target and supplies BMC credentials. The collector verifies the proxy certificate against this CA bundle even when `bmcCollector.redfish.insecureTls` is enabled. Proxy traffic bypasses environment HTTP/SOCKS proxies, and neither redirects nor proxy failures cause a direct Redfish connection to a BMC. The proxy must support MAC target selection and follow any required same-origin BMC redirects itself.
+Provide the proxy client identity and CA bundle in `targetSource.bmcProxy.tlsSecretName`, using the keys `tls.crt`, `tls.key`, and `ca.crt`. NICo must trust and authorize that client identity for the inventory GET requests and attestation measurement POST, data GET, and task-poll GET requests. The collector identifies each BMC with its MAC in a `Forwarded` header; the proxy resolves the target and supplies BMC credentials. The collector verifies the proxy certificate against this CA bundle even when `bmcCollector.redfish.insecureTls` is enabled. Proxy traffic bypasses environment HTTP/SOCKS proxies, and neither redirects nor proxy failures cause a direct Redfish connection to a BMC. The proxy must support MAC target selection and follow any required same-origin BMC redirects itself.
 
 TCP latency probes still connect directly to each discovered BMC IP on port 443 for geolocation tracking. Keep network access to these BMC ports as well as to the NICo API, identity provider, BMC proxy, and Fleet Intelligence backend. The existing probe settings and per-BMC limits apply. If direct BMC access is blocked, the measurement reports `status: unavailable`, with `minUs` and `medianUs` set to `null`; inventory and attestation through the proxy continue independently. These measurements cannot provide geolocation without direct connectivity. To omit measurements in a proxy-only network, explicitly set `bmcCollector.latencyProbe.enabled: false`; the collector does not disable them automatically.
 
-The BMC proxy serves one site. Leave `endpointSource.siteId` unset for the default organization-wide discovery flow used by DSX: the collector lists visible sites for placement, then lists machines across the organization. All returned machines must share one `siteId`. If they span multiple sites, discovery fails, lists the sites' IDs, and asks you to set `endpoint_source.site_id` (`endpointSource.siteId` in Helm). Sites with no returned machines do not affect this check, and zero usable targets still fails discovery rather than becoming an empty snapshot.
+The BMC proxy serves one site. Leave `targetSource.siteId` unset for the default organization-wide discovery flow used by DSX: the collector lists visible sites for placement, then lists machines across the organization. All returned machines must share one `siteId`. If they span multiple sites, discovery fails, lists the sites' IDs, and asks you to set `target_source.site_id` (`targetSource.siteId` in Helm). Sites with no returned machines do not affect this check, and zero usable targets still fails discovery rather than becoming an empty snapshot.
 
-To select the proxy's site explicitly, set `endpointSource.siteId` (or `endpoint_source.site_id` in the local test configuration). The collector retrieves that site's details directly for placement and filters every machine-list page with `siteId`. A missing or forbidden site, a failed site request, or any returned machine belonging to another site fails the entire discovery; no partial or empty listing is adopted.
+To select the proxy's site explicitly, set `targetSource.siteId` (or `target_source.site_id` in the local test configuration). The collector retrieves that site's details directly for placement and filters every machine-list page with `siteId`. A missing or forbidden site, a failed site request, or any returned machine belonging to another site fails the entire discovery; no partial or empty listing is adopted.
 
 Each machine takes its placement from its NICo site: the site's name is its node group, and its lowercased, hyphen-separated country/state/city is its compute zone, such as `usa-az-phoenix`. Leave `inventory.nodeGroup` and `inventory.computeZone` empty; the chart rejects them with NICo discovery, because one value would put every site in the same group. Missing location components are omitted; no usable location leaves compute zone unset. NICo machine labels are ignored.
 
@@ -61,7 +81,7 @@ All site and machine pages must succeed before BMC collection begins. A failed d
 
 Deploy NICo integration on Kubernetes through Helm. Configure discovery and proxy access with the values above, and disable the bundled NICo health and telemetry gateway workloads. NICo integration is not supported by the Linux packages. For local development tests, [config.nico.example.toml](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/config.nico.example.toml) exercises the same NICo API and BMC proxy path. See [rotation and ownership](credentials.md#rotation-and-ownership) for certificate renewal. Use `bmc-collector discover --config config.nico.example.toml` with your local test endpoints and OAuth2 credential paths to inspect discovered targets without contacting BMCs.
 
-The local NICo configuration keeps REST authentication in `[endpoint_source.oauth2]` and proxy transport in `[endpoint_source.bmc_proxy]`. Set the proxy TLS paths with `ca_cert_file`, `client_cert_file`, and `client_key_file`. Optional top-level `[labels]` apply to every discovered target. NICo mode rejects top-level `compute_zone` and `node_group`, `[credentials]`, `[[targets]]`, `credentials_profile`, and `[nico_health]`; placement comes from the site and health collection stays with the existing NICo service.
+The local NICo configuration keeps REST authentication in `[target_source.oauth2]` and proxy transport in `[target_source.bmc_proxy]`. Set the proxy TLS paths with `ca_cert_file`, `client_cert_file`, and `client_key_file`. Optional top-level `[labels]` apply to every discovered target. NICo mode rejects top-level `compute_zone` and `node_group`, `[credentials]`, `[[targets]]`, `credentials_profile`, and `[nico_health]`; placement comes from the site and health collection stays with the existing NICo service.
 
 ## Targets
 
@@ -145,7 +165,7 @@ inventory:
       nodeGroup: gb200-inference
 ```
 
-Here `node-01` uses the shared values, while `node-02` is in `us-west-dc2` and `gb200-inference`. If neither place sets a value, the machine is sent without it. With [NICo discovery](#endpoint-source), each machine takes its placement from its NICo site instead.
+Here `node-01` uses the shared values, while `node-02` is in `us-west-dc2` and `gb200-inference`. If neither place sets a value, the machine is sent without it. With [NICo discovery](#target-source), each machine takes its placement from its NICo site instead.
 
 The collector sends placement with the inventory and adds it to telemetry as the `compute_zone` and `node_group` labels. Custom labels such as `site` stay labels; they don't set placement.
 
@@ -351,14 +371,14 @@ bmcCollector:
     enabled: false # Direct BMC access. Enable only when BMCs need a forward proxy.
     httpsProxy: http://bmc-proxy.example.com:3128
     noProxy: localhost,127.0.0.1,.svc,.cluster.local
-endpointSource:
+targetSource:
   proxy:
     enabled: false # Optional NICo REST and OAuth2 egress proxy.
     httpsProxy: http://discovery-proxy.example.com:3128
     noProxy: ""
 ```
 
-All three forward-proxy blocks accept `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. `allProxy` supplies the fallback for an unset protocol-specific proxy URL. Proxy URLs must not contain credentials. An HTTP CONNECT proxy for HTTPS destinations uses an `http://` URL in `httpsProxy`. An unset or disabled block means direct access for that route. Backend egress, BMC collection, and endpoint discovery use separate settings:
+All three forward-proxy blocks accept `httpProxy`, `httpsProxy`, `allProxy`, and `noProxy`. `allProxy` supplies the fallback for an unset protocol-specific proxy URL. Proxy URLs must not contain credentials. An HTTP CONNECT proxy for HTTPS destinations uses an `http://` URL in `httpsProxy`. An unset or disabled block means direct access for that route. Backend egress, BMC collection, and target discovery use separate settings.
 
 | Traffic | Route |
 | --- | --- |
@@ -366,8 +386,8 @@ All three forward-proxy blocks accept `httpProxy`, `httpsProxy`, `allProxy`, and
 | OTel gateway enrollment, metrics, and logs | The chart translates `proxy` into standard proxy variables only in the gateway container. |
 | Redfish requests for static targets | `bmcCollector.proxy` supplies `FLEETINT_BMC_HTTP_PROXY`, `FLEETINT_BMC_HTTPS_PROXY`, and `FLEETINT_BMC_NO_PROXY`. |
 | Bundled NICo hardware-health collection | The chart translates `bmcCollector.proxy` into standard proxy variables only in the NICo health container. |
-| NICo REST discovery and OAuth2 token requests | `endpointSource.proxy` supplies `FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY`, `FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY`, and `FLEETINT_ENDPOINT_SOURCE_NO_PROXY` only to the collector. |
-| Redfish requests for NICo targets | The authenticated mTLS proxy in `endpointSource.bmcProxy`, independently of all forward-proxy blocks. |
+| NICo REST discovery and OAuth2 token requests | `targetSource.proxy` supplies `FLEETINT_TARGET_SOURCE_HTTP_PROXY`, `FLEETINT_TARGET_SOURCE_HTTPS_PROXY`, and `FLEETINT_TARGET_SOURCE_NO_PROXY` only to the collector. |
+| Redfish requests for NICo targets | The authenticated mTLS proxy in `targetSource.bmcProxy`, independently of all forward-proxy blocks. |
 
 With direct BMC access, leave `bmcCollector.proxy.enabled` false; BMC addresses need no backend `noProxy` entries. Each block's `noProxy` affects only that route. Keep the BMC block's local and in-cluster exclusions when using bundled NICo health, so its telemetry reaches the gateway directly. The collector's backend and Redfish clients ignore unprefixed proxy variables. For native packages or a directly run CLI, see the [prefixed environment variables](host-configuration.md#proxy-and-tls).
 

@@ -8,7 +8,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-endpoint-provider.workspace = true
+target-provider.workspace = true
 backend-client.workspace = true
 async-trait.workspace = true
 bmc-dispatch.workspace = true

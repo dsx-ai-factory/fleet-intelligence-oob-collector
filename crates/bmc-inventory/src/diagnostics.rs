@@ -18,7 +18,7 @@ use time::format_description::well_known::Rfc3339;
 use url::{Position, Url};
 
 use crate::COLLECTOR_VERSION;
-use crate::config::Target;
+use crate::config::ResolvedTarget;
 use crate::models::{NodeInventory, TargetKind};
 
 /// The most response body bytes a run keeps, for all BMCs together.
@@ -244,7 +244,10 @@ fn cut(mut text: String, max: usize) -> String {
 /// # Errors
 ///
 /// Returns an error naming a MAC that isn't valid or that no target has.
-pub fn select_targets(targets: Vec<Target>, bmc_macs: &[String]) -> Result<Vec<Target>, String> {
+pub fn select_targets(
+    targets: Vec<ResolvedTarget>,
+    bmc_macs: &[String],
+) -> Result<Vec<ResolvedTarget>, String> {
     let mut selected = Vec::with_capacity(bmc_macs.len());
     for wanted in bmc_macs {
         let mac: MacAddress = wanted

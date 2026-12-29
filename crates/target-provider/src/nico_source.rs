@@ -13,10 +13,10 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
-use super::{Endpoint, EndpointSnapshot, EndpointSource, EndpointSourceError, OAuth2Config};
-use crate::models::EndpointKind;
+use super::{BmcEndpoint, OAuth2Config, Target, TargetSnapshot, TargetSource, TargetSourceError};
+use crate::models::TargetKind;
 
-type Result<T> = std::result::Result<T, EndpointSourceError>;
+type Result<T> = std::result::Result<T, TargetSourceError>;
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 1000;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -45,7 +45,7 @@ fn default_timeout() -> u64 {
 }
 
 /// A scoped NICo API adapter. It never contacts a BMC or follows HTTP redirects.
-pub struct NicoRestEndpointSource {
+pub struct NicoRestTargetSource {
     config: NicoRestConfig,
     machines_url: Url,
     sites_url: Url,
@@ -53,7 +53,7 @@ pub struct NicoRestEndpointSource {
     client: reqwest::Client,
 }
 
-impl NicoRestEndpointSource {
+impl NicoRestTargetSource {
     /// Construct an HTTPS-only source. Relative credential paths must be rooted at
     /// the config directory by the caller before constructing this source.
     pub fn new(config: NicoRestConfig) -> Result<Self> {
@@ -96,7 +96,7 @@ impl NicoRestEndpointSource {
         })
     }
 
-    async fn discover_inner(&self) -> Result<EndpointSnapshot> {
+    async fn discover_inner(&self) -> Result<TargetSnapshot> {
         let started = Instant::now();
         // Read mounted Secret files for every exchange. A new discovery never
         // reuses credentials or a bearer token across a Vault/VSO rotation.
@@ -229,9 +229,7 @@ impl NicoRestEndpointSource {
         }
         let site: Site = read_json(response).await?;
         if site.id != site_id {
-            return Err(
-                "NICo returned a site whose ID differs from endpoint_source.site_id".into(),
-            );
+            return Err("NICo returned a site whose ID differs from target_source.site_id".into());
         }
         Ok(site)
     }
@@ -240,7 +238,7 @@ impl NicoRestEndpointSource {
         &self,
         authorization: &HeaderValue,
         started: Instant,
-    ) -> Result<EndpointSnapshot> {
+    ) -> Result<TargetSnapshot> {
         let sites: Vec<Site> = match &self.config.site_id {
             Some(site_id) => vec![self.get_site(site_id, authorization).await?],
             None => {
@@ -279,7 +277,7 @@ impl NicoRestEndpointSource {
         if let Some(site_id) = &self.config.site_id {
             if let Some(machine) = machines.iter().find(|machine| machine.site_id != *site_id) {
                 return Err(format!(
-                    "NICo machine {} has siteId {}, which differs from endpoint_source.site_id {}",
+                    "NICo machine {} has siteId {}, which differs from target_source.site_id {}",
                     super::safe_source_reference(&machine.id),
                     super::safe_source_reference(&machine.site_id),
                     super::safe_source_reference(site_id)
@@ -297,7 +295,7 @@ impl NicoRestEndpointSource {
                     .map(super::safe_source_reference)
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Err(format!("NICo machines span multiple sites: {sites}; set endpoint_source.site_id to select one site").into());
+                return Err(format!("NICo machines span multiple sites: {sites}; set target_source.site_id to select one site").into());
             }
         }
         let mut candidates = Vec::new();
@@ -317,25 +315,25 @@ impl NicoRestEndpointSource {
                 .cloned()
                 .unwrap_or_default();
             let mut candidate = machine.into_candidate(machine_id);
-            if let Ok(endpoint) = &mut candidate.endpoint {
-                endpoint.compute_zone = compute_zone;
-                endpoint.node_group = node_group;
+            if let Ok(target) = &mut candidate.target {
+                target.compute_zone = compute_zone;
+                target.node_group = node_group;
             }
             candidates.push(candidate);
         }
-        let endpoints = drop_identity_conflicts(candidates, &mut skips);
-        if endpoints.is_empty() {
-            return Err("no usable BMC endpoints found in NICo endpoint source; check sites, metadata and provider permissions".into());
+        let targets = drop_identity_conflicts(candidates, &mut skips);
+        if targets.is_empty() {
+            return Err("no usable BMC targets found in NICo target source; check sites, metadata and provider permissions".into());
         }
         tracing::info!(
             sites = sites.len(),
             machines = ids.len(),
-            endpoints = endpoints.len(),
+            targets = targets.len(),
             skipped_machines = skips.total(),
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "NICo discovery completed"
         );
-        Ok(endpoints.into())
+        Ok(targets.into())
     }
 }
 
@@ -407,7 +405,7 @@ impl Skips {
 /// Drop every machine whose BMC MAC or IP is also claimed by another machine.
 /// The MAC is the machine's identity, so neither record of a conflict can be
 /// trusted; the rest of the fleet is still collected.
-fn drop_identity_conflicts(candidates: Vec<Candidate>, skips: &mut Skips) -> Vec<Endpoint> {
+fn drop_identity_conflicts(candidates: Vec<Candidate>, skips: &mut Skips) -> Vec<Target> {
     // Claims include machines that fail a later field check: a record with a
     // bad hostname or MAC still makes its BMC IP or MAC ambiguous.
     let mut macs: HashMap<MacAddress, usize> = HashMap::new();
@@ -421,11 +419,11 @@ fn drop_identity_conflicts(candidates: Vec<Candidate>, skips: &mut Skips) -> Vec
         }
     }
     // The shared value is logged so the other record can be found in NICo.
-    let conflict = |endpoint: &Endpoint| {
-        if macs[&endpoint.mac] > 1 {
-            Some((SkipReason::DuplicateBmcMac, Some(endpoint.mac.to_string())))
-        } else if ips[&endpoint.ip] > 1 {
-            Some((SkipReason::DuplicateBmcIp, Some(endpoint.ip.to_string())))
+    let conflict = |target: &Target| {
+        if macs[&target.id()] > 1 {
+            Some((SkipReason::DuplicateBmcMac, Some(target.id().to_string())))
+        } else if ips[&target.bmc.ip] > 1 {
+            Some((SkipReason::DuplicateBmcIp, Some(target.bmc.ip.to_string())))
         } else {
             None
         }
@@ -433,31 +431,31 @@ fn drop_identity_conflicts(candidates: Vec<Candidate>, skips: &mut Skips) -> Vec
     // A field-check reason takes precedence, so each machine is counted once.
     let skipped: Vec<_> = candidates
         .iter()
-        .map(|candidate| match &candidate.endpoint {
-            Ok(endpoint) => conflict(endpoint),
+        .map(|candidate| match &candidate.target {
+            Ok(target) => conflict(target),
             Err(reason) => Some((*reason, None)),
         })
         .collect();
-    let mut endpoints = Vec::with_capacity(candidates.len());
+    let mut targets = Vec::with_capacity(candidates.len());
     for (candidate, skipped) in candidates.into_iter().zip(skipped) {
-        match (skipped, candidate.endpoint) {
+        match (skipped, candidate.target) {
             (Some((reason, shared_bmc)), _) => {
                 skips.add(reason, &candidate.machine_id, shared_bmc);
             }
-            (None, Ok(endpoint)) => endpoints.push(endpoint),
+            (None, Ok(target)) => targets.push(target),
             (None, Err(_)) => unreachable!("a skipped candidate always has a reason"),
         }
     }
-    endpoints
+    targets
 }
 
-/// One listed machine: the BMC identity it claims, and its endpoint or the
+/// One listed machine: the BMC identity it claims, and its target or the
 /// reason it is skipped.
 struct Candidate {
     machine_id: String,
     mac: Option<MacAddress>,
     ip: Option<IpAddr>,
-    endpoint: std::result::Result<Endpoint, SkipReason>,
+    target: std::result::Result<Target, SkipReason>,
 }
 
 /// Turn a token endpoint response into a Bearer authorization header. Errors
@@ -577,7 +575,7 @@ fn https_url(setting: &str, value: &str) -> Result<Url> {
 
 fn client_builder(timeout: Duration) -> Result<reqwest::ClientBuilder> {
     Ok(
-        http_proxy::client_builder(http_proxy::ProxyScope::EndpointSource)?
+        http_proxy::client_builder(http_proxy::ProxyScope::TargetSource)?
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(10)))
@@ -586,8 +584,8 @@ fn client_builder(timeout: Duration) -> Result<reqwest::ClientBuilder> {
 }
 
 #[async_trait]
-impl EndpointSource for NicoRestEndpointSource {
-    async fn discover(&self) -> Result<EndpointSnapshot> {
+impl TargetSource for NicoRestTargetSource {
+    async fn discover(&self) -> Result<TargetSnapshot> {
         self.discover_inner().await
     }
 }
@@ -704,7 +702,7 @@ impl Machine {
             machine_id,
             mac: None,
             ip: None,
-            endpoint: Err(SkipReason::Decommissioned),
+            target: Err(SkipReason::Decommissioned),
         };
         if self
             .status
@@ -715,7 +713,7 @@ impl Machine {
         }
         // Missing metadata usually means the identity lacks provider access.
         let Some(bmc) = self.metadata.and_then(|metadata| metadata.bmc_info) else {
-            candidate.endpoint = Err(SkipReason::MissingBmcMetadata);
+            candidate.target = Err(SkipReason::MissingBmcMetadata);
             return candidate;
         };
         candidate.ip = bmc
@@ -726,9 +724,9 @@ impl Machine {
             .map(|ip| ip.to_canonical())
             // An unspecified address is a placeholder, never a reachable BMC.
             .filter(|ip| !ip.is_unspecified());
-        candidate.mac = bmc.mac.and_then(|mac| mac.parse::<MacAddress>().ok());
+        candidate.mac = bmc.mac.as_deref().and_then(super::models::parse_bmc_mac);
         let (ip, mac, hostname) = (candidate.ip, candidate.mac, self.hostname);
-        candidate.endpoint = (|| {
+        candidate.target = (|| {
             let ip = ip.ok_or(SkipReason::InvalidBmcIp)?;
             let mac = mac.ok_or(SkipReason::InvalidBmcMac)?;
             // An unusable hostname skips only this machine, before the record
@@ -736,13 +734,15 @@ impl Machine {
             let name =
                 super::normalize_value("name", hostname.filter(|name| !name.trim().is_empty()))
                     .map_err(|_| SkipReason::InvalidHostname)?;
-            Ok(Endpoint {
-                kind: EndpointKind::Compute,
+            Ok(Target {
+                kind: TargetKind::Compute,
                 name,
-                ip,
-                port: None,
-                mac,
-                credentials_profile: None,
+                bmc: BmcEndpoint {
+                    ip,
+                    port: None,
+                    mac,
+                    credentials_profile: None,
+                },
                 compute_zone: None,
                 node_group: None,
                 labels: BTreeMap::new(),
@@ -807,7 +807,7 @@ mod tests {
             }
         }))
         .expect("discovery config without BMC credentials or proxy settings");
-        assert!(NicoRestEndpointSource::new(config).is_ok());
+        assert!(NicoRestTargetSource::new(config).is_ok());
     }
 
     fn machine(index: usize) -> serde_json::Value {
@@ -862,7 +862,7 @@ mod tests {
     async fn fixture(
         replies: Vec<Reply>,
     ) -> (
-        NicoRestEndpointSource,
+        NicoRestTargetSource,
         CredentialFiles,
         tokio::task::JoinHandle<Vec<String>>,
     ) {
@@ -874,7 +874,7 @@ mod tests {
         token_reply: Option<Reply>,
         scopes: Vec<String>,
     ) -> (
-        NicoRestEndpointSource,
+        NicoRestTargetSource,
         CredentialFiles,
         tokio::task::JoinHandle<Vec<String>>,
     ) {
@@ -887,13 +887,13 @@ mod tests {
         scopes: Vec<String>,
         automatic_sites: bool,
     ) -> (
-        NicoRestEndpointSource,
+        NicoRestTargetSource,
         CredentialFiles,
         tokio::task::JoinHandle<Vec<String>>,
     ) {
         let token = CredentialFiles::new("fixture-secret");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut source = NicoRestEndpointSource::new(config(token.0.clone())).unwrap();
+        let mut source = NicoRestTargetSource::new(config(token.0.clone())).unwrap();
         source.config.oauth2.scopes = scopes;
         source.machines_url = Url::parse(&format!(
             "http://{}/v2/org/example/nico/machine",
@@ -1016,15 +1016,15 @@ mod tests {
             page(2, 101, vec![machine(100)]),
         ])
         .await;
-        let provider: &dyn EndpointSource = &source;
-        let endpoints = provider.discover().await.unwrap();
-        assert_eq!(endpoints.len(), 101);
-        assert_eq!(endpoints[100].name.as_deref(), Some("host-100"));
-        assert_eq!(endpoints[100].mac.to_string(), "02:00:00:00:00:64");
-        assert_eq!(endpoints[0].kind, EndpointKind::Compute);
-        assert_eq!(endpoints[0].port, None);
-        assert!(endpoints[0].credentials_profile.is_none());
-        assert!(endpoints[0].labels.is_empty());
+        let provider: &dyn TargetSource = &source;
+        let targets = provider.discover().await.unwrap();
+        assert_eq!(targets.len(), 101);
+        assert_eq!(targets[100].name.as_deref(), Some("host-100"));
+        assert_eq!(targets[100].bmc.mac.to_string(), "02:00:00:00:00:64");
+        assert_eq!(targets[0].kind, TargetKind::Compute);
+        assert_eq!(targets[0].bmc.port, None);
+        assert!(targets[0].bmc.credentials_profile.is_none());
+        assert!(targets[0].labels.is_empty());
         let requests = server.await.unwrap();
         assert!(requests[0].starts_with("GET /v2/org/example/nico/site?"));
         assert!(requests[0].contains("orderBy=NAME_ASC"));
@@ -1053,16 +1053,16 @@ mod tests {
     #[tokio::test]
     async fn site_placement_comes_from_the_machine_site() {
         let (source, _files, server) = fixture(vec![page(1, 1, vec![machine(0)])]).await;
-        let endpoints = source.discover().await.unwrap();
-        assert_eq!(endpoints[0].compute_zone.as_deref(), Some("usa-az-phoenix"));
-        assert_eq!(endpoints[0].node_group.as_deref(), Some("test-cluster"));
+        let targets = source.discover().await.unwrap();
+        assert_eq!(targets[0].compute_zone.as_deref(), Some("usa-az-phoenix"));
+        assert_eq!(targets[0].node_group.as_deref(), Some("test-cluster"));
         server.await.unwrap();
     }
 
     #[test]
     fn token_request_form_encodes_basic_credentials_and_sends_scopes() {
         let files = CredentialFiles::new("fixture-secret");
-        let mut source = NicoRestEndpointSource::new(config(files.0.clone())).unwrap();
+        let mut source = NicoRestTargetSource::new(config(files.0.clone())).unwrap();
         // RFC 6749 section 2.3.1: `:`, `%`, space, and non-ASCII are
         // form-encoded before Basic encoding.
         let request = source
@@ -1296,7 +1296,7 @@ mod tests {
                 }
                 "empty" => {
                     reply = page(1, 0, vec![]);
-                    "no usable BMC endpoints".into()
+                    "no usable BMC targets".into()
                 }
                 _ => {
                     reply.body = "x".repeat(MAX_BODY_BYTES + 1);
@@ -1343,13 +1343,13 @@ mod tests {
         }
         rows[0]["metadata"]["bmcInfo"]["ip"] = "::ffff:192.0.2.1".into();
         let (source, _token, server) = fixture(vec![page(1, rows.len(), rows)]).await;
-        let endpoints = source.discover().await.unwrap();
-        assert_eq!(endpoints.len(), 1);
+        let targets = source.discover().await.unwrap();
+        assert_eq!(targets.len(), 1);
         // IPv4-mapped addresses are stored, and sent to Redfish, as plain IPv4.
-        assert_eq!(endpoints[0].address(), "192.0.2.1");
-        assert!(endpoints[0].labels.is_empty());
-        assert_eq!(endpoints[0].compute_zone.as_deref(), Some("usa-az-phoenix"));
-        assert_eq!(endpoints[0].node_group.as_deref(), Some("test-cluster"));
+        assert_eq!(targets[0].bmc.address(), "192.0.2.1");
+        assert!(targets[0].labels.is_empty());
+        assert_eq!(targets[0].compute_zone.as_deref(), Some("usa-az-phoenix"));
+        assert_eq!(targets[0].node_group.as_deref(), Some("test-cluster"));
         server.await.unwrap();
         let mut invalid = machine(1);
         invalid["metadata"] = serde_json::Value::Null;
@@ -1360,7 +1360,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("no usable BMC endpoints")
+                .contains("no usable BMC targets")
         );
         server.await.unwrap();
     }
@@ -1389,11 +1389,11 @@ mod tests {
             page(2, 101, machines[100..].to_vec()),
         ];
         let (source, _files, server) = fixture_with_sites(replies, None, vec![], false).await;
-        let endpoints = source.discover().await.unwrap();
-        assert_eq!(endpoints.len(), 101);
-        for endpoint in endpoints.iter() {
-            assert_eq!(endpoint.node_group.as_deref(), Some("cluster-100"));
-            assert_eq!(endpoint.compute_zone.as_deref(), Some("usa-az-phoenix"));
+        let targets = source.discover().await.unwrap();
+        assert_eq!(targets.len(), 101);
+        for target in targets.iter() {
+            assert_eq!(target.node_group.as_deref(), Some("cluster-100"));
+            assert_eq!(target.compute_zone.as_deref(), Some("usa-az-phoenix"));
         }
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 4);
@@ -1427,8 +1427,8 @@ mod tests {
                 false,
             )
             .await;
-            let endpoints = source.discover().await.unwrap();
-            assert_eq!(endpoints[0].node_group.as_deref(), expected_group);
+            let targets = source.discover().await.unwrap();
+            assert_eq!(targets[0].node_group.as_deref(), expected_group);
             let requests = server.await.unwrap();
             assert_eq!(requests.len(), 2);
             assert!(!requests[1].contains("siteId="));
@@ -1451,16 +1451,11 @@ mod tests {
         ];
         let (mut source, _files, server) = fixture_with_sites(replies, None, vec![], false).await;
         source.config.site_id = Some("site-id".into());
-        let endpoints = source.discover().await.unwrap();
-        assert_eq!(endpoints.len(), 101);
-        assert!(
-            endpoints
-                .iter()
-                .all(
-                    |endpoint| endpoint.node_group.as_deref() == Some("scoped-cluster")
-                        && endpoint.compute_zone.as_deref() == Some("usa-phoenix")
-                )
-        );
+        let targets = source.discover().await.unwrap();
+        assert_eq!(targets.len(), 101);
+        assert!(targets.iter().all(|target| target.node_group.as_deref()
+            == Some("scoped-cluster")
+            && target.compute_zone.as_deref() == Some("usa-phoenix")));
         let requests = server.await.unwrap();
         assert!(requests[0].starts_with("GET /v2/org/example/nico/site/site-id "));
         for request in &requests[1..] {
@@ -1482,7 +1477,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("no usable BMC endpoints")
+                .contains("no usable BMC targets")
         );
         assert_eq!(server.await.unwrap().len(), 2);
     }
@@ -1532,7 +1527,7 @@ mod tests {
         for expected in [
             "machine-100",
             "other-site",
-            "endpoint_source.site_id",
+            "target_source.site_id",
             "site-id",
         ] {
             assert!(error.contains(expected), "{error}");
@@ -1562,7 +1557,7 @@ mod tests {
         )
         .await;
         let error = source.discover().await.unwrap_err().to_string();
-        for expected in ["site-id", "site-b", "endpoint_source.site_id"] {
+        for expected in ["site-id", "site-b", "target_source.site_id"] {
             assert!(error.contains(expected), "{error}");
         }
         assert!(!error.contains("Unused Site"), "{error}");
@@ -1658,8 +1653,8 @@ mod tests {
             second["metadata"]["bmcInfo"][key] = value.into();
             let rows = vec![first, second, machine(2)];
             let (source, _token, server) = fixture(vec![page(1, 3, rows)]).await;
-            let endpoints = source.discover().await.unwrap();
-            let names: Vec<_> = endpoints.iter().map(|e| e.name.as_deref()).collect();
+            let targets = source.discover().await.unwrap();
+            let names: Vec<_> = targets.iter().map(|e| e.name.as_deref()).collect();
             assert_eq!(names, [Some("host-2")], "{reason:?}");
             server.await.unwrap();
         }
@@ -1668,7 +1663,7 @@ mod tests {
         second["metadata"]["bmcInfo"]["mac"] = "02:00:00:00:00:00".into();
         let (source, _token, server) = fixture(vec![page(1, 2, vec![machine(0), second])]).await;
         let error = source.discover().await.unwrap_err().to_string();
-        assert!(error.contains("no usable BMC endpoints"), "{error}");
+        assert!(error.contains("no usable BMC targets"), "{error}");
         server.await.unwrap();
     }
 
@@ -1682,36 +1677,38 @@ mod tests {
             second["metadata"]["bmcInfo"][key] = value.into();
             let rows = vec![machine(0), second, machine(2)];
             let (source, _token, server) = fixture(vec![page(1, 3, rows)]).await;
-            let endpoints = source.discover().await.unwrap();
-            let names: Vec<_> = endpoints.iter().map(|e| e.name.as_deref()).collect();
+            let targets = source.discover().await.unwrap();
+            let names: Vec<_> = targets.iter().map(|e| e.name.as_deref()).collect();
             assert_eq!(names, [Some("host-2")], "{key}");
             server.await.unwrap();
         }
     }
 
-    fn endpoint(index: usize, mac: &str, ip: &str) -> Candidate {
-        let endpoint = Endpoint {
-            kind: EndpointKind::Compute,
+    fn target(index: usize, mac: &str, ip: &str) -> Candidate {
+        let target = Target {
+            kind: TargetKind::Compute,
             name: None,
-            ip: ip.parse().unwrap(),
-            port: None,
-            mac: mac.parse().unwrap(),
-            credentials_profile: None,
+            bmc: BmcEndpoint {
+                ip: ip.parse().unwrap(),
+                port: None,
+                mac: mac.parse().unwrap(),
+                credentials_profile: None,
+            },
             compute_zone: None,
             node_group: None,
             labels: BTreeMap::new(),
         };
         Candidate {
             machine_id: format!("machine-{index}"),
-            mac: Some(endpoint.mac),
-            ip: Some(endpoint.ip),
-            endpoint: Ok(endpoint),
+            mac: Some(target.bmc.mac),
+            ip: Some(target.bmc.ip),
+            target: Ok(target),
         }
     }
 
     fn failed(candidate: Candidate, reason: SkipReason) -> Candidate {
         Candidate {
-            endpoint: Err(reason),
+            target: Err(reason),
             ..candidate
         }
     }
@@ -1729,31 +1726,31 @@ mod tests {
         // machine-0 and machine-1 share a MAC and an IP; machine-2 and machine-3
         // share only an IP; machine-4 is unique.
         let candidates = vec![
-            endpoint(0, "02:00:00:00:00:01", "192.0.2.1"),
-            endpoint(1, "02:00:00:00:00:01", "192.0.2.1"),
-            endpoint(2, "02:00:00:00:00:02", "192.0.2.2"),
-            endpoint(3, "02:00:00:00:00:03", "192.0.2.2"),
-            endpoint(4, "02:00:00:00:00:04", "192.0.2.4"),
+            target(0, "02:00:00:00:00:01", "192.0.2.1"),
+            target(1, "02:00:00:00:00:01", "192.0.2.1"),
+            target(2, "02:00:00:00:00:02", "192.0.2.2"),
+            target(3, "02:00:00:00:00:03", "192.0.2.2"),
+            target(4, "02:00:00:00:00:04", "192.0.2.4"),
             // machine-5 has a bad hostname and claims machine-6's MAC;
             // machine-7 has a bad MAC and claims machine-8's IP. Each failed
             // machine keeps its own reason; its partner is dropped as a conflict.
             failed(
-                endpoint(5, "02:00:00:00:00:06", "192.0.2.5"),
+                target(5, "02:00:00:00:00:06", "192.0.2.5"),
                 SkipReason::InvalidHostname,
             ),
-            endpoint(6, "02:00:00:00:00:06", "192.0.2.6"),
+            target(6, "02:00:00:00:00:06", "192.0.2.6"),
             Candidate {
                 mac: None,
                 ..failed(
-                    endpoint(7, "02:00:00:00:00:07", "192.0.2.8"),
+                    target(7, "02:00:00:00:00:07", "192.0.2.8"),
                     SkipReason::InvalidBmcMac,
                 )
             },
-            endpoint(8, "02:00:00:00:00:08", "192.0.2.8"),
+            target(8, "02:00:00:00:00:08", "192.0.2.8"),
         ];
         let kept = drop_identity_conflicts(candidates, &mut skips);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].mac.to_string(), "02:00:00:00:00:04");
+        assert_eq!(kept[0].bmc.mac.to_string(), "02:00:00:00:00:04");
         assert_eq!(skips.count(SkipReason::MissingBmcMetadata), 5);
         assert_eq!(skips.count(SkipReason::InvalidHostname), 1);
         assert_eq!(skips.count(SkipReason::InvalidBmcMac), 1);
@@ -1767,7 +1764,7 @@ mod tests {
         let token = CredentialFiles::new("fixture-secret");
         let mut cfg = config(token.0.clone());
         cfg.org = "example/name".into();
-        let source = NicoRestEndpointSource::new(cfg.clone()).unwrap();
+        let source = NicoRestTargetSource::new(cfg.clone()).unwrap();
         assert_eq!(
             source.machines_url.path(),
             "/v2/org/example%2Fname/nico/machine"
@@ -1779,7 +1776,7 @@ mod tests {
             "https://nico.example.com/v2#fragment",
         ] {
             cfg.api_url = url.into();
-            let error = NicoRestEndpointSource::new(cfg.clone())
+            let error = NicoRestTargetSource::new(cfg.clone())
                 .err()
                 .unwrap()
                 .to_string();
@@ -1789,7 +1786,7 @@ mod tests {
             let mut cfg = config(token.0.clone());
             cfg.site_id = Some(site_id.into());
             assert!(
-                NicoRestEndpointSource::new(cfg)
+                NicoRestTargetSource::new(cfg)
                     .err()
                     .unwrap()
                     .to_string()
@@ -1798,9 +1795,9 @@ mod tests {
         }
         cfg = config(token.0.clone());
         cfg.timeout_seconds = 0;
-        assert!(NicoRestEndpointSource::new(cfg).is_err());
+        assert!(NicoRestTargetSource::new(cfg).is_err());
         cfg = config(PathBuf::from("relative-token"));
-        assert!(NicoRestEndpointSource::new(cfg).is_err());
+        assert!(NicoRestTargetSource::new(cfg).is_err());
     }
 
     #[tokio::test]
@@ -1824,10 +1821,10 @@ mod tests {
                 false,
             )
             .await;
-            let endpoints = source.discover().await.unwrap();
-            assert_eq!(endpoints.len(), 1);
-            assert_eq!(endpoints[0].name.as_deref(), Some("host-0"));
-            assert_eq!(endpoints[0].node_group.as_deref(), expected_group);
+            let targets = source.discover().await.unwrap();
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].name.as_deref(), Some("host-0"));
+            assert_eq!(targets[0].node_group.as_deref(), expected_group);
             server.await.unwrap();
         }
     }
@@ -1854,7 +1851,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let mut cfg = config(token.0.clone());
         cfg.timeout_seconds = 1;
-        let mut source = NicoRestEndpointSource::new(cfg).unwrap();
+        let mut source = NicoRestTargetSource::new(cfg).unwrap();
         source.machines_url = Url::parse(&format!("http://{address}/machine")).unwrap();
         source.sites_url = source.machines_url.join("/site").unwrap();
         source.token_url = source.machines_url.join("/token").unwrap();
@@ -1912,11 +1909,11 @@ mod tests {
                 ).as_bytes()).await.unwrap();
             }
         });
-        let endpoints = tokio::time::timeout(Duration::from_secs(10), source.discover())
+        let targets = tokio::time::timeout(Duration::from_secs(10), source.discover())
             .await
             .expect("discovery finishes")
             .expect("each request is within its timeout");
-        assert_eq!(endpoints.len(), 101);
+        assert_eq!(targets.len(), 101);
         server.await.unwrap();
     }
 
@@ -1924,7 +1921,7 @@ mod tests {
     async fn request_timeout_bounds_an_unresponsive_token_endpoint() {
         let token = CredentialFiles::new("fixture-secret");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut source = NicoRestEndpointSource::new(config(token.0.clone())).unwrap();
+        let mut source = NicoRestTargetSource::new(config(token.0.clone())).unwrap();
         source.machines_url =
             Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         source.token_url = source.machines_url.join("/token").unwrap();

@@ -93,14 +93,14 @@ spec:
                   {{- include "fleet-intelligence-oob-collector.serviceKeySecretRef" . | nindent 18 }}
             {{- include "fleet-intelligence-oob-collector.proxyEnv" (dict "settings" .Values.proxy "prefix" "FLEETINT_BACKEND_") | nindent 12 }}
             {{- include "fleet-intelligence-oob-collector.proxyEnv" (dict "settings" .Values.bmcCollector.proxy "prefix" "FLEETINT_BMC_") | nindent 12 }}
-            {{- include "fleet-intelligence-oob-collector.proxyEnv" (dict "settings" (default dict (default dict .Values.endpointSource).proxy) "prefix" "FLEETINT_ENDPOINT_SOURCE_") | nindent 12 }}
+            {{- include "fleet-intelligence-oob-collector.proxyEnv" (dict "settings" (default dict (default dict .Values.targetSource).proxy) "prefix" "FLEETINT_TARGET_SOURCE_") | nindent 12 }}
           resources:
             {{- toYaml .Values.bmcCollector.resources | nindent 12 }}
           volumeMounts:
             - name: hardware-config
               mountPath: /etc/fleet-intelligence
               readOnly: true
-            {{- if eq (default dict .Values.endpointSource).type "nico" }}
+            {{- if eq (default dict .Values.targetSource).type "nico" }}
             - name: nico-oauth2-credentials
               mountPath: /run/secrets/nico-oauth2
               readOnly: true
@@ -120,10 +120,10 @@ spec:
               - key: collector.toml
                 path: config.toml
                 mode: 0440
-        {{- if eq (default dict .Values.endpointSource).type "nico" }}
+        {{- if eq (default dict .Values.targetSource).type "nico" }}
         - name: nico-oauth2-credentials
           secret:
-            secretName: {{ required "endpointSource.oauth2.credentialsSecretName is required" .Values.endpointSource.oauth2.credentialsSecretName | quote }}
+            secretName: {{ required "targetSource.oauth2.credentialsSecretName is required" .Values.targetSource.oauth2.credentialsSecretName | quote }}
             defaultMode: 0440
             items:
               - key: client_id
@@ -132,7 +132,7 @@ spec:
                 path: client_secret
         - name: nico-bmc-proxy-tls
           secret:
-            secretName: {{ .Values.endpointSource.bmcProxy.tlsSecretName | default "" | trim | required "endpointSource.bmcProxy.tlsSecretName is required" | quote }}
+            secretName: {{ .Values.targetSource.bmcProxy.tlsSecretName | default "" | trim | required "targetSource.bmcProxy.tlsSecretName is required" | quote }}
             defaultMode: 0440
             items:
               - key: ca.crt

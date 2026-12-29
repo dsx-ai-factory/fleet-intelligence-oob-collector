@@ -14,8 +14,8 @@ inventory:
   nodeGroup: "" # Default node group for every static target; leave empty for NICo.
   labels: {} # Default labels applied to every target.
 
-# Endpoint source configuration mirrors collector TOML using camelCase keys.
-endpointSource:
+# Target source configuration mirrors collector TOML using camelCase keys.
+targetSource:
   type: static # static | nico
   apiUrl: "" # NICo HTTPS REST prefix, including /v2.
   org: ""
@@ -72,7 +72,7 @@ proxy:
 bmcCollector:
   enabled: true
   # HTTP forward proxy for static BMC targets and bundled NICo health.
-  # Independent of backend egress and endpointSource.bmcProxy (NICo mTLS).
+  # Independent of backend egress and targetSource.bmcProxy (NICo mTLS).
   proxy:
     enabled: false
     httpProxy: ""

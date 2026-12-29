@@ -12,7 +12,7 @@ use url::Url;
 pub enum ProxyScope {
     Backend,
     Bmc,
-    EndpointSource,
+    TargetSource,
 }
 
 impl ProxyScope {
@@ -28,10 +28,10 @@ impl ProxyScope {
                 "FLEETINT_BMC_HTTPS_PROXY",
                 "FLEETINT_BMC_NO_PROXY",
             ],
-            Self::EndpointSource => [
-                "FLEETINT_ENDPOINT_SOURCE_HTTP_PROXY",
-                "FLEETINT_ENDPOINT_SOURCE_HTTPS_PROXY",
-                "FLEETINT_ENDPOINT_SOURCE_NO_PROXY",
+            Self::TargetSource => [
+                "FLEETINT_TARGET_SOURCE_HTTP_PROXY",
+                "FLEETINT_TARGET_SOURCE_HTTPS_PROXY",
+                "FLEETINT_TARGET_SOURCE_NO_PROXY",
             ],
         }
     }
@@ -108,7 +108,7 @@ mod tests {
     const SCOPES: [ProxyScope; 3] = [
         ProxyScope::Backend,
         ProxyScope::Bmc,
-        ProxyScope::EndpointSource,
+        ProxyScope::TargetSource,
     ];
 
     #[test]

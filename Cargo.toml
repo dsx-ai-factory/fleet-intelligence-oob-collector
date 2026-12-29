@@ -9,7 +9,7 @@ members = [
     "crates/bmc-dispatch",
     "crates/bmc-error",
     "crates/bmc-inventory",
-    "crates/endpoint-provider",
+    "crates/target-provider",
     "crates/http-proxy",
 ]
 resolver = "3"
@@ -28,7 +28,7 @@ backend-client = { path = "crates/backend-client" }
 bmc-dispatch = { path = "crates/bmc-dispatch" }
 bmc-error = { path = "crates/bmc-error" }
 bmc-inventory = { path = "crates/bmc-inventory" }
-endpoint-provider = { path = "crates/endpoint-provider" }
+target-provider = { path = "crates/target-provider" }
 http-proxy = { path = "crates/http-proxy" }
 futures = "0.3"
 http = "1"
@@ -73,7 +73,7 @@ name = "bmc-collector"
 path = "src/main.rs"
 
 [dependencies]
-endpoint-provider.workspace = true
+target-provider.workspace = true
 bmc-error.workspace = true
 backend-client.workspace = true
 reqwest.workspace = true
@@ -85,3 +85,6 @@ futures.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

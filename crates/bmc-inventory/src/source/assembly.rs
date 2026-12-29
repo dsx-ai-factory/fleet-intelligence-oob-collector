@@ -17,13 +17,13 @@
 use bmc_error::SanitizedErrorMessage;
 
 use super::RedfishReport;
-use crate::config::Target;
+use crate::config::ResolvedTarget;
 use crate::models::{
     INVENTORY_SCHEMA_VERSION, InventorySourceInfo, LatencyMeasurement, NodeInventory,
 };
 
 pub(super) fn assemble(
-    target: Target,
+    target: ResolvedTarget,
     collected_at: String,
     result: Result<RedfishReport, String>,
     latency: Vec<LatencyMeasurement>,
@@ -80,8 +80,8 @@ mod tests {
     use crate::models::{DomainError, InventoryUuid, SystemInventory, TargetKind};
     use crate::source::ServiceRootData;
 
-    fn target() -> Target {
-        Target {
+    fn target() -> ResolvedTarget {
+        ResolvedTarget {
             kind: TargetKind::Compute,
             name: Some("node-a".into()),
             compute_zone: None,

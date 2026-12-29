@@ -9,7 +9,7 @@ use bmc_dispatch::{
     Dispatcher, DispatcherConfig, DispatchingHttpClient, ObservedBody, ObservedRequest,
     RequestObserver, RequestOutcome,
 };
-use bmc_inventory::config::Target;
+use bmc_inventory::config::ResolvedTarget;
 use bmc_inventory::diagnostics::Recorder;
 use bmc_inventory::models::{NodeInventory, TargetKind};
 use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource};
@@ -22,7 +22,7 @@ const MAC: &str = "00:11:22:33:44:55";
 
 /// Synthetic Redfish responses served through the collector's real HTTP path.
 struct Fixture {
-    target: Target,
+    target: ResolvedTarget,
     requests: Arc<Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -104,7 +104,7 @@ impl Fixture {
             }
         });
         Self {
-            target: Target {
+            target: ResolvedTarget {
                 kind: TargetKind::Compute,
                 name: None,
                 compute_zone: None,

@@ -9,7 +9,7 @@ node_group = "gb200-training"
 [credentials]
 file = "/run/secrets/bmc/credentials.json"
 
-# Static targets below are the default endpoint source.
+# Static targets below are the default target source.
 # Deploy NICo integration through Helm. For local NICo development tests,
 # use config.nico.example.toml; this example is for direct static targets.
 

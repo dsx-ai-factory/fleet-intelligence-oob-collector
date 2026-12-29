@@ -18,23 +18,23 @@ validation checks them, so a whitespace-only value is omitted, never empty. */}}
 {{ end }}{{ with trim (.Values.inventory.nodeGroup | default "") }}node_group = {{ toJson . }}
 {{ end }}{{ include "fleet-intelligence-oob-collector.tomlLabels" .Values.inventory.labels }}
 
-{{- if eq (default dict .Values.endpointSource).type "nico" }}
-[endpoint_source]
+{{- if eq (default dict .Values.targetSource).type "nico" }}
+[target_source]
 type = "nico"
-api_url = {{ required "endpointSource.apiUrl is required" .Values.endpointSource.apiUrl | toJson }}
-org = {{ required "endpointSource.org is required" .Values.endpointSource.org | toJson }}
-{{ with .Values.endpointSource.siteId }}site_id = {{ toJson . }}
+api_url = {{ required "targetSource.apiUrl is required" .Values.targetSource.apiUrl | toJson }}
+org = {{ required "targetSource.org is required" .Values.targetSource.org | toJson }}
+{{ with .Values.targetSource.siteId }}site_id = {{ toJson . }}
 {{ end -}}
-timeout_seconds = {{ .Values.endpointSource.timeoutSeconds | default 30 }}
+timeout_seconds = {{ .Values.targetSource.timeoutSeconds | default 30 }}
 
-[endpoint_source.oauth2]
-token_url = {{ required "endpointSource.oauth2.tokenUrl is required" .Values.endpointSource.oauth2.tokenUrl | toJson }}
+[target_source.oauth2]
+token_url = {{ required "targetSource.oauth2.tokenUrl is required" .Values.targetSource.oauth2.tokenUrl | toJson }}
 client_id_file = "/run/secrets/nico-oauth2/client_id"
 client_secret_file = "/run/secrets/nico-oauth2/client_secret"
-scopes = {{ .Values.endpointSource.oauth2.scopes | default list | toJson }}
+scopes = {{ .Values.targetSource.oauth2.scopes | default list | toJson }}
 
-[endpoint_source.bmc_proxy]
-url = {{ required "endpointSource.bmcProxy.url is required" .Values.endpointSource.bmcProxy.url | toJson }}
+[target_source.bmc_proxy]
+url = {{ required "targetSource.bmcProxy.url is required" .Values.targetSource.bmcProxy.url | toJson }}
 ca_cert_file = "/run/secrets/nico-bmc-proxy/ca.crt"
 client_cert_file = "/run/secrets/nico-bmc-proxy/tls.crt"
 client_key_file = "/run/secrets/nico-bmc-proxy/tls.key"
@@ -88,7 +88,7 @@ file = "/run/secrets/bmc/credentials.json"
 {{- $value := get $config $key -}}
 {{- if and (hasKey $config $key) (ne $value nil) -}}{{- $_ := set $nico $key $value -}}{{- end -}}
 {{- end }}
-{{ if and $nico (ne (default dict .Values.endpointSource).type "nico") }}
+{{ if and $nico (ne (default dict .Values.targetSource).type "nico") }}
 [nico_health]
 {{ range $key := keys $nico | sortAlpha -}}
 {{ regexReplaceAll "([A-Z])" $key "_${1}" | lower }} = {{ get $nico $key | toJson }}
