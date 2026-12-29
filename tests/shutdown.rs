@@ -30,55 +30,35 @@ impl Runtime {
     }
 
     fn start_with_interval(backend_port: u16, bmc_port: u16, interval_seconds: u64) -> Self {
-        Self::start_with_targets(backend_port, bmc_port, interval_seconds, 1, 1)
+        Self::launch_with_env(backend_port, &[bmc_port], interval_seconds, 1, 0, &[])
     }
 
-    fn start_with_targets(
+    async fn start_with_targets(
         backend_port: u16,
-        bmc_port: u16,
         interval_seconds: u64,
         target_count: usize,
         concurrency: usize,
-    ) -> Self {
-        // Upload failed targets in the same pass instead of retrying them later.
-        Self::launch(
-            backend_port,
-            bmc_port,
-            interval_seconds,
-            target_count,
-            concurrency,
-            0,
-        )
+    ) -> (Self, Vec<support::UnavailableBmc>) {
+        // Each identity needs a unique BMC address. Keep all listeners alive
+        // so another test cannot claim an unavailable device's port.
+        let mut devices = Vec::new();
+        for _ in 0..target_count {
+            devices.push(unavailable_bmc().await);
+        }
+        let ports: Vec<_> = devices.iter().map(|device| device.port()).collect();
+        let runtime =
+            Self::launch_with_env(backend_port, &ports, interval_seconds, concurrency, 0, &[]);
+        (runtime, devices)
     }
 
     fn start_with_target_retry(backend_port: u16, bmc_port: u16, delay_seconds: u64) -> Self {
-        Self::launch(backend_port, bmc_port, 86400, 1, 1, delay_seconds)
-    }
-
-    fn launch(
-        backend_port: u16,
-        bmc_port: u16,
-        interval_seconds: u64,
-        target_count: usize,
-        concurrency: usize,
-        target_retry_delay_seconds: u64,
-    ) -> Self {
-        Self::launch_with_env(
-            backend_port,
-            bmc_port,
-            interval_seconds,
-            target_count,
-            concurrency,
-            target_retry_delay_seconds,
-            &[],
-        )
+        Self::launch_with_env(backend_port, &[bmc_port], 86400, 1, delay_seconds, &[])
     }
 
     fn launch_with_env(
         backend_port: u16,
-        bmc_port: u16,
+        bmc_ports: &[u16],
         interval_seconds: u64,
-        target_count: usize,
         concurrency: usize,
         target_retry_delay_seconds: u64,
         environment: &[(&str, String)],
@@ -94,7 +74,7 @@ impl Runtime {
             r#"{"profiles":{"bmc":{"username":"example-user","password":"example-password"}}}"#,
         )
         .expect("write test credentials");
-        let targets = (1..=target_count).map(|index| format!(
+        let targets = (1..).zip(bmc_ports).map(|(index, bmc_port)| format!(
             "[[targets]]\nip = \"127.0.0.1\"\nport = {bmc_port}\nmac = \"02:00:00:00:00:{index:02X}\"\ncredentials_profile = \"bmc\"\n"
         )).collect::<String>();
         std::fs::write(
@@ -476,7 +456,7 @@ async fn check_proxy_routes(
         ),
         ("FLEETINT_BMC_NO_PROXY", bmc_bypass.unwrap_or("").into()),
     ]);
-    let mut runtime = Runtime::launch_with_env(proxy_port, bmc_port, 86400, 1, 1, 0, &environment);
+    let mut runtime = Runtime::launch_with_env(proxy_port, &[bmc_port], 86400, 1, 0, &environment);
 
     let (mut enrollment, request) = accept_request(&proxy).await;
     assert!(
@@ -972,15 +952,8 @@ async fn rejected_attestation_item_is_not_logged_as_successful_sync() {
 async fn partial_uploads_report_each_target_and_continue_later_batches() {
     for malformed in [false, true] {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let unavailable = unavailable_bmc().await;
-        let bmc_port = unavailable.port();
-        let mut runtime = Runtime::start_with_targets(
-            backend.local_addr().unwrap().port(),
-            bmc_port,
-            86400,
-            4,
-            3,
-        );
+        let (mut runtime, _devices) =
+            Runtime::start_with_targets(backend.local_addr().unwrap().port(), 86400, 4, 3).await;
         let (mut enrollment, _) = accept_request(&backend).await;
         reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
         let mut nonces = 0;
@@ -1100,10 +1073,8 @@ async fn partial_uploads_report_each_target_and_continue_later_batches() {
 async fn nonce_errors_skip_uploads_and_targets_are_retried_next_cycle() {
     for all_skipped in [false, true] {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let unavailable = unavailable_bmc().await;
-        let bmc_port = unavailable.port();
-        let mut runtime =
-            Runtime::start_with_targets(backend.local_addr().unwrap().port(), bmc_port, 1, 6, 6);
+        let (mut runtime, _devices) =
+            Runtime::start_with_targets(backend.local_addr().unwrap().port(), 1, 6, 6).await;
         let (mut enrollment, _) = accept_request(&backend).await;
         reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
         let inventory_ok = format!(r#"{{"results":[{}]}}"#, [r#"{"status":"OK"}"#; 6].join(","));
@@ -1205,10 +1176,8 @@ async fn nonce_errors_skip_uploads_and_targets_are_retried_next_cycle() {
 #[tokio::test]
 async fn nonce_unauthorized_reenrolls_once_for_multiple_targets() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unavailable = unavailable_bmc().await;
-    let bmc_port = unavailable.port();
-    let mut runtime =
-        Runtime::start_with_targets(backend.local_addr().unwrap().port(), bmc_port, 86400, 3, 3);
+    let (mut runtime, _devices) =
+        Runtime::start_with_targets(backend.local_addr().unwrap().port(), 86400, 3, 3).await;
     let (mut enrollment, _) = accept_request(&backend).await;
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
     let (mut inventory, _) = accept_request(&backend).await;

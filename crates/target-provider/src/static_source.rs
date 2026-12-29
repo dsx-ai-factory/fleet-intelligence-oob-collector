@@ -3,7 +3,8 @@
 
 //! Static target configuration parsing and discovery.
 
-use std::collections::{BTreeMap, HashMap};
+use crate::validation::{self, Candidate, Rejection};
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -27,10 +28,10 @@ pub struct StaticTargetConfig {
     #[serde(default)]
     node_group: Option<String>,
     // Parse values per record so one malformed address cannot abort TOML decoding.
-    ip: String,
+    ip: Option<String>,
     #[serde(default)]
     port: Option<u16>,
-    mac: String,
+    mac: Option<String>,
     #[serde(default)]
     credentials_profile: Option<String>,
     #[serde(default)]
@@ -38,17 +39,50 @@ pub struct StaticTargetConfig {
 }
 
 impl StaticTargetConfig {
-    fn mac(&self) -> Option<mac_address::MacAddress> {
-        super::models::parse_bmc_mac(self.mac.trim())
+    /// Strict tools report missing fields with the original TOML line.
+    pub fn missing_field(&self) -> Option<&'static str> {
+        if self.ip.is_none() {
+            Some("ip")
+        } else if self.mac.is_none() {
+            Some("mac")
+        } else {
+            None
+        }
+    }
+
+    fn into_candidate(self, index: usize) -> Candidate {
+        let mut candidate = Candidate::new(
+            self.kind.unwrap_or_default(),
+            self.name,
+            self.ip.as_deref(),
+            self.port,
+            self.mac.as_deref(),
+        );
+        if let Ok(target) = &mut candidate.target {
+            let context = format!("targets[{index}]");
+            target.compute_zone =
+                validation::placement(&context, "compute_zone", self.compute_zone);
+            target.node_group = validation::placement(&context, "node_group", self.node_group);
+            target.labels = self.labels;
+            target.bmc.credentials_profile = self.credentials_profile;
+        }
+        candidate
     }
 
     fn into_target(self, context: &str) -> Result<Target, TargetSourceError> {
-        if self.mac.trim().is_empty() {
+        let mac = self
+            .mac
+            .as_deref()
+            .ok_or_else(|| format!("{context}.mac is missing"))?
+            .trim();
+        if mac.is_empty() {
             return Err(format!("{context}.mac cannot be blank").into());
         }
-        let mac = self
-            .mac()
-            .ok_or_else(|| format!("{context}.mac is invalid"))?;
+        let mac =
+            super::models::parse_bmc_mac(mac).ok_or_else(|| format!("{context}.mac is invalid"))?;
+        if self.port == Some(0) {
+            return Err(format!("{context}.port cannot be zero").into());
+        }
         Ok(Target {
             kind: self.kind.unwrap_or_default(),
             name: normalize_value(&format!("{context}.name"), self.name)?,
@@ -57,8 +91,9 @@ impl StaticTargetConfig {
             bmc: BmcEndpoint {
                 ip: self
                     .ip
-                    .parse()
-                    .map_err(|_| format!("{context}.ip is invalid"))?,
+                    .as_deref()
+                    .and_then(validation::parse_ip)
+                    .ok_or_else(|| format!("{context}.ip is invalid"))?,
                 port: self.port,
                 mac,
                 credentials_profile: self.credentials_profile,
@@ -73,24 +108,24 @@ impl StaticTargetConfig {
 pub fn discover_static_targets(
     entries: Vec<StaticTargetConfig>,
 ) -> Result<Vec<(usize, Target)>, TargetSourceError> {
-    // Count identities before validating addresses. A broken address must not
-    // make another record with the same credential identity authoritative.
-    let mut counts = HashMap::new();
-    for mac in entries.iter().filter_map(StaticTargetConfig::mac) {
-        *counts.entry(mac).or_insert(0usize) += 1;
-    }
     let configured = entries.len();
-    let mut targets = Vec::with_capacity(configured);
-    for (index, entry) in entries.into_iter().enumerate() {
-        let context = format!("targets[{index}]");
-        match entry.into_target(&context) {
-            Ok(target) if counts[&target.id()] > 1 => {
-                tracing::warn!("skipping static target: {context}.mac is duplicated");
-            }
-            Ok(target) => targets.push((index, target)),
-            Err(error) => tracing::warn!("skipping static target: {error}"),
-        }
-    }
+    let candidates = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| (index, entry.into_candidate(index)))
+        .collect();
+    let targets = validation::validate(candidates, |index, reason, _| {
+        let field = match reason {
+            Rejection::Mac | Rejection::DuplicateMac => "mac",
+            Rejection::Ip | Rejection::DuplicateAddress => "ip",
+            Rejection::Name => "name",
+            Rejection::Port => "port",
+        };
+        tracing::warn!(
+            "skipping static target: targets[{index}].{field}: {}",
+            reason.message()
+        );
+    });
     let discovered = targets.len();
     tracing::info!(
         configured,
@@ -195,7 +230,7 @@ mod tests {
     fn discovery_skips_every_duplicate_and_keeps_original_indices() {
         let config = serde_json::from_value(json!([
             { "ip": "192.0.2.1", "mac": "AA:BB:CC:DD:EE:FF" },
-            { "ip": "192.0.2.2", "mac": "02:00:00:00:00:02", "name": " " },
+            { "ip": "192.0.2.2", "mac": "02:00:00:00:00:02", "name": "x".repeat(1025) },
             { "ip": "192.0.2.3", "mac": "02:00:00:00:00:03" },
             { "ip": "192.0.2.4", "mac": "aabbccddeeff" },
             { "ip": "192.0.2.5", "mac": "aa-bb-cc-dd-ee-ff" }
@@ -208,13 +243,17 @@ mod tests {
     }
 
     #[test]
-    fn static_config_requires_mac_during_deserialization() {
+    fn missing_mac_is_rejected_by_strict_tools_and_discovery() {
         for mac in [None, Some(serde_json::Value::Null)] {
             let mut target = json!({"ip": "192.0.2.1"});
             if let Some(mac) = mac {
                 target["mac"] = mac;
             }
-            assert!(serde_json::from_value::<StaticTargetConfig>(target).is_err());
+            let entry: StaticTargetConfig = serde_json::from_value(target.clone()).unwrap();
+            assert!(StaticTargetSource::from_config(vec![entry], "targets").is_err());
+            assert!(
+                discover_static_targets(vec![serde_json::from_value(target).unwrap()]).is_err()
+            );
         }
     }
 

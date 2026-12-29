@@ -3,18 +3,19 @@
 
 //! NICo REST machine discovery. Consumers resolve BMC credentials separately.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::IpAddr;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mac_address::MacAddress;
+
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
-use super::{BmcEndpoint, OAuth2Config, Target, TargetSnapshot, TargetSource, TargetSourceError};
+use super::{OAuth2Config, TargetSnapshot, TargetSource, TargetSourceError};
 use crate::models::TargetKind;
+use crate::validation::{self, Candidate, Rejection};
 
 type Result<T> = std::result::Result<T, TargetSourceError>;
 const PAGE_SIZE: usize = 100;
@@ -314,14 +315,25 @@ impl NicoRestTargetSource {
                 .get(machine.site_id.as_str())
                 .cloned()
                 .unwrap_or_default();
-            let mut candidate = machine.into_candidate(machine_id);
+            let mut candidate = match machine.into_candidate() {
+                Ok(candidate) => candidate,
+                Err(reason) => {
+                    skips.add(reason, &machine_id, None);
+                    continue;
+                }
+            };
             if let Ok(target) = &mut candidate.target {
                 target.compute_zone = compute_zone;
                 target.node_group = node_group;
             }
-            candidates.push(candidate);
+            candidates.push((machine_id, candidate));
         }
-        let targets = drop_identity_conflicts(candidates, &mut skips);
+        let targets: Vec<_> = validation::validate(candidates, |id, reason, shared| {
+            skips.add(SkipReason::Invalid(reason), &id, shared);
+        })
+        .into_iter()
+        .map(|(_, target)| target)
+        .collect();
         if targets.is_empty() {
             return Err("no usable BMC targets found in NICo target source; check sites, metadata and provider permissions".into());
         }
@@ -342,11 +354,7 @@ impl NicoRestTargetSource {
 enum SkipReason {
     Decommissioned,
     MissingBmcMetadata,
-    InvalidBmcIp,
-    InvalidBmcMac,
-    InvalidHostname,
-    DuplicateBmcMac,
-    DuplicateBmcIp,
+    Invalid(Rejection),
 }
 
 impl SkipReason {
@@ -354,11 +362,7 @@ impl SkipReason {
         match self {
             Self::Decommissioned => "decommissioned or decommissioning",
             Self::MissingBmcMetadata => "missing BMC metadata",
-            Self::InvalidBmcIp => "missing, invalid, or unspecified BMC IP",
-            Self::InvalidBmcMac => "missing or invalid BMC MAC",
-            Self::InvalidHostname => "unusable hostname",
-            Self::DuplicateBmcMac => "BMC MAC shared with another machine",
-            Self::DuplicateBmcIp => "BMC IP shared with another machine",
+            Self::Invalid(reason) => reason.message(),
         }
     }
 }
@@ -400,62 +404,6 @@ impl Skips {
     fn count(&self, reason: SkipReason) -> usize {
         self.0.get(&reason).copied().unwrap_or_default()
     }
-}
-
-/// Drop every machine whose BMC MAC or IP is also claimed by another machine.
-/// The MAC is the machine's identity, so neither record of a conflict can be
-/// trusted; the rest of the fleet is still collected.
-fn drop_identity_conflicts(candidates: Vec<Candidate>, skips: &mut Skips) -> Vec<Target> {
-    // Claims include machines that fail a later field check: a record with a
-    // bad hostname or MAC still makes its BMC IP or MAC ambiguous.
-    let mut macs: HashMap<MacAddress, usize> = HashMap::new();
-    let mut ips: HashMap<IpAddr, usize> = HashMap::new();
-    for candidate in &candidates {
-        if let Some(mac) = candidate.mac {
-            *macs.entry(mac).or_default() += 1;
-        }
-        if let Some(ip) = candidate.ip {
-            *ips.entry(ip).or_default() += 1;
-        }
-    }
-    // The shared value is logged so the other record can be found in NICo.
-    let conflict = |target: &Target| {
-        if macs[&target.id()] > 1 {
-            Some((SkipReason::DuplicateBmcMac, Some(target.id().to_string())))
-        } else if ips[&target.bmc.ip] > 1 {
-            Some((SkipReason::DuplicateBmcIp, Some(target.bmc.ip.to_string())))
-        } else {
-            None
-        }
-    };
-    // A field-check reason takes precedence, so each machine is counted once.
-    let skipped: Vec<_> = candidates
-        .iter()
-        .map(|candidate| match &candidate.target {
-            Ok(target) => conflict(target),
-            Err(reason) => Some((*reason, None)),
-        })
-        .collect();
-    let mut targets = Vec::with_capacity(candidates.len());
-    for (candidate, skipped) in candidates.into_iter().zip(skipped) {
-        match (skipped, candidate.target) {
-            (Some((reason, shared_bmc)), _) => {
-                skips.add(reason, &candidate.machine_id, shared_bmc);
-            }
-            (None, Ok(target)) => targets.push(target),
-            (None, Err(_)) => unreachable!("a skipped candidate always has a reason"),
-        }
-    }
-    targets
-}
-
-/// One listed machine: the BMC identity it claims, and its target or the
-/// reason it is skipped.
-struct Candidate {
-    machine_id: String,
-    mac: Option<MacAddress>,
-    ip: Option<IpAddr>,
-    target: std::result::Result<Target, SkipReason>,
 }
 
 /// Turn a token endpoint response into a Bearer authorization header. Errors
@@ -633,17 +581,9 @@ impl Site {
     /// it never removes this site's machines from the snapshot.
     fn placement(&self) -> (Option<String>, Option<String>) {
         let site_id = super::safe_source_reference(&self.id);
-        let usable = |field, value| {
-            super::normalize_value(field, value)
-                .inspect_err(|error| {
-                    tracing::warn!(%site_id, reason = %error, "ignoring NICo site placement");
-                })
-                .ok()
-                .flatten()
-        };
         (
-            usable("compute_zone", self.compute_zone()),
-            usable("node_group", Some(self.name.clone())),
+            validation::placement(&site_id, "compute_zone", self.compute_zone()),
+            validation::placement(&site_id, "node_group", Some(self.name.clone())),
         )
     }
 
@@ -697,58 +637,25 @@ impl Machine {
     /// Decommissioned machines and machines without BMC metadata claim nothing;
     /// otherwise each BMC IP and MAC that parses is claimed, even when another
     /// field makes the machine unusable.
-    fn into_candidate(self, machine_id: String) -> Candidate {
-        let mut candidate = Candidate {
-            machine_id,
-            mac: None,
-            ip: None,
-            target: Err(SkipReason::Decommissioned),
-        };
+    fn into_candidate(self) -> std::result::Result<Candidate, SkipReason> {
         if self
             .status
             .as_deref()
             .is_some_and(|status| matches!(status, "Decommissioned" | "Decommissioning"))
         {
-            return candidate;
+            return Err(SkipReason::Decommissioned);
         }
-        // Missing metadata usually means the identity lacks provider access.
-        let Some(bmc) = self.metadata.and_then(|metadata| metadata.bmc_info) else {
-            candidate.target = Err(SkipReason::MissingBmcMetadata);
-            return candidate;
-        };
-        candidate.ip = bmc
-            .ip
-            .and_then(|ip| ip.parse::<IpAddr>().ok())
-            // `::ffff:a.b.c.d` is the IPv4 peer `a.b.c.d`. Canonicalize once so the
-            // duplicate and placeholder checks and the Redfish address agree.
-            .map(|ip| ip.to_canonical())
-            // An unspecified address is a placeholder, never a reachable BMC.
-            .filter(|ip| !ip.is_unspecified());
-        candidate.mac = bmc.mac.as_deref().and_then(super::models::parse_bmc_mac);
-        let (ip, mac, hostname) = (candidate.ip, candidate.mac, self.hostname);
-        candidate.target = (|| {
-            let ip = ip.ok_or(SkipReason::InvalidBmcIp)?;
-            let mac = mac.ok_or(SkipReason::InvalidBmcMac)?;
-            // An unusable hostname skips only this machine, before the record
-            // reaches the shared finalizer.
-            let name =
-                super::normalize_value("name", hostname.filter(|name| !name.trim().is_empty()))
-                    .map_err(|_| SkipReason::InvalidHostname)?;
-            Ok(Target {
-                kind: TargetKind::Compute,
-                name,
-                bmc: BmcEndpoint {
-                    ip,
-                    port: None,
-                    mac,
-                    credentials_profile: None,
-                },
-                compute_zone: None,
-                node_group: None,
-                labels: BTreeMap::new(),
-            })
-        })();
-        candidate
+        let bmc = self
+            .metadata
+            .and_then(|metadata| metadata.bmc_info)
+            .ok_or(SkipReason::MissingBmcMetadata)?;
+        Ok(Candidate::new(
+            TargetKind::Compute,
+            self.hostname,
+            bmc.ip.as_deref(),
+            None,
+            bmc.mac.as_deref(),
+        ))
     }
 }
 
@@ -1640,13 +1547,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn static_and_nico_discovery_keep_the_same_devices() {
+        use crate::static_source::discover_static_targets;
+
+        let mut rows: Vec<_> = (0..10).map(machine).collect();
+        rows[0]["hostname"] = "  ".into();
+        rows[0]["metadata"]["bmcInfo"]["ip"] = "::ffff:192.0.2.1".into();
+        rows[1]["metadata"]["bmcInfo"]["ip"] = "::".into();
+        rows[2]["metadata"]["bmcInfo"]["ip"] = "::ffff:0.0.0.0".into();
+        rows[3]["metadata"]["bmcInfo"]["mac"] = serde_json::Value::Null;
+        // An invalid row still claims its usable address.
+        rows[4]["metadata"]["bmcInfo"]["ip"] = "::ffff:192.0.2.4".into();
+        rows[5]["metadata"]["bmcInfo"]["ip"] = serde_json::Value::Null;
+        rows[6]["metadata"]["bmcInfo"]["mac"] = "020000000005".into();
+        rows[7]["hostname"] = "x".repeat(1025).into();
+        rows[8]["metadata"]["bmcInfo"]["mac"] = "00:11:22:33:4:5:6".into();
+        rows[9]["hostname"] = "  last  ".into();
+        let entries = rows
+            .iter()
+            .map(|row| {
+                let mut entry = row["metadata"]["bmcInfo"].clone();
+                entry["kind"] = "compute".into();
+                entry["name"] = row["hostname"].clone();
+                entry["node_group"] = "test-cluster".into();
+                entry["compute_zone"] = "usa-az-phoenix".into();
+                serde_json::from_value(entry).unwrap()
+            })
+            .collect();
+        let local = discover_static_targets(entries).unwrap();
+        assert_eq!(local.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 9]);
+        let local: Vec<_> = local.into_iter().map(|(_, target)| target).collect();
+        assert_eq!(local[0].bmc.ip.to_string(), "192.0.2.1");
+        assert_eq!(local[0].name, None);
+        assert_eq!(local[1].name.as_deref(), Some("last"));
+        let (source, _files, server) = fixture(vec![page(1, rows.len(), rows)]).await;
+        let remote = source.discover().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&*remote).unwrap(),
+            serde_json::to_value(local).unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn identity_conflicts_skip_only_the_conflicting_machines() {
         // The second machine repeats the first's MAC, IP, or IPv4-mapped IP;
         // a third, unrelated machine is still collected.
         for (key, value, reason) in [
-            ("mac", "02:00:00:00:00:00", SkipReason::DuplicateBmcMac),
-            ("ip", "192.0.2.1", SkipReason::DuplicateBmcIp),
-            ("ip", "::ffff:192.0.2.1", SkipReason::DuplicateBmcIp),
+            (
+                "mac",
+                "02:00:00:00:00:00",
+                SkipReason::Invalid(Rejection::DuplicateMac),
+            ),
+            (
+                "ip",
+                "192.0.2.1",
+                SkipReason::Invalid(Rejection::DuplicateAddress),
+            ),
+            (
+                "ip",
+                "::ffff:192.0.2.1",
+                SkipReason::Invalid(Rejection::DuplicateAddress),
+            ),
         ] {
             let first = machine(0);
             let mut second = machine(1);
@@ -1684,33 +1646,11 @@ mod tests {
         }
     }
 
-    fn target(index: usize, mac: &str, ip: &str) -> Candidate {
-        let target = Target {
-            kind: TargetKind::Compute,
-            name: None,
-            bmc: BmcEndpoint {
-                ip: ip.parse().unwrap(),
-                port: None,
-                mac: mac.parse().unwrap(),
-                credentials_profile: None,
-            },
-            compute_zone: None,
-            node_group: None,
-            labels: BTreeMap::new(),
-        };
-        Candidate {
-            machine_id: format!("machine-{index}"),
-            mac: Some(target.bmc.mac),
-            ip: Some(target.bmc.ip),
-            target: Ok(target),
-        }
-    }
-
-    fn failed(candidate: Candidate, reason: SkipReason) -> Candidate {
-        Candidate {
-            target: Err(reason),
-            ..candidate
-        }
+    fn target(index: usize, mac: &str, ip: &str) -> (String, Candidate) {
+        (
+            format!("machine-{index}"),
+            Candidate::new(TargetKind::Compute, None, Some(ip), None, Some(mac)),
+        )
     }
 
     #[test]
@@ -1734,28 +1674,33 @@ mod tests {
             // machine-5 has a bad hostname and claims machine-6's MAC;
             // machine-7 has a bad MAC and claims machine-8's IP. Each failed
             // machine keeps its own reason; its partner is dropped as a conflict.
-            failed(
-                target(5, "02:00:00:00:00:06", "192.0.2.5"),
-                SkipReason::InvalidHostname,
+            (
+                "machine-5".into(),
+                Candidate::new(
+                    TargetKind::Compute,
+                    Some("x".repeat(1025)),
+                    Some("192.0.2.5"),
+                    None,
+                    Some("02:00:00:00:00:06"),
+                ),
             ),
             target(6, "02:00:00:00:00:06", "192.0.2.6"),
-            Candidate {
-                mac: None,
-                ..failed(
-                    target(7, "02:00:00:00:00:07", "192.0.2.8"),
-                    SkipReason::InvalidBmcMac,
-                )
-            },
+            target(7, "invalid", "192.0.2.8"),
             target(8, "02:00:00:00:00:08", "192.0.2.8"),
         ];
-        let kept = drop_identity_conflicts(candidates, &mut skips);
+        let kept = validation::validate(candidates, |id, reason, shared| {
+            skips.add(SkipReason::Invalid(reason), &id, shared);
+        });
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].bmc.mac.to_string(), "02:00:00:00:00:04");
+        assert_eq!(kept[0].1.bmc.mac.to_string(), "02:00:00:00:00:04");
         assert_eq!(skips.count(SkipReason::MissingBmcMetadata), 5);
-        assert_eq!(skips.count(SkipReason::InvalidHostname), 1);
-        assert_eq!(skips.count(SkipReason::InvalidBmcMac), 1);
-        assert_eq!(skips.count(SkipReason::DuplicateBmcMac), 3);
-        assert_eq!(skips.count(SkipReason::DuplicateBmcIp), 3);
+        assert_eq!(skips.count(SkipReason::Invalid(Rejection::Name)), 1);
+        assert_eq!(skips.count(SkipReason::Invalid(Rejection::Mac)), 1);
+        assert_eq!(skips.count(SkipReason::Invalid(Rejection::DuplicateMac)), 3);
+        assert_eq!(
+            skips.count(SkipReason::Invalid(Rejection::DuplicateAddress)),
+            3
+        );
         assert_eq!(skips.total(), 13);
     }
 

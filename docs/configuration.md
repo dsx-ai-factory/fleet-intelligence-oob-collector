@@ -28,9 +28,13 @@ Run `bmc-collector discover --config config.toml` to inspect the selected device
 ]
 ```
 
-For static TOML, check stderr for warnings even when `discover` exits with code `0`. Discovery and collection skip entries with malformed IP or MAC strings, blank or overlong names or placement values, and every entry sharing a BMC MAC. Each warning identifies the entry by its zero-based index, so `targets[1]` means the second entry. The summary reports configured, discovered, and skipped counts. Standard output contains only the JSON array of usable devices.
+Check stderr for warnings even when `discover` exits with code `0`. Static and NICo discovery skip devices with a missing or invalid BMC IP or MAC, an unspecified IP such as `0.0.0.0` or `::`, port zero, or a name longer than 1024 bytes after trimming. Blank names are treated as absent. Invalid placement values are dropped individually. A static target then inherits any configured placement defaults.
 
-If no usable targets remain, `discover` exits with code `1` and writes no JSON. Invalid TOML, missing required fields, incorrect field types, and invalid global settings still fail the entire load. Collection also requires valid labels and credentials for the retained devices. Helm validation and `render-nico-config` remain strict.
+Discovery skips every device sharing a BMC MAC or the same IP and effective port. An omitted port counts as `443` for this check. For example, `192.0.2.1` and `::ffff:192.0.2.1` identify the same IP. Two BMCs can share that IP if they have distinct MACs and different ports. A device with a bad MAC still counts toward address conflicts, and a device with a bad IP still counts toward MAC conflicts.
+
+For static TOML, warnings identify entries by their zero-based index, so `targets[1]` means the second entry. The summary reports configured, discovered, and skipped counts. Standard output contains only the JSON array of usable devices. If none remain, `discover` exits with code `1` and writes no JSON.
+
+Invalid TOML, incorrect field types, unknown fields, and invalid global settings still fail the entire load. Collection requires valid labels and credentials for the retained devices. Helm validation and `render-nico-config` remain strict.
 
 NICo REST discovery and its OAuth2 token requests share the optional forward-proxy settings under `targetSource.proxy`. This route is separate from backend egress, static BMC forward proxies, and the NICo mTLS BMC proxy. Leave it disabled for direct discovery access. When running the CLI directly, export `FLEETINT_TARGET_SOURCE_HTTP_PROXY`, `FLEETINT_TARGET_SOURCE_HTTPS_PROXY`, and optional `FLEETINT_TARGET_SOURCE_NO_PROXY`; unset proxy URLs mean direct access. See [proxy and TLS](#proxy-and-tls) for a complete values example.
 
@@ -77,7 +81,7 @@ With organization-wide discovery, the collector matches each returned machine to
 | `missing or invalid BMC MAC` | The machine's BMC MAC. |
 | `unusable hostname` | The hostname, which must be at most 1024 bytes. |
 | `BMC MAC shared with another machine` | The record that reports the same MAC, given as `shared_bmc`. Neither machine is collected until one record is corrected, because either could be wrong. |
-| `BMC IP shared with another machine` | The record that reports the same IP, given as `shared_bmc`. Neither machine is collected until one record is corrected. |
+| `BMC address shared with another machine` | The record that reports the same IP and effective port, given as `shared_bmc`. Neither machine is collected until one record is corrected. |
 
 If a site's name or location can't be used as a node group or compute zone, the collector logs a warning and leaves that value unset for the site's machines. Each successful discovery logs one `NICo discovery completed` line with site, machine, target, and skipped-machine counts.
 

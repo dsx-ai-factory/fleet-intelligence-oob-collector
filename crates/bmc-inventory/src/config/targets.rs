@@ -265,7 +265,7 @@ struct Config {
     #[serde(default)]
     credentials: Option<CredentialsConfig>,
     #[serde(default)]
-    targets: Vec<StaticTargetConfig>,
+    targets: Vec<toml::Spanned<StaticTargetConfig>>,
     #[serde(default)]
     target_source: SourceSelection,
 }
@@ -369,6 +369,15 @@ struct ParsedConfig {
 fn parse_static_parts(contents: &str, path: &str) -> Result<ParsedConfig, Box<dyn Error>> {
     let config = parse_raw_config(contents, path)?;
     require_static_targets(&config, path)?;
+    for entry in &config.targets {
+        if let Some(field) = entry.get_ref().missing_field() {
+            let line = contents[..entry.span().start].matches('\n').count() + 1;
+            return Err(format!(
+                "invalid TOML config {path} at line {line}: missing field `{field}`"
+            )
+            .into());
+        }
+    }
     prepare_config(config, path)
 }
 
@@ -503,7 +512,11 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
         .map(|credentials| credentials.resolve_path(config_dir))
         .transpose()?;
     Ok(ParsedConfig {
-        targets: config.targets,
+        targets: config
+            .targets
+            .into_iter()
+            .map(toml::Spanned::into_inner)
+            .collect(),
         source: config.target_source,
         settings: TargetConfig {
             credentials_file,

@@ -16,6 +16,7 @@ pub mod credentials;
 pub mod models;
 pub mod nico_source;
 pub mod static_source;
+mod validation;
 
 pub use credentials::{BasicAuthCredentials, CredentialStore, CredentialsConfig};
 pub use models::{BmcEndpoint, OAuth2Config, Target, TargetKind, TargetSnapshot};

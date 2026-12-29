@@ -150,6 +150,69 @@ async fn static_discovery_keeps_healthy_targets_and_writes_only_json_to_stdout()
 }
 
 #[tokio::test]
+async fn static_discovery_checks_effective_ports_and_drops_invalid_optional_placement() {
+    let directory = ConfigDirectory::new();
+    let config = directory.0.join("config.toml");
+    std::fs::write(
+        &config,
+        r#"
+        node_group = "fallback"
+        [credentials]
+        file = "unused.json"
+
+        [[targets]]
+        ip = "192.0.2.1"
+        [[targets]]
+        mac = "02:00:00:00:00:02"
+        [[targets]]
+        ip = "192.0.2.3"
+        mac = "02:00:00:00:00:03"
+        port = 0
+        [[targets]]
+        ip = "192.0.2.4"
+        mac = "02:00:00:00:00:04"
+        [[targets]]
+        ip = "::ffff:192.0.2.4"
+        port = 443
+        mac = "02:00:00:00:00:05"
+        [[targets]]
+        ip = "192.0.2.4"
+        port = 8443
+        mac = "02:00:00:00:00:06"
+        name = " "
+        node_group = ""
+        compute_zone = "  "
+        [[targets]]
+        ip = "192.0.2.4"
+        port = 9443
+        mac = "02:00:00:00:00:07"
+    "#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
+        .env("RUST_LOG", "info")
+        .args(["discover", "--config"])
+        .arg(config)
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("skipping static target").count(),
+        5,
+        "{stderr}"
+    );
+    let targets: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["bmc"]["port"], 8443);
+    assert_eq!(targets[1]["bmc"]["port"], 9443);
+    assert_eq!(targets[0]["node_group"], "fallback");
+    assert!(targets[0]["name"].is_null());
+    assert!(targets[0]["compute_zone"].is_null());
+}
+
+#[tokio::test]
 async fn renderer_rejects_discovery_config_before_writing_or_contacting_the_api() {
     let directory = ConfigDirectory::new();
     let output_path = directory.0.join("health.toml");
