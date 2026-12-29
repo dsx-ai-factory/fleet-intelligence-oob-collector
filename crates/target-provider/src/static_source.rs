@@ -3,13 +3,15 @@
 
 //! Static target configuration parsing and discovery.
 
-use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::{BmcEndpoint, Target, TargetKind, TargetSnapshot, TargetSource, TargetSourceError};
+use super::{
+    BmcEndpoint, Target, TargetKind, TargetSnapshot, TargetSource, TargetSourceError,
+    normalize_value,
+};
 
 /// Static discovery settings for one target, without resolved BMC credentials.
 /// Deserialize these records from the target section of a caller's configuration.
@@ -24,7 +26,8 @@ pub struct StaticTargetConfig {
     compute_zone: Option<String>,
     #[serde(default)]
     node_group: Option<String>,
-    ip: IpAddr,
+    // Parse values per record so one malformed address cannot abort TOML decoding.
+    ip: String,
     #[serde(default)]
     port: Option<u16>,
     mac: String,
@@ -35,20 +38,27 @@ pub struct StaticTargetConfig {
 }
 
 impl StaticTargetConfig {
+    fn mac(&self) -> Option<mac_address::MacAddress> {
+        super::models::parse_bmc_mac(self.mac.trim())
+    }
+
     fn into_target(self, context: &str) -> Result<Target, TargetSourceError> {
-        let mac = self.mac;
-        if mac.trim().is_empty() {
+        if self.mac.trim().is_empty() {
             return Err(format!("{context}.mac cannot be blank").into());
         }
-        let mac = super::models::parse_bmc_mac(mac.trim())
+        let mac = self
+            .mac()
             .ok_or_else(|| format!("{context}.mac is invalid"))?;
         Ok(Target {
             kind: self.kind.unwrap_or_default(),
-            name: self.name,
-            compute_zone: self.compute_zone,
-            node_group: self.node_group,
+            name: normalize_value(&format!("{context}.name"), self.name)?,
+            compute_zone: normalize_value(&format!("{context}.compute_zone"), self.compute_zone)?,
+            node_group: normalize_value(&format!("{context}.node_group"), self.node_group)?,
             bmc: BmcEndpoint {
-                ip: self.ip,
+                ip: self
+                    .ip
+                    .parse()
+                    .map_err(|_| format!("{context}.ip is invalid"))?,
                 port: self.port,
                 mac,
                 credentials_profile: self.credentials_profile,
@@ -56,6 +66,42 @@ impl StaticTargetConfig {
             labels: self.labels,
         })
     }
+}
+
+/// Keep original configuration indices for downstream validation errors.
+/// Configuration tools use the strict `StaticTargetSource::from_config` instead.
+pub fn discover_static_targets(
+    entries: Vec<StaticTargetConfig>,
+) -> Result<Vec<(usize, Target)>, TargetSourceError> {
+    // Count identities before validating addresses. A broken address must not
+    // make another record with the same credential identity authoritative.
+    let mut counts = HashMap::new();
+    for mac in entries.iter().filter_map(StaticTargetConfig::mac) {
+        *counts.entry(mac).or_insert(0usize) += 1;
+    }
+    let configured = entries.len();
+    let mut targets = Vec::with_capacity(configured);
+    for (index, entry) in entries.into_iter().enumerate() {
+        let context = format!("targets[{index}]");
+        match entry.into_target(&context) {
+            Ok(target) if counts[&target.id()] > 1 => {
+                tracing::warn!("skipping static target: {context}.mac is duplicated");
+            }
+            Ok(target) => targets.push((index, target)),
+            Err(error) => tracing::warn!("skipping static target: {error}"),
+        }
+    }
+    let discovered = targets.len();
+    tracing::info!(
+        configured,
+        discovered,
+        skipped = configured - discovered,
+        "static discovery completed"
+    );
+    if targets.is_empty() {
+        return Err("no usable BMC targets in static configuration".into());
+    }
+    Ok(targets)
 }
 
 /// A single parsed static configuration snapshot. File reloads are owned by
@@ -143,6 +189,22 @@ mod tests {
             &targets,
             &source.discover().await.unwrap()
         ));
+    }
+
+    #[test]
+    fn discovery_skips_every_duplicate_and_keeps_original_indices() {
+        let config = serde_json::from_value(json!([
+            { "ip": "192.0.2.1", "mac": "AA:BB:CC:DD:EE:FF" },
+            { "ip": "192.0.2.2", "mac": "02:00:00:00:00:02", "name": " " },
+            { "ip": "192.0.2.3", "mac": "02:00:00:00:00:03" },
+            { "ip": "192.0.2.4", "mac": "aabbccddeeff" },
+            { "ip": "192.0.2.5", "mac": "aa-bb-cc-dd-ee-ff" }
+        ]))
+        .unwrap();
+        let targets = discover_static_targets(config).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0, 2);
+        assert_eq!(targets[0].1.id().to_string(), "02:00:00:00:00:03");
     }
 
     #[test]

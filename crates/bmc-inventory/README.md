@@ -16,7 +16,7 @@ target_provider::Target
 
 Each observation is identified by its required configured BMC MAC in `source.mac`, formatted as uppercase colon-separated text. The collector gathers managers, systems, processors, memory modules, storage/drives, secure boot, chassis, PCIe devices, power supplies, firmware, fabrics, and switches.
 
-Before collection, `target_provider::TargetSource` discovers devices. Each device owns its name, kind, placement, and labels, with a `bmc` field for its management connection. The collector's `config::TargetConfig` applies defaults, validates labels and identities, and resolves static BMC credentials. NICo targets use the authenticated BMC proxy. Inventory uses the resulting `ResolvedTarget` records, and the runtime derives attestation inputs from them. See the [implementation notes](../../CONTRIBUTING.md#implementation-notes) for the provider contract.
+Before collection, `target_provider` discovers devices. Static discovery retains each usable device’s original configuration index so a credential or label error still identifies the correct entry after filtering. Each device owns its name, kind, placement, and labels, with a `bmc` field for its management connection. The collector's `config::TargetConfig` applies defaults, validates labels and identities, and resolves static BMC credentials. NICo targets use the authenticated BMC proxy. Inventory uses the resulting `ResolvedTarget` records, and the runtime derives attestation inputs from them. See the [implementation notes](../../CONTRIBUTING.md#implementation-notes) for the provider contract.
 
 A configured target name provides a display label. System hostnames come from the Redfish ComputerSystem resource.
 

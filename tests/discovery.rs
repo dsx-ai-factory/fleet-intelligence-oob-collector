@@ -91,6 +91,65 @@ async fn discover_needs_neither_passwords_nor_hardware_access() {
 }
 
 #[tokio::test]
+async fn static_discovery_keeps_healthy_targets_and_writes_only_json_to_stdout() {
+    let directory = ConfigDirectory::new();
+    let config = directory.0.join("config.toml");
+    let invalid = r#"
+        [credentials]
+        file = "missing.json"
+        [[targets]]
+        ip = "192.0.2.1"
+        mac = "00:11:22:33:4:5:6"
+        [[targets]]
+        ip = "private-invalid-address"
+        mac = "02:00:00:00:00:02"
+        [[targets]]
+        ip = "192.0.2.3"
+        mac = "02-00-00-00-00-02"
+    "#;
+    let valid = r#"
+        [[targets]]
+        ip = "2001:db8::4"
+        mac = "02:00:00:00:00:04"
+        [[targets]]
+        ip = "192.0.2.5"
+        mac = "02:00:00:00:00:05"
+    "#;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bmc-collector"));
+    command
+        .env("RUST_LOG", "info")
+        .args(["discover", "--config"])
+        .arg(&config);
+    std::fs::write(&config, format!("{invalid}{valid}")).unwrap();
+    let output = command.output().await.unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let targets: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["bmc"]["ip"], "2001:db8::4");
+    assert_eq!(targets[1]["bmc"]["ip"], "192.0.2.5");
+    assert_eq!(stderr.matches("skipping static target").count(), 3);
+    for field in ["targets[0].mac", "targets[1].ip", "targets[2].mac"] {
+        assert!(stderr.contains(field), "{stderr}");
+    }
+    assert!(!stderr.contains("private-invalid-address"));
+
+    for input in [invalid, "[[targets]", &format!("unknown = true\n{valid}")] {
+        std::fs::write(&config, input).unwrap();
+        let output = command.output().await.unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains("private-invalid-address"));
+        if input == invalid {
+            assert!(stderr.contains("no usable BMC targets"), "{stderr}");
+        } else {
+            assert!(stderr.contains("invalid TOML config"), "{stderr}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn renderer_rejects_discovery_config_before_writing_or_contacting_the_api() {
     let directory = ConfigDirectory::new();
     let output_path = directory.0.join("health.toml");

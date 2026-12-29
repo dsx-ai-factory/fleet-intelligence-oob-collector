@@ -28,7 +28,7 @@ use target_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
 use target_provider::credentials::{CredentialStore, CredentialsConfig};
 use target_provider::nico_source::{NicoRestConfig, NicoRestTargetSource};
 use target_provider::normalize_value as normalize_config_value;
-use target_provider::static_source::StaticTargetConfig;
+use target_provider::static_source::{StaticTargetConfig, discover_static_targets};
 use target_provider::{StaticTargetSource, Target, TargetSource};
 
 const MAX_NICO_LABELS: usize = 32;
@@ -199,12 +199,12 @@ impl TargetConfig {
             ),
             None => None,
         };
-        self.resolve_targets(&targets, credentials.as_ref())
+        self.resolve_targets(targets.iter().enumerate(), credentials.as_ref())
     }
 
-    fn resolve_targets(
+    fn resolve_targets<'a>(
         &self,
-        targets: &[Target],
+        targets: impl ExactSizeIterator<Item = (usize, &'a Target)>,
         credentials: Option<&CredentialStore>,
     ) -> Result<CollectorConfig, Box<dyn Error>> {
         Ok(CollectorConfig {
@@ -335,15 +335,12 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
     )
     .await
     .map_err(|error| error as Box<dyn Error>)?;
-    let config = parsed.into_static()?;
-    let targets = config
-        .source
-        .discover()
-        .await
-        .map_err(|error| error as Box<dyn Error>)?;
-    config
-        .settings
-        .resolve_targets(&targets, Some(&credentials))
+    let targets =
+        discover_static_targets(parsed.targets).map_err(|error| error as Box<dyn Error>)?;
+    parsed.settings.resolve_targets(
+        targets.iter().map(|(index, target)| (*index, target)),
+        Some(&credentials),
+    )
 }
 
 pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
@@ -357,9 +354,10 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
     )
     .map_err(|error| error as Box<dyn Error>)?;
     let config = parsed.into_static()?;
-    config
-        .settings
-        .resolve_targets(config.source.targets(), Some(&credentials))
+    config.settings.resolve_targets(
+        config.source.targets().iter().enumerate(),
+        Some(&credentials),
+    )
 }
 
 struct ParsedConfig {
@@ -401,10 +399,13 @@ impl ParsedConfig {
                             .into(),
                     );
                 }
-                let config = self.into_static()?;
+                let targets = discover_static_targets(self.targets)
+                    .map_err(|error| error as Box<dyn Error>)?;
                 Ok(SourceConfig {
-                    source: Box::new(config.source),
-                    settings: config.settings,
+                    source: Box::new(StaticTargetSource::new(
+                        targets.into_iter().map(|(_, target)| target).collect(),
+                    )),
+                    settings: self.settings,
                 })
             }
         }
@@ -521,15 +522,14 @@ fn require_targets(targets: &[Target]) -> Result<(), Box<dyn Error>> {
 }
 
 // Apply the same defaults, credential rules, and derived labels to every source.
-fn resolve_targets(
-    targets: &[Target],
+fn resolve_targets<'a>(
+    targets: impl ExactSizeIterator<Item = (usize, &'a Target)>,
     credentials: Option<&CredentialStore>,
     defaults: &TargetDefaults,
 ) -> Result<Vec<ResolvedTarget>, Box<dyn Error>> {
-    require_targets(targets)?;
     let mut macs = HashSet::new();
     let mut resolved = Vec::with_capacity(targets.len());
-    for (index, target) in targets.iter().enumerate() {
+    for (index, target) in targets {
         let context = format!("targets[{index}]");
         let identity = format!("{context} (BMC {})", target.id());
         let (username, password) = if let Some(credentials) = credentials {
@@ -1482,14 +1482,13 @@ mod tests {
         assert_eq!(discovered[0].compute_zone.as_deref(), Some("zone-a"));
         assert_eq!(discovered[0].name, target.name);
         assert_eq!(discovered[0].compute_zone, target.compute_zone);
-        // A blank value fails both paths the same way instead of only collection.
-        let blank = with_test_credentials(
-            "[[targets]]\nip='192.0.2.1'\nmac='00:11:22:33:44:55'\ncredentials_profile='bmc'\nnode_group='  '\n",
-        );
-        let selected = parse_config_parts(&blank, "config.toml")
-            .unwrap()
-            .into_source()
-            .unwrap();
+        // A provider returning a blank value fails both paths the same way.
+        let mut invalid = provider_target();
+        invalid.node_group = Some("  ".into());
+        let selected = SourceConfig {
+            settings: selected.settings,
+            source: Box::new(ProviderSource(vec![invalid].into())),
+        };
         let discover_error = selected.discover().await.unwrap_err().to_string();
         let collection_error = selected
             .settings
@@ -1763,6 +1762,44 @@ mod tests {
                 Some(directory.join("credentials.json"))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_skips_bad_addresses_before_resolving_profiles_and_renderer_stays_strict() {
+        let input = r#"
+            [[targets]]
+            ip = "invalid"
+            mac = "02:00:00:00:00:01"
+            credentials_profile = "missing"
+            [[targets]]
+            ip = "192.0.2.2"
+            mac = "bad"
+            [[targets]]
+            ip = "192.0.2.3"
+            mac = "02:00:00:00:00:03"
+            credentials_profile = "bmc"
+        "#;
+        let path = write_test_config("partial-static", input);
+        let _cleanup = TestFileCleanup(path.clone());
+        let path = path.to_str().unwrap();
+        let config = load_config_async(path).await.unwrap();
+        assert_eq!(config.targets.len(), 1);
+        assert_eq!(config.targets[0].mac.to_string(), "02:00:00:00:00:03");
+        assert_eq!(config.targets[0].username, "admin");
+        assert!(
+            load_config(path)
+                .unwrap_err()
+                .to_string()
+                .contains("targets[0].ip")
+        );
+
+        let missing = input.replace("bmc", "unknown");
+        std::fs::write(path, with_test_credentials(&missing)).unwrap();
+        let error = load_config_async(path).await.unwrap_err().to_string();
+        assert!(
+            error.contains("targets[2]") && error.contains("unknown credentials_profile"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

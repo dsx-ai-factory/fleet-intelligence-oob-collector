@@ -6,7 +6,7 @@ A `Target` represents one managed device. It owns the kind, name, compute zone, 
 
 `TargetSource::discover` returns an immutable `TargetSnapshot` shared across consumers. A failed listing returns an error. The caller owns file reloads and chooses when to start a new discovery.
 
-- `StaticTargetSource::from_config` converts flat `StaticTargetConfig` records from `[[targets]]` into devices. It requires a valid MAC for every BMC.
+- `discover_static_targets` filters invalid addresses, invalid device placement and names, and all records with conflicting MAC identities. It preserves the original indices for diagnostics and returns an error if no usable devices remain. Configuration tools use `StaticTargetSource::from_config` to reject invalid entries immediately.
 - `NicoRestTargetSource` authenticates with OAuth2, checks site scope, reads paginated machine metadata, and maps each eligible machine to a compute target. The collector configures the NICo BMC proxy separately.
 
 `write_discovery_json` writes an array of targets. Each record contains device metadata and a nested `bmc` object with `ip`, `port`, `mac`, and `credentials_profile`. An unspecified port or profile is `null`. Discovery never needs the BMC credentials file.

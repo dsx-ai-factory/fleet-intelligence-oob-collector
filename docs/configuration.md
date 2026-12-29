@@ -28,6 +28,10 @@ Run `bmc-collector discover --config config.toml` to inspect the selected device
 ]
 ```
 
+For static TOML, check stderr for warnings even when `discover` exits with code `0`. Discovery and collection skip entries with malformed IP or MAC strings, blank or overlong names or placement values, and every entry sharing a BMC MAC. Each warning identifies the entry by its zero-based index, so `targets[1]` means the second entry. The summary reports configured, discovered, and skipped counts. Standard output contains only the JSON array of usable devices.
+
+If no usable targets remain, `discover` exits with code `1` and writes no JSON. Invalid TOML, missing required fields, incorrect field types, and invalid global settings still fail the entire load. Collection also requires valid labels and credentials for the retained devices. Helm validation and `render-nico-config` remain strict.
+
 NICo REST discovery and its OAuth2 token requests share the optional forward-proxy settings under `targetSource.proxy`. This route is separate from backend egress, static BMC forward proxies, and the NICo mTLS BMC proxy. Leave it disabled for direct discovery access. When running the CLI directly, export `FLEETINT_TARGET_SOURCE_HTTP_PROXY`, `FLEETINT_TARGET_SOURCE_HTTPS_PROXY`, and optional `FLEETINT_TARGET_SOURCE_NO_PROXY`; unset proxy URLs mean direct access. See [proxy and TLS](#proxy-and-tls) for a complete values example.
 
 Static targets are the default and connect directly to BMCs. The BMC proxy is specific to the NICo target source. To discover compute-host BMCs through NICo, omit `inventory.targets` and configure:
