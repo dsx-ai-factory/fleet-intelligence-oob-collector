@@ -623,7 +623,7 @@ impl Machine {
             tracing::warn!(
                 source = "nico",
                 machine_id,
-                name = self.hostname.as_deref().map(crate::safe_source_reference),
+                name = self.hostname.as_deref().and_then(crate::diagnostic_name),
                 reason = "missing BMC metadata",
                 "skipping target"
             );

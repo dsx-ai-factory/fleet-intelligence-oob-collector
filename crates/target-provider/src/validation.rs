@@ -72,7 +72,7 @@ impl Skipped {
                 "static"
             },
             machine_id,
-            name = self.name.as_deref().map(crate::safe_source_reference),
+            name = self.name.as_deref().and_then(crate::diagnostic_name),
             mac = self.mac,
             ip = self.ip,
             port = self.port,

@@ -72,6 +72,15 @@ pub fn write_discovery_json(
     Ok(())
 }
 
+// Check the original name before formatting can hide URL delimiters but
+// leave userinfo or query values readable in a warning.
+pub(crate) fn diagnostic_name(name: &str) -> Option<String> {
+    if name.contains("//") || name.contains(r"\\") || name.contains(['@', '?']) {
+        return None;
+    }
+    Some(safe_source_reference(name))
+}
+
 // Bound and sanitize provider identifiers before including them in diagnostics.
 pub(crate) fn safe_source_reference(id: &str) -> String {
     id.chars()

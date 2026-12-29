@@ -34,7 +34,7 @@ Device names are optional. Discovery trims surrounding whitespace and treats bla
 
 Discovery skips every device sharing a BMC MAC or the same IP and effective port. An omitted port counts as `443` for this check. For example, `192.0.2.1` and `::ffff:192.0.2.1` identify the same IP. Two BMCs can share that IP if they have distinct MACs and different ports. A device with a bad MAC still counts toward address conflicts, and a device with a bad IP still counts toward MAC conflicts.
 
-Each `skipping target` warning includes the source and reason, plus the device name, MAC, IP, and configured port when available. The collector omits arbitrary text in malformed address fields. NICo warnings also include the machine ID. The static discovery summary reports configured, discovered, and skipped counts. Standard output contains only the JSON array of usable devices. If none remain, `discover` exits with code `1` and writes no JSON.
+Each `skipping target` warning includes the source and reason, plus the device name, MAC, IP, and configured port when available. The collector omits URL-like device names and arbitrary text in malformed address fields from warnings. NICo warnings also include the machine ID. The static discovery summary reports configured, discovered, and skipped counts. Standard output contains only the JSON array of usable devices. If none remain, `discover` exits with code `1` and writes no JSON.
 
 Invalid TOML, incorrect field types, unknown fields, and invalid global settings still fail the entire load. Collection requires valid labels and credentials for the retained devices. Helm validation and `render-nico-config` remain strict.
 
