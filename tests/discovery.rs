@@ -128,10 +128,7 @@ async fn static_discovery_keeps_healthy_targets_and_writes_only_json_to_stdout()
     assert_eq!(targets.len(), 2);
     assert_eq!(targets[0]["bmc"]["ip"], "2001:db8::4");
     assert_eq!(targets[1]["bmc"]["ip"], "192.0.2.5");
-    assert_eq!(stderr.matches("skipping static target").count(), 3);
-    for field in ["targets[0].mac", "targets[1].ip", "targets[2].mac"] {
-        assert!(stderr.contains(field), "{stderr}");
-    }
+    assert_eq!(stderr.matches("skipping target").count(), 3);
     assert!(!stderr.contains("private-invalid-address"));
 
     for input in [invalid, "[[targets]", &format!("unknown = true\n{valid}")] {
@@ -198,11 +195,7 @@ async fn static_discovery_checks_effective_ports_and_drops_invalid_optional_plac
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(
-        stderr.matches("skipping static target").count(),
-        5,
-        "{stderr}"
-    );
+    assert_eq!(stderr.matches("skipping target").count(), 5, "{stderr}");
     let targets: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(targets.len(), 2);
     assert_eq!(targets[0]["bmc"]["port"], 8443);

@@ -315,10 +315,10 @@ impl NicoRestTargetSource {
                 .get(machine.site_id.as_str())
                 .cloned()
                 .unwrap_or_default();
-            let mut candidate = match machine.into_candidate() {
+            let mut candidate = match machine.into_candidate(&machine_id) {
                 Ok(candidate) => candidate,
                 Err(reason) => {
-                    skips.add(reason, &machine_id, None);
+                    skips.add(reason);
                     continue;
                 }
             };
@@ -328,8 +328,9 @@ impl NicoRestTargetSource {
             }
             candidates.push((machine_id, candidate));
         }
-        let targets: Vec<_> = validation::validate(candidates, |id, reason, shared| {
-            skips.add(SkipReason::Invalid(reason), &id, shared);
+        let targets: Vec<_> = validation::validate(candidates, |id, skipped| {
+            skips.add(SkipReason::Invalid(skipped.reason));
+            skipped.warn(Some(&id));
         })
         .into_iter()
         .map(|(_, target)| target)
@@ -357,42 +358,11 @@ enum SkipReason {
     Invalid(Rejection),
 }
 
-impl SkipReason {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Decommissioned => "decommissioned or decommissioning",
-            Self::MissingBmcMetadata => "missing BMC metadata",
-            Self::Invalid(reason) => reason.message(),
-        }
-    }
-}
-
-/// Skipped-machine counts by reason. Each skip is logged as it happens.
 #[derive(Default)]
 struct Skips(std::collections::BTreeMap<SkipReason, usize>);
 
 impl Skips {
-    /// Log one line for the machine and count it. Decommissioning is expected
-    /// lifecycle state, so it is logged at debug level; every other reason is a
-    /// NICo record to fix. `shared_bmc` names the MAC or IP of a conflict.
-    fn add(&mut self, reason: SkipReason, machine_id: &str, shared_bmc: Option<String>) {
-        let reason_text = reason.as_str();
-        match (reason, shared_bmc) {
-            (SkipReason::Decommissioned, _) => {
-                tracing::debug!(machine_id, reason = reason_text, "skipping NICo machine");
-            }
-            (_, Some(shared_bmc)) => {
-                tracing::warn!(
-                    machine_id,
-                    reason = reason_text,
-                    shared_bmc,
-                    "skipping NICo machine"
-                );
-            }
-            (_, None) => {
-                tracing::warn!(machine_id, reason = reason_text, "skipping NICo machine");
-            }
-        }
+    fn add(&mut self, reason: SkipReason) {
         *self.0.entry(reason).or_default() += 1;
     }
 
@@ -637,18 +607,30 @@ impl Machine {
     /// Decommissioned machines and machines without BMC metadata claim nothing;
     /// otherwise each BMC IP and MAC that parses is claimed, even when another
     /// field makes the machine unusable.
-    fn into_candidate(self) -> std::result::Result<Candidate, SkipReason> {
+    fn into_candidate(self, machine_id: &str) -> std::result::Result<Candidate, SkipReason> {
         if self
             .status
             .as_deref()
             .is_some_and(|status| matches!(status, "Decommissioned" | "Decommissioning"))
         {
+            tracing::debug!(
+                source = "nico",
+                machine_id,
+                reason = "decommissioned or decommissioning",
+                "skipping target"
+            );
             return Err(SkipReason::Decommissioned);
         }
-        let bmc = self
-            .metadata
-            .and_then(|metadata| metadata.bmc_info)
-            .ok_or(SkipReason::MissingBmcMetadata)?;
+        let Some(bmc) = self.metadata.and_then(|metadata| metadata.bmc_info) else {
+            tracing::warn!(
+                source = "nico",
+                machine_id,
+                name = self.hostname.as_deref().map(crate::safe_source_reference),
+                reason = "missing BMC metadata",
+                "skipping target"
+            );
+            return Err(SkipReason::MissingBmcMetadata);
+        };
         Ok(Candidate::new(
             TargetKind::Compute,
             self.hostname,
@@ -1657,12 +1639,8 @@ mod tests {
     #[test]
     fn skips_are_counted_once_per_machine_by_reason() {
         let mut skips = Skips::default();
-        for index in 0..5 {
-            skips.add(
-                SkipReason::MissingBmcMetadata,
-                &format!("missing-{index}"),
-                None,
-            );
+        for _ in 0..5 {
+            skips.add(SkipReason::MissingBmcMetadata);
         }
         // machine-0 and machine-1 share a MAC and an IP; machine-2 and machine-3
         // share only an IP; machine-4 is unique.
@@ -1679,8 +1657,9 @@ mod tests {
             target(7, "invalid", "192.0.2.8"),
             target(8, "02:00:00:00:00:08", "192.0.2.8"),
         ];
-        let kept = validation::validate(candidates, |id, reason, shared| {
-            skips.add(SkipReason::Invalid(reason), &id, shared);
+        let kept = validation::validate(candidates, |id, skipped| {
+            skips.add(SkipReason::Invalid(skipped.reason));
+            skipped.warn(Some(&id));
         });
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].1.bmc.mac.to_string(), "02:00:00:00:00:04");

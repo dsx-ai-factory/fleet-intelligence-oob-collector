@@ -3,7 +3,7 @@
 
 //! Static target configuration parsing and discovery.
 
-use crate::validation::{self, Candidate, Rejection};
+use crate::validation::{self, Candidate};
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
@@ -50,7 +50,7 @@ impl StaticTargetConfig {
         }
     }
 
-    fn into_candidate(self, index: usize) -> Candidate {
+    fn into_candidate(self) -> Candidate {
         let mut candidate = Candidate::new(
             self.kind.unwrap_or_default(),
             self.name,
@@ -59,7 +59,7 @@ impl StaticTargetConfig {
             self.mac.as_deref(),
         );
         if let Ok(target) = &mut candidate.target {
-            let context = format!("targets[{index}]");
+            let context = target.id().to_string();
             target.compute_zone =
                 validation::placement(&context, "compute_zone", self.compute_zone);
             target.node_group = validation::placement(&context, "node_group", self.node_group);
@@ -112,19 +112,9 @@ pub fn discover_static_targets(
     let candidates = entries
         .into_iter()
         .enumerate()
-        .map(|(index, entry)| (index, entry.into_candidate(index)))
+        .map(|(index, entry)| (index, entry.into_candidate()))
         .collect();
-    let targets = validation::validate(candidates, |index, reason, _| {
-        let field = match reason {
-            Rejection::Mac | Rejection::DuplicateMac => "mac",
-            Rejection::Ip | Rejection::DuplicateAddress => "ip",
-            Rejection::Port => "port",
-        };
-        tracing::warn!(
-            "skipping static target: targets[{index}].{field}: {}",
-            reason.message()
-        );
-    });
+    let targets = validation::validate(candidates, |_, skipped| skipped.warn(None));
     let discovered = targets.len();
     tracing::info!(
         configured,

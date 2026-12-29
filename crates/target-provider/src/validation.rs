@@ -44,24 +44,73 @@ pub(crate) fn placement(context: &str, field: &str, value: Option<String>) -> Op
         .flatten()
 }
 
+/// Only retain printable device fields for rejected records.
+pub(crate) struct Skipped {
+    pub(crate) reason: Rejection,
+    name: Option<String>,
+    mac: Option<String>,
+    ip: Option<String>,
+    port: Option<u16>,
+}
+
+impl Skipped {
+    fn conflict(target: Target, reason: Rejection) -> Self {
+        Self {
+            reason,
+            name: target.name,
+            mac: Some(target.bmc.mac.to_string()),
+            ip: Some(target.bmc.ip.to_string()),
+            port: target.bmc.port,
+        }
+    }
+
+    pub(crate) fn warn(self, machine_id: Option<&str>) {
+        tracing::warn!(
+            source = if machine_id.is_some() {
+                "nico"
+            } else {
+                "static"
+            },
+            machine_id,
+            name = self.name.as_deref().map(crate::safe_source_reference),
+            mac = self.mac,
+            ip = self.ip,
+            port = self.port,
+            reason = self.reason.message(),
+            "skipping target"
+        );
+    }
+}
+
+// Allow malformed address literals, but never echo arbitrary text or URLs.
+fn address_literal(value: &str) -> Option<String> {
+    let value = value.trim();
+    (value.len() <= 45
+        && value.contains(['.', ':', '-'])
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b".:-".contains(&b)))
+    .then(|| value.to_owned())
+}
+
 /// Keep both claims even if another field fails. A bad MAC must not make
 /// another device at the same address safe to contact, or vice versa.
 pub(crate) struct Candidate {
     mac: Option<MacAddress>,
     address: Option<SocketAddr>,
-    pub(crate) target: Result<Target, Rejection>,
+    pub(crate) target: Result<Target, Skipped>,
 }
 
 impl Candidate {
     pub(crate) fn new(
         kind: TargetKind,
-        name: Option<String>,
-        ip: Option<&str>,
+        mut name: Option<String>,
+        raw_ip: Option<&str>,
         port: Option<u16>,
-        mac: Option<&str>,
+        raw_mac: Option<&str>,
     ) -> Self {
-        let ip = ip.and_then(parse_ip);
-        let mac = mac.and_then(|value| parse_bmc_mac(value.trim()));
+        let ip = raw_ip.and_then(parse_ip);
+        let mac = raw_mac.and_then(|value| parse_bmc_mac(value.trim()));
         // Discovery reports the configured port. Only the conflict key uses
         // the Redfish HTTPS default when the source omits it.
         let address = ip.map(|ip| SocketAddr::new(ip, port.unwrap_or(443)));
@@ -71,7 +120,7 @@ impl Candidate {
             if port == Some(0) {
                 return Err(Rejection::Port);
             }
-            let name = normalize_value("name", name.filter(|s| !s.trim().is_empty()))
+            let name = normalize_value("name", name.take().filter(|s| !s.trim().is_empty()))
                 .inspect_err(|error| {
                     tracing::warn!(bmc_mac = %mac, reason = %error, "ignoring invalid target name");
                 })
@@ -90,7 +139,16 @@ impl Candidate {
                     credentials_profile: None,
                 },
             })
-        })();
+        })()
+        .map_err(|reason| Skipped {
+            reason,
+            name,
+            mac: mac
+                .map(|m| m.to_string())
+                .or_else(|| raw_mac.and_then(address_literal)),
+            ip: raw_ip.and_then(address_literal),
+            port,
+        });
         Self {
             mac,
             address,
@@ -103,7 +161,7 @@ impl Candidate {
 /// Reject every claimant, reporting at most one reason per record.
 pub(crate) fn validate<K>(
     candidates: Vec<(K, Candidate)>,
-    mut skip: impl FnMut(K, Rejection, Option<String>),
+    mut skip: impl FnMut(K, Skipped),
 ) -> Vec<(K, Target)> {
     let mut macs = HashMap::new();
     let mut addresses = HashMap::new();
@@ -118,13 +176,13 @@ pub(crate) fn validate<K>(
     let mut targets = Vec::with_capacity(candidates.len());
     for (key, candidate) in candidates {
         match candidate.target {
-            Err(reason) => skip(key, reason, None),
+            Err(skipped) => skip(key, skipped),
             Ok(target) if macs[&target.id()] > 1 => {
-                skip(key, Rejection::DuplicateMac, Some(target.id().to_string()));
+                skip(key, Skipped::conflict(target, Rejection::DuplicateMac));
             }
             Ok(target) => {
-                if let Some(address) = candidate.address.filter(|addr| addresses[addr] > 1) {
-                    skip(key, Rejection::DuplicateAddress, Some(address.to_string()));
+                if candidate.address.is_some_and(|addr| addresses[&addr] > 1) {
+                    skip(key, Skipped::conflict(target, Rejection::DuplicateAddress));
                 } else {
                     targets.push((key, target));
                 }
