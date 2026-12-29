@@ -213,6 +213,48 @@ async fn static_discovery_checks_effective_ports_and_drops_invalid_optional_plac
 }
 
 #[tokio::test]
+async fn overlong_names_warn_without_leaking_values_or_skipping_devices() {
+    let directory = ConfigDirectory::new();
+    let config = directory.0.join("config.toml");
+    let limit = "é".repeat(512);
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+        [credentials]
+        file = "unused.json"
+        [[targets]]
+        ip = "192.0.2.1"
+        mac = "02:00:00:00:00:01"
+        name = " {limit} "
+        [[targets]]
+        ip = "192.0.2.2"
+        mac = "02:00:00:00:00:02"
+        name = "{limit}x"
+    "#
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bmc-collector"))
+        .env("RUST_LOG", "warn")
+        .args(["discover", "--config"])
+        .arg(config)
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("ignoring invalid target name").count(), 1);
+    assert!(stderr.contains("02:00:00:00:00:02"));
+    assert!(!stderr.contains('é'));
+    let targets: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["name"], limit);
+    assert_eq!(targets[1]["name"], serde_json::Value::Null);
+    assert_eq!(targets[1]["bmc"]["mac"], "02:00:00:00:00:02");
+}
+
+#[tokio::test]
 async fn renderer_rejects_discovery_config_before_writing_or_contacting_the_api() {
     let directory = ConfigDirectory::new();
     let output_path = directory.0.join("health.toml");

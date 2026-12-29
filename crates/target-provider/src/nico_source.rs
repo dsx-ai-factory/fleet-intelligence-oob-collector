@@ -1575,11 +1575,12 @@ mod tests {
             })
             .collect();
         let local = discover_static_targets(entries).unwrap();
-        assert_eq!(local.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 9]);
+        assert_eq!(local.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 7, 9]);
         let local: Vec<_> = local.into_iter().map(|(_, target)| target).collect();
         assert_eq!(local[0].bmc.ip.to_string(), "192.0.2.1");
         assert_eq!(local[0].name, None);
-        assert_eq!(local[1].name.as_deref(), Some("last"));
+        assert_eq!(local[1].name, None);
+        assert_eq!(local[2].name.as_deref(), Some("last"));
         let (source, _files, server) = fixture(vec![page(1, rows.len(), rows)]).await;
         let remote = source.discover().await.unwrap();
         server.await.unwrap();
@@ -1630,7 +1631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn machines_failing_field_checks_still_claim_their_bmc_identity() {
+    async fn dropping_a_name_preserves_mac_and_address_conflict_checks() {
         // Machine 1 has an unusable hostname and repeats machine 0's MAC or IP.
         // Neither claimant is collected; the unrelated machine 2 still is.
         for (key, value) in [("mac", "02:00:00:00:00:00"), ("ip", "192.0.2.1")] {
@@ -1671,19 +1672,9 @@ mod tests {
             target(2, "02:00:00:00:00:02", "192.0.2.2"),
             target(3, "02:00:00:00:00:03", "192.0.2.2"),
             target(4, "02:00:00:00:00:04", "192.0.2.4"),
-            // machine-5 has a bad hostname and claims machine-6's MAC;
-            // machine-7 has a bad MAC and claims machine-8's IP. Each failed
-            // machine keeps its own reason; its partner is dropped as a conflict.
-            (
-                "machine-5".into(),
-                Candidate::new(
-                    TargetKind::Compute,
-                    Some("x".repeat(1025)),
-                    Some("192.0.2.5"),
-                    None,
-                    Some("02:00:00:00:00:06"),
-                ),
-            ),
+            // Machine 5 has a bad IP but claims machine 6's MAC.
+            // Machine 7 has a bad MAC but claims machine 8's IP.
+            target(5, "02:00:00:00:00:06", "invalid"),
             target(6, "02:00:00:00:00:06", "192.0.2.6"),
             target(7, "invalid", "192.0.2.8"),
             target(8, "02:00:00:00:00:08", "192.0.2.8"),
@@ -1694,7 +1685,7 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].1.bmc.mac.to_string(), "02:00:00:00:00:04");
         assert_eq!(skips.count(SkipReason::MissingBmcMetadata), 5);
-        assert_eq!(skips.count(SkipReason::Invalid(Rejection::Name)), 1);
+        assert_eq!(skips.count(SkipReason::Invalid(Rejection::Ip)), 1);
         assert_eq!(skips.count(SkipReason::Invalid(Rejection::Mac)), 1);
         assert_eq!(skips.count(SkipReason::Invalid(Rejection::DuplicateMac)), 3);
         assert_eq!(
@@ -1746,7 +1737,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bad_hostnames_skip_machines_and_bad_site_placement_is_dropped() {
+    async fn invalid_names_and_site_placement_are_dropped_independently() {
         for (site_name, expected_group) in [
             ("good-cluster".to_string(), Some("good-cluster")),
             ("é".repeat(513), None),
@@ -1767,9 +1758,11 @@ mod tests {
             )
             .await;
             let targets = source.discover().await.unwrap();
-            assert_eq!(targets.len(), 1);
+            assert_eq!(targets.len(), 2);
             assert_eq!(targets[0].name.as_deref(), Some("host-0"));
+            assert_eq!(targets[1].name, None);
             assert_eq!(targets[0].node_group.as_deref(), expected_group);
+            assert_eq!(targets[1].node_group.as_deref(), expected_group);
             server.await.unwrap();
         }
     }

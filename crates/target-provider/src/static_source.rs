@@ -118,7 +118,6 @@ pub fn discover_static_targets(
         let field = match reason {
             Rejection::Mac | Rejection::DuplicateMac => "mac",
             Rejection::Ip | Rejection::DuplicateAddress => "ip",
-            Rejection::Name => "name",
             Rejection::Port => "port",
         };
         tracing::warn!(
@@ -237,9 +236,11 @@ mod tests {
         ]))
         .unwrap();
         let targets = discover_static_targets(config).unwrap();
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].0, 2);
-        assert_eq!(targets[0].1.id().to_string(), "02:00:00:00:00:03");
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0, 1);
+        assert_eq!(targets[0].1.name, None);
+        assert_eq!(targets[1].0, 2);
+        assert_eq!(targets[1].1.id().to_string(), "02:00:00:00:00:03");
     }
 
     #[test]

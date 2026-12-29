@@ -15,7 +15,6 @@ pub(crate) enum Rejection {
     Ip,
     Mac,
     Port,
-    Name,
     DuplicateMac,
     DuplicateAddress,
 }
@@ -26,7 +25,6 @@ impl Rejection {
             Self::Ip => "missing, invalid, or unspecified BMC IP",
             Self::Mac => "missing or invalid BMC MAC",
             Self::Port => "BMC port cannot be zero",
-            Self::Name => "unusable hostname",
             Self::DuplicateMac => "BMC MAC shared with another machine",
             Self::DuplicateAddress => "BMC address shared with another machine",
         }
@@ -74,7 +72,11 @@ impl Candidate {
                 return Err(Rejection::Port);
             }
             let name = normalize_value("name", name.filter(|s| !s.trim().is_empty()))
-                .map_err(|_| Rejection::Name)?;
+                .inspect_err(|error| {
+                    tracing::warn!(bmc_mac = %mac, reason = %error, "ignoring invalid target name");
+                })
+                .ok()
+                .flatten();
             Ok(Target {
                 kind,
                 name,

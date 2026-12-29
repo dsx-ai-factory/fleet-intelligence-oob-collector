@@ -28,11 +28,13 @@ Run `bmc-collector discover --config config.toml` to inspect the selected device
 ]
 ```
 
-Check stderr for warnings even when `discover` exits with code `0`. Static and NICo discovery skip devices with a missing or invalid BMC IP or MAC, an unspecified IP such as `0.0.0.0` or `::`, port zero, or a name longer than 1024 bytes after trimming. Blank names are treated as absent. Invalid placement values are dropped individually. A static target then inherits any configured placement defaults.
+Check stderr for warnings even when `discover` exits with code `0`. Static and NICo discovery skip devices with a missing or invalid BMC IP or MAC, an unspecified IP such as `0.0.0.0` or `::`, or port zero.
+
+Device names are optional. Discovery trims surrounding whitespace and treats blank names as absent. If a name exceeds 1024 bytes after trimming, the collector logs a warning with the BMC MAC and keeps the device with `"name": null`. Invalid placement values are dropped individually. A static target then inherits any configured placement defaults.
 
 Discovery skips every device sharing a BMC MAC or the same IP and effective port. An omitted port counts as `443` for this check. For example, `192.0.2.1` and `::ffff:192.0.2.1` identify the same IP. Two BMCs can share that IP if they have distinct MACs and different ports. A device with a bad MAC still counts toward address conflicts, and a device with a bad IP still counts toward MAC conflicts.
 
-For static TOML, warnings identify entries by their zero-based index, so `targets[1]` means the second entry. The summary reports configured, discovered, and skipped counts. Standard output contains only the JSON array of usable devices. If none remain, `discover` exits with code `1` and writes no JSON.
+For static TOML, warnings about skipped devices identify entries by their zero-based index, so `targets[1]` means the second entry. The summary reports configured, discovered, and skipped counts. Standard output contains only the JSON array of usable devices. If none remain, `discover` exits with code `1` and writes no JSON.
 
 Invalid TOML, incorrect field types, unknown fields, and invalid global settings still fail the entire load. Collection requires valid labels and credentials for the retained devices. Helm validation and `render-nico-config` remain strict.
 
@@ -79,7 +81,6 @@ With organization-wide discovery, the collector matches each returned machine to
 | `missing BMC metadata` | That the service identity can read machine BMC metadata. If every machine reports this, discovery fails with `no usable BMC targets`. |
 | `missing, invalid, or unspecified BMC IP` | The machine's BMC IP; a placeholder such as `0.0.0.0` counts as unspecified. |
 | `missing or invalid BMC MAC` | The machine's BMC MAC. |
-| `unusable hostname` | The hostname, which must be at most 1024 bytes. |
 | `BMC MAC shared with another machine` | The record that reports the same MAC, given as `shared_bmc`. Neither machine is collected until one record is corrected, because either could be wrong. |
 | `BMC address shared with another machine` | The record that reports the same IP and effective port, given as `shared_bmc`. Neither machine is collected until one record is corrected. |
 
