@@ -71,6 +71,32 @@ See [collection settings](configuration.md#collection-settings) to change the li
 
 **URLs in BMC data.** BMCs sometimes include full URLs in their responses. Before inventory or attestation data leaves the collector, whether as an upload, JSON, or a table, the collector strips the host, credentials, and query string from Redfish resource links and from URLs inside error and status messages. Links that can't be parsed are replaced with `[URL_REDACTED]`. Inventory fields that are meant to hold addresses, hostnames, and MACs are kept, and attestation evidence and certificates are not changed. This removes URLs only; it doesn't detect other kinds of secrets in BMC text.
 
+## HTTP target provider
+
+Serve targets and shared Redfish session tokens alongside collection:
+
+```bash
+bmc-collector run --config config.toml --backend-url https://api.example.com \
+  --server-mode unix --server-socket /run/fleetint/endpoints.sock
+```
+
+Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. For Unix serving, create the socket's parent directory and arrange shared group access for the collector and NICo health. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
+
+| Route | Request and response |
+| --- | --- |
+| `GET /v1/targets` | Returns a `targets` array. Each device has an `id` (currently the canonical BMC MAC), `kind`, `name`, `compute_zone`, `node_group`, `labels`, and a `bmc` object with `mac`, `ip`, and effective `port`. |
+| `POST /v1/targets/{id}/bmc/token` | Send the discovered `bmc` object as `expected_bmc` to obtain `{"type":"session","token":"..."}`. Cache the token in memory and use it as the BMC's `X-Auth-Token`. |
+
+If the connection changes before a token request, the provider returns `409`. Refresh the list and use the new connection. An empty request object skips this check.
+
+After a BMC `401`, include the token you used as `rejected_token` in the request. Before replacement, the provider checks the token with a `GET` to the session’s own validated Location. A successful check returns the same token; `401`, `404` or `410` permits replacement. Other failures preserve the session and return `502`. Concurrent reports for the same invalid token share one replacement, and replacements are limited to one per 60 seconds. A BMC `403` is a permission failure. There is no periodic renewal or background keepalive. Session creation verifies BMC certificates unless you pass `--insecure-tls`, the same setting collection uses. Keep tokens out of logs and persistent storage.
+
+Discovery and credentials refresh every 30 seconds. Failed refreshes log the reason and preserve the last list for at most its original 120-second monotonic deadline; expired lists return `503`. Missing endpoint credentials leave discovery available and return `503` for that endpoint's token route. A temporarily unresolved profile preserves the existing BMC session without issuing grants or using its previous password; restoring the same account resumes token reuse. Discovery ignores invalid names and placement fields. It skips all targets that share a BMC MAC or the same BMC IP and effective port. `labels` contains your shared labels merged with each target's own labels. NICo health applies its label rules and maps the separate placement fields to telemetry labels. With serving enabled, collection also skips unusable targets. Label changes preserve cached and in-progress sessions; account or address changes retire them and attempt to delete known BMC sessions. A login `401` backs off for 15 minutes; other failures back off for 60 seconds. A session confirmed invalid within 60 seconds of the previous replacement is deleted, and the endpoint returns `503` until that minute ends. Account or address changes reset the cooldown. Restart after changing the credential-file path. NICo endpoints can be listed, but NICo mode rejects local `[credentials]` and cannot issue tokens; proxy token exchange is outside this API.
+
+Session API traffic uses a separate BMC client and bypasses the collector’s per-BMC concurrency and rate limits. A `504` means waiting for a session exceeded 20 seconds; a login already in progress continues independently of that wait.
+
+See the [two-route API contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/target-provider/openapi.yaml) for target fields and response statuses.
+
 ## Host packages
 
 The experimental `fleetint-oob` host package runs the same three components as

@@ -110,6 +110,17 @@ impl SourceConfig {
             })
             .collect()
     }
+
+    /// Use the same placement as discovery and merge user labels for API consumers.
+    pub async fn discover_api_targets(&self) -> Result<Vec<Target>, Box<dyn Error>> {
+        let mut targets = self.discover().await?;
+        for target in &mut targets {
+            let mut labels = self.settings.defaults.labels.clone();
+            labels.append(&mut target.labels);
+            target.labels = labels;
+        }
+        Ok(targets)
+    }
 }
 
 /// Static target definitions paired with provider-independent settings.
@@ -173,6 +184,11 @@ impl TargetDefaults {
 }
 
 impl TargetConfig {
+    /// Absolute credential-file path for consumers of the selected source.
+    pub fn credentials_file(&self) -> Option<&Path> {
+        self.credentials_file.as_deref()
+    }
+
     /// Discover from any provider and apply shared Fleet normalization and
     /// credentials. No static target definitions are needed.
     pub async fn resolve_from(
@@ -283,6 +299,68 @@ struct NicoSourceConfig {
 pub async fn load_source_config(path: &str) -> Result<SourceConfig, Box<dyn Error>> {
     let contents = tokio::fs::read_to_string(path).await?;
     parse_config_parts(&contents, path)?.into_source()
+}
+
+/// Load the source for HTTP serving and collection alongside it, allowing an
+/// explicitly empty static listing. Other loaders retain nonempty validation.
+pub async fn load_provider_source_config(path: &str) -> Result<SourceConfig, Box<dyn Error>> {
+    let contents = tokio::fs::read_to_string(path).await?;
+    let parsed = prepare_config_with(
+        parse_raw_config(&contents, path)?,
+        path,
+        LabelRules::Unchecked,
+    )?;
+    if matches!(parsed.source, SourceSelection::Static) && parsed.targets.is_empty() {
+        let config = parsed.into_static()?;
+        return Ok(SourceConfig {
+            source: Box::new(config.source),
+            settings: config.settings,
+        });
+    }
+    parsed.into_source()
+}
+
+/// Collection beside the target API skips unusable records individually so
+/// one missing account or duplicate target cannot stop the shared service.
+pub async fn load_provider_collection_config(
+    path: &str,
+) -> Result<CollectorConfig, Box<dyn Error>> {
+    let selected = load_provider_source_config(path).await?;
+    // Resolve raw records independently. Collection never reads target labels,
+    // so NICo label rules must not skip targets here.
+    let discovered = selected
+        .source
+        .discover()
+        .await
+        .map_err(|error| error as Box<dyn Error>)?;
+    let credentials = match selected.settings.credentials_file() {
+        Some(path) => Some(
+            CredentialStore::load_async(path)
+                .await
+                .map_err(|error| error as Box<dyn Error>)?,
+        ),
+        None => None,
+    };
+    let mut targets = Vec::new();
+    for target in discovered.iter() {
+        match resolve_targets_with(
+            std::slice::from_ref(target),
+            credentials.as_ref(),
+            &selected.settings.defaults,
+            LabelRules::Unchecked,
+        ) {
+            Ok(resolved) => targets.extend(resolved),
+            Err(error) => {
+                tracing::warn!(bmc_mac = %target.bmc.mac, %error, "skipping unavailable collection target")
+            }
+        }
+    }
+    Ok(CollectorConfig {
+        targets,
+        credentials_file: selected.settings.credentials_file,
+        bmc_proxy: selected.settings.bmc_proxy,
+        nico_health: selected.settings.nico_health,
+    })
 }
 
 /// Synchronous static-only loader for configuration tools such as
@@ -440,7 +518,23 @@ fn parse_raw_config(contents: &str, path: &str) -> Result<Config, Box<dyn Error>
     })
 }
 
-fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dyn Error>> {
+/// Whether labels must satisfy NICo's rules. Only static NICo rendering needs
+/// them; the target API and collection beside it leave labels to consumers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelRules {
+    Nico,
+    Unchecked,
+}
+
+fn prepare_config(config: Config, path: &str) -> Result<ParsedConfig, Box<dyn Error>> {
+    prepare_config_with(config, path, LabelRules::Nico)
+}
+
+fn prepare_config_with(
+    mut config: Config,
+    path: &str,
+    rules: LabelRules,
+) -> Result<ParsedConfig, Box<dyn Error>> {
     if matches!(config.target_source, SourceSelection::Nico(_)) {
         if !config.targets.is_empty() {
             return Err("NICo REST target_source cannot be combined with [[targets]]".into());
@@ -471,7 +565,9 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     }
     let nico_health = config.nico_health.unwrap_or_default();
     nico_health.validate()?;
-    validate_nico_labels("labels", &config.labels)?;
+    if rules == LabelRules::Nico {
+        validate_nico_labels("labels", &config.labels)?;
+    }
     let defaults = TargetDefaults {
         compute_zone: normalize_config_value("compute_zone", config.compute_zone)
             .map_err(|error| error as Box<dyn Error>)?,
@@ -529,6 +625,15 @@ fn resolve_targets(
     credentials: Option<&CredentialStore>,
     defaults: &TargetDefaults,
 ) -> Result<Vec<ResolvedTarget>, Box<dyn Error>> {
+    resolve_targets_with(targets, credentials, defaults, LabelRules::Nico)
+}
+
+fn resolve_targets_with(
+    targets: &[Target],
+    credentials: Option<&CredentialStore>,
+    defaults: &TargetDefaults,
+    rules: LabelRules,
+) -> Result<Vec<ResolvedTarget>, Box<dyn Error>> {
     let mut macs = HashSet::new();
     let mut resolved = Vec::with_capacity(targets.len());
     for target in targets {
@@ -550,25 +655,28 @@ fn resolve_targets(
         let (name, compute_zone, node_group) = defaults.effective(target)?;
         let mut labels = defaults.labels.clone();
         labels.extend(target.labels.clone());
-        validate_nico_labels("labels", &labels).map_err(|error| format!("BMC {mac}: {error}"))?;
-        let internal_label_count = 1
-            + usize::from(name.is_some())
-            + usize::from(compute_zone.is_some())
-            + usize::from(node_group.is_some());
-        if labels.len() + internal_label_count > MAX_NICO_LABELS {
-            return Err(format!(
-                "BMC {mac}: labels supports at most {} user-defined NICo labels because {internal_label_count} labels are added internally",
-                MAX_NICO_LABELS - internal_label_count
-            ).into());
-        }
-        labels.insert(OOB_LABEL_NAME.into(), OOB_LABEL_VALUE.into());
-        for (key, value) in [
-            (MACHINE_NAME_LABEL_NAME, &name),
-            (COMPUTE_ZONE_LABEL_NAME, &compute_zone),
-            (NODE_GROUP_LABEL_NAME, &node_group),
-        ] {
-            if let Some(value) = value {
-                labels.insert(key.into(), value.clone());
+        if rules == LabelRules::Nico {
+            validate_nico_labels("labels", &labels)
+                .map_err(|error| format!("BMC {mac}: {error}"))?;
+            let internal_label_count = 1
+                + usize::from(name.is_some())
+                + usize::from(compute_zone.is_some())
+                + usize::from(node_group.is_some());
+            if labels.len() + internal_label_count > MAX_NICO_LABELS {
+                return Err(format!(
+                    "BMC {mac}: labels supports at most {} user-defined NICo labels because {internal_label_count} labels are added internally",
+                    MAX_NICO_LABELS - internal_label_count
+                ).into());
+            }
+            labels.insert(OOB_LABEL_NAME.into(), OOB_LABEL_VALUE.into());
+            for (key, value) in [
+                (MACHINE_NAME_LABEL_NAME, &name),
+                (COMPUTE_ZONE_LABEL_NAME, &compute_zone),
+                (NODE_GROUP_LABEL_NAME, &node_group),
+            ] {
+                if let Some(value) = value {
+                    labels.insert(key.into(), value.clone());
+                }
             }
         }
         if !macs.insert(mac) {
@@ -625,6 +733,130 @@ mod tests {
 
     fn parse_static_config(contents: &str, path: &str) -> Result<StaticConfig, Box<dyn Error>> {
         parse_static_parts(contents, path)?.into_static()
+    }
+
+    #[tokio::test]
+    async fn served_targets_merge_shared_labels_and_keep_unnamed_devices() {
+        let path = write_test_config(
+            "served-endpoint-labels",
+            r#"
+            compute_zone = "zone-default"
+            labels = { site = "shared", owner = "default-owner" }
+            [[targets]]
+            name = "node-01"
+            ip = "192.0.2.1"
+            mac = "00:11:22:33:44:55"
+            labels = { owner = "target-owner", "rack-id" = "r1" }
+            [[targets]]
+            ip = "192.0.2.2"
+            mac = "00:11:22:33:44:66"
+            name = " "
+        "#,
+        );
+        let _cleanup = TestFileCleanup(path.clone());
+        let selected = load_provider_source_config(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let served = selected.discover_api_targets().await.unwrap();
+        assert_eq!(served.len(), 2);
+        assert_eq!(served[1].name, None);
+        assert_eq!(served[0].name.as_deref(), Some("node-01"));
+        assert_eq!(served[0].compute_zone.as_deref(), Some("zone-default"));
+        assert_eq!(
+            served[0].labels,
+            BTreeMap::from([
+                ("owner".into(), "target-owner".into()),
+                ("rack-id".into(), "r1".into()),
+                ("site".into(), "shared".into()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_loaders_leave_label_rules_to_consumers() {
+        let path = write_test_config(
+            "provider-label-rules",
+            r#"
+            labels = { "rack-id" = "shared", site = "s1" }
+            [[targets]]
+            ip = "192.0.2.1"
+            mac = "00:11:22:33:44:55"
+            credentials_profile = "bmc"
+            labels = { "rack-id" = "target" }
+            [[targets]]
+            ip = "192.0.2.2"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "bmc"
+        "#,
+        );
+        let _cleanup = TestFileCleanup(path.clone());
+        let path = path.to_str().unwrap();
+        assert!(
+            load_source_config(path).await.is_err(),
+            "NICo rendering keeps its label rules"
+        );
+        let served = load_provider_source_config(path)
+            .await
+            .unwrap()
+            .discover_api_targets()
+            .await
+            .unwrap();
+        assert_eq!(served[0].labels["rack-id"], "target");
+        assert_eq!(served[1].labels["rack-id"], "shared");
+        let collection = load_provider_collection_config(path).await.unwrap();
+        assert_eq!(collection.targets.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn api_and_collection_exclude_all_conflicts_before_credential_resolution() {
+        let path = write_test_config(
+            "health-invalid-records",
+            r#"
+            [[targets]]
+            ip = "192.0.2.1"
+            mac = "00:11:22:33:44:55"
+            credentials_profile = "bmc"
+            [[targets]]
+            ip = "192.0.2.1"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "bmc"
+            [[targets]]
+            ip = "192.0.2.2"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "missing"
+            [[targets]]
+            ip = "192.0.2.3"
+            mac = "00:11:22:33:44:66"
+            credentials_profile = "bmc"
+            [[targets]]
+            ip = "192.0.2.2"
+            mac = "00:11:22:33:44:77"
+            credentials_profile = "bmc"
+            [[targets]]
+            ip = "192.0.2.4"
+            mac = "00:11:22:33:44:88"
+            credentials_profile = "bmc"
+            name = " "
+        "#,
+        );
+        let _cleanup = TestFileCleanup(path.clone());
+        let selected = load_provider_source_config(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let served = selected.discover_api_targets().await.unwrap();
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0].bmc.ip.to_string(), "192.0.2.4");
+        let config = load_provider_collection_config(path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            config
+                .targets
+                .iter()
+                .map(|target| target.ip.to_string())
+                .collect::<Vec<_>>(),
+            ["192.0.2.4"]
+        );
     }
 
     #[test]

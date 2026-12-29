@@ -8,6 +8,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+axum.workspace = true
 async-trait.workspace = true
 http-proxy.workspace = true
 mac_address.workspace = true

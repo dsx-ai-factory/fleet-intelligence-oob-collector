@@ -18,3 +18,9 @@ Static and NICo discovery use the same validator. Each candidate retains its val
 The collector applies placement defaults, validates labels and identity, and builds `bmc_inventory::config::ResolvedTarget` records for collection. For static targets, `CredentialStore::resolve` takes the BMC MAC and optional profile name. Each field in a MAC override takes precedence over the corresponding profile field. Reload the store to pick up a rotated file. Resolved credentials stay separate from the discovered target.
 
 Run `cargo test -p target-provider --locked` for the source and credential tests and `cargo test -p bmc-inventory --locked` for the collector integration. See the [configuration guide](../../docs/configuration.md) and [implementation notes](../../CONTRIBUTING.md#implementation-notes).
+
+## Local target API
+
+The collector enables the [Unix socket API](openapi.yaml) with `run --server-mode unix`. The library entry point is `serve(source, credentials_file, config, shutdown)`. It owns discovery refresh, BMC session caching and cleanup. The collector owns CLI parsing, configuration reloads and shutdown signals.
+
+`GET /v1/targets` returns device metadata and a nested `bmc` connection without credential profiles or secrets. `POST /v1/targets/{id}/bmc/token` accepts the discovered connection as `expected_bmc` and returns HTTP 409 if the connection changed. See the [operator guide](../../docs/architecture.md#http-target-provider) for token renewal and timeout behavior.
