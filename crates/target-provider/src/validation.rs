@@ -96,6 +96,8 @@ fn address_literal(value: &str) -> Option<String> {
 /// Keep both claims even if another field fails. A bad MAC must not make
 /// another device at the same address safe to contact, or vice versa.
 pub(crate) struct Candidate {
+    /// NICo diagnostic context, discarded after validation.
+    pub(crate) machine_id: Option<String>,
     mac: Option<MacAddress>,
     address: Option<SocketAddr>,
     pub(crate) target: Result<Target, Skipped>,
@@ -150,6 +152,7 @@ impl Candidate {
             port,
         });
         Self {
+            machine_id: None,
             mac,
             address,
             target,
@@ -157,15 +160,14 @@ impl Candidate {
     }
 }
 
-/// Preserve source order and source-specific identifiers for diagnostics.
-/// Reject every claimant, reporting at most one reason per record.
-pub(crate) fn validate<K>(
-    candidates: Vec<(K, Candidate)>,
-    mut skip: impl FnMut(K, Skipped),
-) -> Vec<(K, Target)> {
+/// Preserve source order and report at most one rejection per device.
+pub(crate) fn validate(
+    candidates: Vec<Candidate>,
+    mut skip: impl FnMut(Skipped, Option<&str>),
+) -> Vec<Target> {
     let mut macs = HashMap::new();
     let mut addresses = HashMap::new();
-    for (_, candidate) in &candidates {
+    for candidate in &candidates {
         if let Some(mac) = candidate.mac {
             *macs.entry(mac).or_insert(0usize) += 1;
         }
@@ -174,20 +176,21 @@ pub(crate) fn validate<K>(
         }
     }
     let mut targets = Vec::with_capacity(candidates.len());
-    for (key, candidate) in candidates {
-        match candidate.target {
-            Err(skipped) => skip(key, skipped),
+    for candidate in candidates {
+        let skipped = match candidate.target {
+            Err(skipped) => skipped,
             Ok(target) if macs[&target.id()] > 1 => {
-                skip(key, Skipped::conflict(target, Rejection::DuplicateMac));
+                Skipped::conflict(target, Rejection::DuplicateMac)
+            }
+            Ok(target) if candidate.address.is_some_and(|addr| addresses[&addr] > 1) => {
+                Skipped::conflict(target, Rejection::DuplicateAddress)
             }
             Ok(target) => {
-                if candidate.address.is_some_and(|addr| addresses[&addr] > 1) {
-                    skip(key, Skipped::conflict(target, Rejection::DuplicateAddress));
-                } else {
-                    targets.push((key, target));
-                }
+                targets.push(target);
+                continue;
             }
-        }
+        };
+        skip(skipped, candidate.machine_id.as_deref());
     }
     targets
 }

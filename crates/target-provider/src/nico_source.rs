@@ -326,15 +326,13 @@ impl NicoRestTargetSource {
                 target.compute_zone = compute_zone;
                 target.node_group = node_group;
             }
-            candidates.push((machine_id, candidate));
+            candidate.machine_id = Some(machine_id);
+            candidates.push(candidate);
         }
-        let targets: Vec<_> = validation::validate(candidates, |id, skipped| {
+        let targets = validation::validate(candidates, |skipped, id| {
             skips.add(SkipReason::Invalid(skipped.reason));
-            skipped.warn(Some(&id));
-        })
-        .into_iter()
-        .map(|(_, target)| target)
-        .collect();
+            skipped.warn(id);
+        });
         if targets.is_empty() {
             return Err("no usable BMC targets found in NICo target source; check sites, metadata and provider permissions".into());
         }
@@ -1557,8 +1555,8 @@ mod tests {
             })
             .collect();
         let local = discover_static_targets(entries).unwrap();
-        assert_eq!(local.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 7, 9]);
-        let local: Vec<_> = local.into_iter().map(|(_, target)| target).collect();
+        assert_eq!(local.len(), 3);
+        assert_eq!(local[1].id().to_string(), "02:00:00:00:00:07");
         assert_eq!(local[0].bmc.ip.to_string(), "192.0.2.1");
         assert_eq!(local[0].name, None);
         assert_eq!(local[1].name, None);
@@ -1629,11 +1627,10 @@ mod tests {
         }
     }
 
-    fn target(index: usize, mac: &str, ip: &str) -> (String, Candidate) {
-        (
-            format!("machine-{index}"),
-            Candidate::new(TargetKind::Compute, None, Some(ip), None, Some(mac)),
-        )
+    fn target(index: usize, mac: &str, ip: &str) -> Candidate {
+        let mut candidate = Candidate::new(TargetKind::Compute, None, Some(ip), None, Some(mac));
+        candidate.machine_id = Some(format!("machine-{index}"));
+        candidate
     }
 
     #[test]
@@ -1657,12 +1654,12 @@ mod tests {
             target(7, "invalid", "192.0.2.8"),
             target(8, "02:00:00:00:00:08", "192.0.2.8"),
         ];
-        let kept = validation::validate(candidates, |id, skipped| {
+        let kept = validation::validate(candidates, |skipped, id| {
             skips.add(SkipReason::Invalid(skipped.reason));
-            skipped.warn(Some(&id));
+            skipped.warn(id);
         });
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].1.bmc.mac.to_string(), "02:00:00:00:00:04");
+        assert_eq!(kept[0].bmc.mac.to_string(), "02:00:00:00:00:04");
         assert_eq!(skips.count(SkipReason::MissingBmcMetadata), 5);
         assert_eq!(skips.count(SkipReason::Invalid(Rejection::Ip)), 1);
         assert_eq!(skips.count(SkipReason::Invalid(Rejection::Mac)), 1);

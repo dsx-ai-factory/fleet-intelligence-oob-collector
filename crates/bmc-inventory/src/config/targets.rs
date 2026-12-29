@@ -99,12 +99,8 @@ impl SourceConfig {
             .map_err(|error| error as Box<dyn Error>)?;
         targets
             .iter()
-            .enumerate()
-            .map(|(index, target)| {
-                let (name, compute_zone, node_group) = self
-                    .settings
-                    .defaults
-                    .effective(target, &format!("targets[{index}]"))?;
+            .map(|target| {
+                let (name, compute_zone, node_group) = self.settings.defaults.effective(target)?;
                 Ok(Target {
                     name,
                     compute_zone,
@@ -162,19 +158,16 @@ impl TargetDefaults {
 
     /// Normalized name, compute zone, and node group that collection uses.
     /// The `discover` command shares this so its output matches collection.
-    fn effective(
-        &self,
-        target: &Target,
-        context: &str,
-    ) -> Result<EffectivePlacement, Box<dyn Error>> {
+    fn effective(&self, target: &Target) -> Result<EffectivePlacement, Box<dyn Error>> {
         let (compute_zone, node_group) = self.placement(target);
+        let normalize = |field, value| {
+            normalize_config_value(field, value)
+                .map_err(|error| format!("BMC {}: {error}", target.id()))
+        };
         Ok((
-            normalize_config_value(&format!("{context}.name"), target.name.clone())
-                .map_err(|error| error as Box<dyn Error>)?,
-            normalize_config_value(&format!("{context}.compute_zone"), compute_zone)
-                .map_err(|error| error as Box<dyn Error>)?,
-            normalize_config_value(&format!("{context}.node_group"), node_group)
-                .map_err(|error| error as Box<dyn Error>)?,
+            normalize("name", target.name.clone())?,
+            normalize("compute_zone", compute_zone)?,
+            normalize("node_group", node_group)?,
         ))
     }
 }
@@ -199,12 +192,12 @@ impl TargetConfig {
             ),
             None => None,
         };
-        self.resolve_targets(targets.iter().enumerate(), credentials.as_ref())
+        self.resolve_targets(&targets, credentials.as_ref())
     }
 
-    fn resolve_targets<'a>(
+    fn resolve_targets(
         &self,
-        targets: impl ExactSizeIterator<Item = (usize, &'a Target)>,
+        targets: &[Target],
         credentials: Option<&CredentialStore>,
     ) -> Result<CollectorConfig, Box<dyn Error>> {
         Ok(CollectorConfig {
@@ -337,10 +330,9 @@ pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Er
     .map_err(|error| error as Box<dyn Error>)?;
     let targets =
         discover_static_targets(parsed.targets).map_err(|error| error as Box<dyn Error>)?;
-    parsed.settings.resolve_targets(
-        targets.iter().map(|(index, target)| (*index, target)),
-        Some(&credentials),
-    )
+    parsed
+        .settings
+        .resolve_targets(&targets, Some(&credentials))
 }
 
 pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
@@ -354,10 +346,9 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
     )
     .map_err(|error| error as Box<dyn Error>)?;
     let config = parsed.into_static()?;
-    config.settings.resolve_targets(
-        config.source.targets().iter().enumerate(),
-        Some(&credentials),
-    )
+    config
+        .settings
+        .resolve_targets(config.source.targets(), Some(&credentials))
 }
 
 struct ParsedConfig {
@@ -411,9 +402,7 @@ impl ParsedConfig {
                 let targets = discover_static_targets(self.targets)
                     .map_err(|error| error as Box<dyn Error>)?;
                 Ok(SourceConfig {
-                    source: Box::new(StaticTargetSource::new(
-                        targets.into_iter().map(|(_, target)| target).collect(),
-                    )),
+                    source: Box::new(StaticTargetSource::new(targets)),
                     settings: self.settings,
                 })
             }
@@ -535,41 +524,40 @@ fn require_targets(targets: &[Target]) -> Result<(), Box<dyn Error>> {
 }
 
 // Apply the same defaults, credential rules, and derived labels to every source.
-fn resolve_targets<'a>(
-    targets: impl ExactSizeIterator<Item = (usize, &'a Target)>,
+fn resolve_targets(
+    targets: &[Target],
     credentials: Option<&CredentialStore>,
     defaults: &TargetDefaults,
 ) -> Result<Vec<ResolvedTarget>, Box<dyn Error>> {
     let mut macs = HashSet::new();
     let mut resolved = Vec::with_capacity(targets.len());
-    for (index, target) in targets {
-        let context = format!("targets[{index}]");
-        let identity = format!("{context} (BMC {})", target.id());
+    for target in targets {
+        let mac = target.id();
         let (username, password) = if let Some(credentials) = credentials {
             let account = credentials
                 .resolve(target.bmc.mac, target.bmc.credentials_profile.as_deref())
-                .map_err(|error| format!("{identity}: {error}"))?;
+                .map_err(|error| format!("BMC {mac}: {error}"))?;
             (account.username, account.password)
         } else {
             if target.bmc.credentials_profile.is_some() {
                 return Err(format!(
-                    "{identity}: NICo proxy targets cannot specify credentials_profile"
+                    "BMC {mac}: NICo proxy targets cannot specify credentials_profile"
                 )
                 .into());
             }
             (String::new(), String::new())
         };
-        let (name, compute_zone, node_group) = defaults.effective(target, &context)?;
+        let (name, compute_zone, node_group) = defaults.effective(target)?;
         let mut labels = defaults.labels.clone();
         labels.extend(target.labels.clone());
-        validate_nico_labels(&format!("{context}.labels"), &labels)?;
+        validate_nico_labels("labels", &labels).map_err(|error| format!("BMC {mac}: {error}"))?;
         let internal_label_count = 1
             + usize::from(name.is_some())
             + usize::from(compute_zone.is_some())
             + usize::from(node_group.is_some());
         if labels.len() + internal_label_count > MAX_NICO_LABELS {
             return Err(format!(
-                "{context}.labels supports at most {} user-defined NICo labels because {internal_label_count} labels are added internally",
+                "BMC {mac}: labels supports at most {} user-defined NICo labels because {internal_label_count} labels are added internally",
                 MAX_NICO_LABELS - internal_label_count
             ).into());
         }
@@ -583,8 +571,8 @@ fn resolve_targets<'a>(
                 labels.insert(key.into(), value.clone());
             }
         }
-        if !macs.insert(target.id()) {
-            return Err(format!("{identity}: duplicates BMC MAC {}", target.id()).into());
+        if !macs.insert(mac) {
+            return Err(format!("target duplicates BMC MAC {mac}").into());
         }
         resolved.push(ResolvedTarget {
             kind: target.kind,
@@ -1053,7 +1041,7 @@ mod tests {
             );
             let error = parse_test_config(&input, "test.toml").expect_err("duplicate MAC");
             assert!(error.to_string().contains("duplicates BMC MAC"), "{error}");
-            assert!(error.to_string().contains("targets[1]"), "{error}");
+            assert!(error.to_string().contains("AA:BB:CC:DD:EE:FF"), "{error}");
         }
     }
 
@@ -1509,7 +1497,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert_eq!(discover_error, "targets[0].node_group cannot be blank");
+        assert_eq!(
+            discover_error,
+            "BMC 00:11:22:33:44:55: node_group cannot be blank"
+        );
         assert_eq!(collection_error, discover_error);
     }
 
@@ -1681,13 +1672,12 @@ mod tests {
             let source = ProviderSource(vec![target].into());
             let error = config.resolve_from(&source).await.unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
-            assert!(error.contains("targets[0].labels"), "{error}");
+            assert!(error.contains("BMC 00:11:22:33:44:55: labels"), "{error}");
         }
         let mut target = target.clone();
         target.bmc.credentials_profile = Some("missing".into());
         let source = ProviderSource(vec![target].into());
         let error = config.resolve_from(&source).await.unwrap_err().to_string();
-        assert!(error.contains("targets[0]"));
         assert!(error.contains("00:11:22:33:44:55"));
         assert!(error.contains("unknown credentials_profile"));
     }
@@ -1728,7 +1718,7 @@ mod tests {
                 .to_string();
             assert_eq!(provider_error, static_error);
             assert!(
-                provider_error.contains("(BMC 00:11:22:33:44:55):"),
+                provider_error.contains("00:11:22:33:44:55"),
                 "{provider_error}"
             );
             let expected = if profile == "bmc" {
@@ -1810,7 +1800,8 @@ mod tests {
         std::fs::write(path, with_test_credentials(&missing)).unwrap();
         let error = load_config_async(path).await.unwrap_err().to_string();
         assert!(
-            error.contains("targets[2]") && error.contains("unknown credentials_profile"),
+            error.contains("BMC 02:00:00:00:00:03")
+                && error.contains("unknown credentials_profile"),
             "{error}"
         );
     }
@@ -1938,10 +1929,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            error.starts_with(&format!("targets[0] (BMC {mac}):")),
-            "{error}"
-        );
+        assert!(error.starts_with(&format!("BMC {mac}:")), "{error}");
         assert!(
             error.contains("cannot specify credentials_profile"),
             "{error}"

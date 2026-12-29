@@ -103,18 +103,17 @@ impl StaticTargetConfig {
     }
 }
 
-/// Keep original configuration indices for downstream validation errors.
+/// Return usable devices in configuration order.
 /// Configuration tools use the strict `StaticTargetSource::from_config` instead.
 pub fn discover_static_targets(
     entries: Vec<StaticTargetConfig>,
-) -> Result<Vec<(usize, Target)>, TargetSourceError> {
+) -> Result<Vec<Target>, TargetSourceError> {
     let configured = entries.len();
     let candidates = entries
         .into_iter()
-        .enumerate()
-        .map(|(index, entry)| (index, entry.into_candidate()))
+        .map(StaticTargetConfig::into_candidate)
         .collect();
-    let targets = validation::validate(candidates, |_, skipped| skipped.warn(None));
+    let targets = validation::validate(candidates, validation::Skipped::warn);
     let discovered = targets.len();
     tracing::info!(
         configured,
@@ -216,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_skips_every_duplicate_and_keeps_original_indices() {
+    fn discovery_skips_every_duplicate_and_preserves_order() {
         let config = serde_json::from_value(json!([
             { "ip": "192.0.2.1", "mac": "AA:BB:CC:DD:EE:FF" },
             { "ip": "192.0.2.2", "mac": "02:00:00:00:00:02", "name": "x".repeat(1025) },
@@ -227,10 +226,9 @@ mod tests {
         .unwrap();
         let targets = discover_static_targets(config).unwrap();
         assert_eq!(targets.len(), 2);
-        assert_eq!(targets[0].0, 1);
-        assert_eq!(targets[0].1.name, None);
-        assert_eq!(targets[1].0, 2);
-        assert_eq!(targets[1].1.id().to_string(), "02:00:00:00:00:03");
+        assert_eq!(targets[0].name, None);
+        assert_eq!(targets[0].id().to_string(), "02:00:00:00:00:02");
+        assert_eq!(targets[1].id().to_string(), "02:00:00:00:00:03");
     }
 
     #[test]
