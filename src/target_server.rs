@@ -19,7 +19,7 @@ pub(super) async fn run(
     let selected = tokio::select! {
         biased;
         () = shutdown.wait() => return Ok(()),
-        selected = config::load_provider_source_config(&path) => selected?,
+        selected = config::load_source_config(&path) => selected?,
     };
     let credentials_file = selected
         .settings
@@ -54,16 +54,21 @@ impl target_provider::TargetSource for ServerSource {
     async fn discover(
         &self,
     ) -> Result<target_provider::TargetSnapshot, target_provider::TargetSourceError> {
-        let selected = config::load_provider_source_config(&self.path)
+        let selected = config::load_source_config(&self.path)
             .await
             .map_err(|error| error.to_string())?;
         if selected.settings.credentials_file() != self.credentials_file.as_deref() {
             return Err("credential file path changed; restart the target server".into());
         }
-        let targets = selected
-            .discover_api_targets()
+        let mut targets = selected
+            .discover()
             .await
             .map_err(|error| error.to_string())?;
+        for target in &mut targets {
+            let mut labels = selected.settings.shared_labels().clone();
+            labels.append(&mut target.labels);
+            target.labels = labels;
+        }
         Ok(targets.into())
     }
 }

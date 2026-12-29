@@ -77,26 +77,19 @@ impl Provider {
             Some(path) if !targets.is_empty() => Some(CredentialStore::load_async(path).await?),
             _ => None,
         };
-        self.accept(targets, credentials.as_ref()).await
+        self.accept(targets, credentials.as_ref()).await;
+        Ok(())
     }
 
     async fn accept(
         self: &Arc<Self>,
         snapshot: TargetSnapshot,
         credentials: Option<&CredentialStore>,
-    ) -> Result<(), TargetSourceError> {
-        let mut addresses = std::collections::HashSet::new();
+    ) {
         let mut registry = self.registry.write().await;
         let mut targets = BTreeMap::new();
         for target in snapshot.iter() {
             let record = Target::new(target);
-            if target.bmc.port == Some(0)
-                || targets.contains_key(&record.id)
-                || addresses.contains(&(target.bmc.ip, record.bmc.port))
-            {
-                tracing::warn!(target_id = %record.id, "skipping invalid or duplicate target");
-                continue;
-            }
             let resolved = credentials.and_then(|store| {
                 store.resolve(target.bmc.mac, target.bmc.credentials_profile.as_deref())
                     .map_err(|error| tracing::warn!(target_id = %record.id, %error, "BMC credentials unavailable"))
@@ -147,7 +140,6 @@ impl Provider {
             target
                 .credentials_available
                 .store(credentials_available, Ordering::Release);
-            addresses.insert((record.bmc.ip, record.bmc.port));
             targets.insert(record.id, target);
         }
         for (id, old) in &registry.targets {
@@ -165,7 +157,6 @@ impl Provider {
         }
         registry.targets = targets;
         registry.valid_until = now() + SNAPSHOT_TTL;
-        Ok(())
     }
 
     async fn retire_all(self: &Arc<Self>) {
@@ -285,6 +276,7 @@ async fn get_session(
 
 /// Serve discovery and session grants until the caller requests shutdown.
 ///
+/// The source supplies validated targets with unique MACs and BMC addresses.
 /// The caller supplies a dedicated BMC client with redirects and ambient proxies
 /// disabled. Credentials are reloaded at each refresh.
 pub async fn serve(

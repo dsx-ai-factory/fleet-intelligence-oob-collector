@@ -255,8 +255,7 @@ fn backend_error_kind(error: &(dyn Error + 'static)) -> &'static str {
     "other"
 }
 
-/// Wait for SIGINT or SIGTERM.
-pub async fn shutdown_signal() -> io::Result<()> {
+async fn shutdown_signal() -> io::Result<()> {
     #[cfg(unix)]
     {
         let mut terminate =
@@ -305,16 +304,6 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
     }
 }
 
-async fn load_runtime_targets(
-    options: &RuntimeOptions,
-) -> Result<config::CollectorConfig, Box<dyn Error>> {
-    if options.target_socket.is_none() {
-        config::load_config_async(&options.inventory.config).await
-    } else {
-        config::load_provider_collection_config(&options.inventory.config).await
-    }
-}
-
 async fn run_runtime_until_shutdown(
     mut options: RuntimeOptions,
     mut shutdown: Shutdown,
@@ -327,7 +316,7 @@ async fn run_runtime_until_shutdown(
     let target_config = tokio::select! {
         biased;
         () = shutdown.wait() => return Ok(()),
-        config = load_runtime_targets(&options) => config?,
+        config = config::load_config_async(&options.inventory.config) => config?,
     };
     let dispatcher = Arc::new(start_dispatcher(
         &options.inventory,
@@ -364,7 +353,7 @@ async fn run_runtime_until_shutdown(
                 None => tokio::select! {
                     biased;
                     () = shutdown.wait() => return Ok(()),
-                    config = load_runtime_targets(&options) => config?,
+                    config = config::load_config_async(&options.inventory.config) => config?,
                 },
             };
             run_collection_cycle(

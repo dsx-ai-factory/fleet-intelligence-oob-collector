@@ -89,9 +89,11 @@ Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Unix 
 
 ### Discovery and refresh
 
+Enabling the API keeps the usual collection checks. For static targets, configure at least one usable BMC and provide valid credentials for each surviving target before startup.
+
 The provider refreshes discovery and credentials every 30 seconds. If a refresh fails, the previous list remains available for up to 120 seconds from the last successful refresh. The provider logs the failure.
 
-- Discovery ignores invalid names and placement fields. It skips all targets that share a BMC MAC or the same BMC IP and effective port. Collection also skips unusable targets when serving is enabled.
+- Discovery ignores invalid names and placement fields. It skips all targets that share a BMC MAC or the same BMC IP and effective port.
 - Each target’s labels override shared labels with the same key. NICo health applies its own label rules and maps placement fields to telemetry labels.
 - NICo mode supports listing targets only. It uses the BMC proxy, rejects local `[credentials]`, and cannot issue session tokens.
 
@@ -106,7 +108,7 @@ Session requests use a separate BMC client outside the collector’s per-BMC con
 | A BMC returns `403` | Check the account’s permissions for that resource. |
 | Session verification returns `502` | Check BMC connectivity and the provider logs. An inconclusive check preserves the session. |
 | The target list returns `503` | The last successful refresh is at least 120 seconds old. Check the discovery and credential refresh logs. |
-| One target’s token request returns `503` | Check its credential profile and recent login failures. A missing profile leaves the target visible. Restart the collector if you changed the credential-file path. |
+| One target’s token request returns `503` | Check its credential profile and recent login failures. If a profile disappears after startup, the target stays visible during refresh. Restart the collector if you changed the credential-file path. |
 | A token request returns `504` | The 20-second wait expired. A login already in progress can still finish. |
 
 After a BMC login returns `401`, the provider waits 15 minutes before retrying. Other login failures trigger a 60-second wait. The provider replaces a rejected session at most once per minute. If the replacement also proves invalid, requests return `503` for the rest of that minute.

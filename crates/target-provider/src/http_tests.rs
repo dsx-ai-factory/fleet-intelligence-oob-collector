@@ -153,8 +153,7 @@ impl Fixture {
                 .into(),
                 Some(&credentials("fixture-password")),
             )
-            .await
-            .unwrap();
+            .await;
         let socket = socket_path();
         let listener = bind_socket(&socket).await.unwrap();
         let router = provider.clone().router();
@@ -271,8 +270,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
             targets.clone().into(),
             Some(&credentials("fixture-password")),
         )
-        .await
-        .unwrap();
+        .await;
     fixture.token(json!({})).await.error_for_status().unwrap();
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
     let old = fixture.provider.registry.read().await.targets[MAC].clone();
@@ -282,8 +280,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
             targets.clone().into(),
             Some(&credentials("rotated-password")),
         )
-        .await
-        .unwrap();
+        .await;
     assert!(!old.active.load(Ordering::Acquire));
     assert_eq!(
         fixture.provider.session(&old, None).await.err(),
@@ -296,8 +293,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
     fixture
         .provider
         .accept(targets.into(), Some(&credentials("rotated-password")))
-        .await
-        .unwrap();
+        .await;
     assert!(!old.active.load(Ordering::Acquire));
     let stale = fixture.token(json!({"expected_bmc": old.record.bmc})).await;
     assert_eq!(stale.status(), StatusCode::CONFLICT);
@@ -311,7 +307,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
 }
 
 #[tokio::test]
-async fn missing_credentials_and_bad_targets_do_not_drop_healthy_targets() {
+async fn unresolved_profile_blocks_only_its_own_session_grants() {
     let fixture = Fixture::new().await;
     let mut targets = fixture.targets().await;
     let mut missing = targets[0].clone();
@@ -319,15 +315,10 @@ async fn missing_credentials_and_bad_targets_do_not_drop_healthy_targets() {
     missing.bmc.port = Some(444);
     missing.bmc.credentials_profile = Some("missing".into());
     targets.push(missing);
-    targets.push(targets[0].clone());
-    let mut duplicate_address = targets[0].clone();
-    duplicate_address.bmc.mac = "00:11:22:33:44:77".parse().unwrap();
-    targets.push(duplicate_address);
     fixture
         .provider
         .accept(targets.into(), Some(&credentials("fixture-password")))
-        .await
-        .unwrap();
+        .await;
     let snapshot: Value = fixture
         .client
         .get("http://localhost/v1/targets")
@@ -437,8 +428,7 @@ async fn failed_logins_recover_after_bounded_backoff_without_another_file_edit()
                 targets.clone().into(),
                 Some(&credentials("fixture-password")),
             )
-            .await
-            .unwrap();
+            .await;
         let target = fixture.provider.registry.read().await.targets[MAC].clone();
         let remaining = target.session.lock().await.expire_backoff();
         if status == 401 {
@@ -657,8 +647,7 @@ async fn cancelled_waiter_finishes_login_across_metadata_refresh_or_retirement()
         fixture
             .provider
             .accept(targets.into(), Some(&credentials("fixture-password")))
-            .await
-            .unwrap();
+            .await;
         fixture.device.pause_login.store(false, Ordering::SeqCst);
         fixture.device.release_login.notify_one();
         if retire {
@@ -796,8 +785,7 @@ async fn missing_profile_disables_grants_without_revoking_the_existing_session()
     fixture
         .provider
         .accept(targets.clone().into(), Some(&credential_store(json!({}))))
-        .await
-        .unwrap();
+        .await;
     let unavailable = fixture.provider.registry.read().await.targets[MAC].clone();
     assert!(Arc::ptr_eq(&old.session, &unavailable.session));
     assert!(old.active.load(Ordering::Acquire));
@@ -809,8 +797,7 @@ async fn missing_profile_disables_grants_without_revoking_the_existing_session()
     fixture
         .provider
         .accept(targets.into(), Some(&credentials("fixture-password")))
-        .await
-        .unwrap();
+        .await;
     let response = fixture
         .token(json!({}))
         .await
@@ -834,13 +821,11 @@ async fn renamed_profile_keeps_its_session_when_the_new_profile_is_missing() {
     fixture
         .provider
         .accept(targets.clone().into(), Some(&credentials))
-        .await
-        .unwrap();
+        .await;
     fixture
         .provider
         .accept(targets.clone().into(), Some(&credential_store(json!({}))))
-        .await
-        .unwrap();
+        .await;
     assert_eq!(
         fixture.token(json!({})).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -848,8 +833,7 @@ async fn renamed_profile_keeps_its_session_when_the_new_profile_is_missing() {
     fixture
         .provider
         .accept(targets.into(), Some(&credentials))
-        .await
-        .unwrap();
+        .await;
     let response = fixture
         .token(json!({}))
         .await
@@ -862,23 +846,18 @@ async fn renamed_profile_keeps_its_session_when_the_new_profile_is_missing() {
 }
 
 #[tokio::test]
-async fn transport_default_port_is_shared_by_discovery_deduplication_and_login() {
+async fn discovery_and_login_share_the_effective_https_port() {
     let fixture = Fixture::new().await;
     let provider = &fixture.provider;
     let mut targets = fixture.targets().await;
     targets[0].bmc.port = None;
-    let mut duplicate = targets[0].clone();
-    duplicate.bmc.mac = "00:11:22:33:44:66".parse().unwrap();
-    duplicate.bmc.port = Some(443);
-    targets.push(duplicate);
     let mut explicit = targets[0].clone();
     explicit.bmc.mac = "00:11:22:33:44:77".parse().unwrap();
     explicit.bmc.port = Some(8443);
     targets.push(explicit);
     provider
         .accept(targets.into(), Some(&credentials("fixture-password")))
-        .await
-        .unwrap();
+        .await;
     let registry = provider.registry.read().await;
     assert_eq!(registry.targets.len(), 2);
     assert_eq!(registry.targets[MAC].record.bmc.port, 443);

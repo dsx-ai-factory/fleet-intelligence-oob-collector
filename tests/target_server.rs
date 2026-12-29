@@ -43,10 +43,36 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bmc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bmc_port = bmc.local_addr().unwrap().port();
-        let entries = format!(
-            "[[targets]]\nkind = 'compute'\nname = 'fixture-node'\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '001122334455'\ncredentials_profile = 'fixture'\nlabels = {{rack = 'fixture-rack'}}\n[[targets]]\nip = '192.0.2.11'\nmac = '001122334466'\ncredentials_profile = 'missing'\n[[targets]]\nip = '192.0.2.12'\nmac = '001122334477'\nlabels = {{'rack-id' = 'invalid'}}\n[[targets]]\nip = '192.0.2.13'\nmac = '001122334488'\nname = ' ' \n"
-        );
-        std::fs::write(&config, format!("compute_zone = 'fixture-zone'\nnode_group = 'fixture-group'\nlabels = {{site = 'shared-site'}}\n[credentials]\nfile = 'credentials.json'\n{entries}")).unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+compute_zone = "fixture-zone"
+node_group = "fixture-group"
+labels = {{site = "shared-site", rack = "shared-rack"}}
+[credentials]
+file = "credentials.json"
+[[targets]]
+kind = "compute"
+name = "fixture-node"
+ip = "127.0.0.1"
+port = {bmc_port}
+mac = "001122334455"
+credentials_profile = "fixture"
+labels = {{rack = "fixture-rack"}}
+
+# Both conflicting targets must be removed before credential resolution.
+[[targets]]
+ip = "192.0.2.11"
+mac = "001122334466"
+[[targets]]
+ip = "192.0.2.11"
+port = 443
+mac = "001122334477"
+"#
+            ),
+        )
+        .unwrap();
         std::fs::write(
             &credentials,
             r#"{"profiles":{"fixture":{"username":"fixture-user","password":"fixture-password"}}}"#,
@@ -133,12 +159,10 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
         })
         .await
         .unwrap();
-        // A blank name leaves the device usable. Consumers apply their own label rules.
         let targets = snapshot["targets"].as_array().unwrap();
-        assert_eq!(targets.len(), 4);
-        assert!(targets[3]["name"].is_null());
-        assert_eq!(targets[2]["labels"]["rack-id"], "invalid");
-        let target = &snapshot["targets"][0];
+        assert_eq!(targets.len(), 1);
+        let target = &targets[0];
+        assert!(target["bmc"].get("credentials_profile").is_none());
         assert_eq!(target["id"], "00:11:22:33:44:55");
         assert_eq!(target["name"], "fixture-node");
         assert_eq!(
@@ -175,6 +199,48 @@ async fn run_serves_metadata_during_enrollment_and_collection_then_shuts_down() 
             tokio::net::UnixStream::connect(&socket).await.is_err(),
             "shutdown closes the listener"
         );
+    }
+}
+
+#[tokio::test]
+async fn serving_preserves_collection_startup_validation() {
+    let directory = Directory::new();
+    let config = directory.0.join("config.toml");
+    let socket = directory.0.join("targets.sock");
+    std::fs::write(directory.0.join("credentials.json"), "{}").unwrap();
+    std::fs::write(
+        &config,
+        r#"
+[credentials]
+file = "credentials.json"
+[[targets]]
+ip = "192.0.2.1"
+mac = "001122334455"
+credentials_profile = "missing"
+"#,
+    )
+    .unwrap();
+
+    for serving in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bmc-collector"));
+        command
+            .args(["run", "--config"])
+            .arg(&config)
+            .env_remove("FLEETINT_SERVICE_KEY")
+            .kill_on_drop(true);
+        if serving {
+            command
+                .args(["--server-mode", "unix", "--server-socket"])
+                .arg(&socket);
+        }
+        let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("unknown credentials_profile"), "{error}");
+        assert!(!socket.exists());
     }
 }
 
