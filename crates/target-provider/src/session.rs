@@ -1,6 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderValue, StatusCode};
@@ -143,8 +144,10 @@ impl Provider {
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         // Only the in-crate Redfish fixtures use plain HTTP.
         let scheme = if cfg!(test) { "http" } else { "https" };
-        let origin = Url::parse(&format!("{scheme}://{}/", target.discovered.bmc.address()))
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let bmc = &target.record.bmc;
+        let address = SocketAddr::new(bmc.ip, bmc.port);
+        let origin =
+            Url::parse(&format!("{scheme}://{address}/")).map_err(|_| StatusCode::BAD_GATEWAY)?;
         let response = self
             .hardware
             .post(origin.join(SESSIONS).map_err(|_| StatusCode::BAD_GATEWAY)?)

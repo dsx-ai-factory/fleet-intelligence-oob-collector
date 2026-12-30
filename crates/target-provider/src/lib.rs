@@ -16,7 +16,7 @@ mod http;
 mod session;
 mod wire;
 
-pub use http::serve;
+pub use http::Provider;
 
 pub mod credentials;
 pub mod models;

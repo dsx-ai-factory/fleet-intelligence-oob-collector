@@ -173,16 +173,6 @@ impl TargetDefaults {
 }
 
 impl TargetConfig {
-    /// Absolute path for consumers that resolve credentials separately.
-    pub fn credentials_file(&self) -> Option<&Path> {
-        self.credentials_file.as_deref()
-    }
-
-    /// User-supplied labels shared by all targets, before NICo rendering.
-    pub fn shared_labels(&self) -> &BTreeMap<String, String> {
-        &self.defaults.labels
-    }
-
     /// Discover from any provider and apply shared Fleet normalization and
     /// credentials. No static target definitions are needed.
     pub async fn resolve_from(
@@ -194,15 +184,18 @@ impl TargetConfig {
             .await
             .map_err(|error| error as Box<dyn Error>)?;
         require_targets(&targets)?;
-        let credentials = match &self.credentials_file {
-            Some(file) => Some(
-                CredentialStore::load_async(file)
-                    .await
-                    .map_err(|error| error as Box<dyn Error>)?,
-            ),
-            None => None,
-        };
+        let credentials = self.load_credentials().await?;
         self.resolve_targets(&targets, credentials.as_ref())
+    }
+
+    async fn load_credentials(&self) -> Result<Option<CredentialStore>, Box<dyn Error>> {
+        match &self.credentials_file {
+            Some(file) => CredentialStore::load_async(file)
+                .await
+                .map(Some)
+                .map_err(|error| error as Box<dyn Error>),
+            None => Ok(None),
+        }
     }
 
     fn resolve_targets(
@@ -315,34 +308,54 @@ pub fn load_target_credentials(
     Ok((resolved.username, resolved.password))
 }
 
-/// Runtime loader: use async file I/O and preserve static configuration's
-/// credentials-file-before-target-validation error precedence.
+/// One discovery result shared by collection and optional local consumers.
+/// Credentials stay separate from the device records.
+pub struct RuntimeTargets {
+    settings: TargetConfig,
+    pub targets: Vec<Target>,
+    pub credentials: Option<CredentialStore>,
+}
+
+impl RuntimeTargets {
+    pub fn resolve(&self) -> Result<CollectorConfig, Box<dyn Error>> {
+        require_targets(&self.targets)?;
+        self.settings
+            .resolve_targets(&self.targets, self.credentials.as_ref())
+    }
+
+    pub fn credentials_file(&self) -> Option<&Path> {
+        self.settings.credentials_file.as_deref()
+    }
+}
+
 pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
+    load_runtime_targets(path).await?.resolve()
+}
+
+pub async fn load_runtime_targets(path: &str) -> Result<RuntimeTargets, Box<dyn Error>> {
     let contents = tokio::fs::read_to_string(path).await?;
     let raw = parse_raw_config(&contents, path)?;
-    if !matches!(raw.target_source, SourceSelection::Static) {
-        let selected = prepare_config(raw, path)?.into_source()?;
-        return selected
-            .settings
-            .resolve_from(selected.source.as_ref())
-            .await;
+    if matches!(raw.target_source, SourceSelection::Static) {
+        require_static_targets(&raw, path)?;
     }
-    require_static_targets(&raw, path)?;
     let parsed = prepare_config(raw, path)?;
-    let credentials = CredentialStore::load_async(
-        parsed
-            .settings
-            .credentials_file
-            .as_deref()
-            .ok_or("static targets require [credentials].file")?,
-    )
-    .await
-    .map_err(|error| error as Box<dyn Error>)?;
-    let targets =
-        discover_static_targets(parsed.targets).map_err(|error| error as Box<dyn Error>)?;
-    parsed
-        .settings
-        .resolve_targets(&targets, Some(&credentials))
+    // Preserve the static loader's credential-file error precedence.
+    let credentials = parsed.settings.load_credentials().await?;
+    let mut selected = parsed.into_source()?;
+    let mut targets = selected.discover().await?;
+    let labels = std::mem::take(&mut selected.settings.defaults.labels);
+    if !labels.is_empty() {
+        for target in &mut targets {
+            let mut merged = labels.clone();
+            merged.append(&mut target.labels);
+            target.labels = merged;
+        }
+    }
+    Ok(RuntimeTargets {
+        settings: selected.settings,
+        targets,
+        credentials,
+    })
 }
 
 pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig, Box<dyn Error>> {

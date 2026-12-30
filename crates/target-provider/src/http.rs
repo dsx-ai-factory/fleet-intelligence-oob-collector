@@ -3,9 +3,7 @@
 
 //! Backend-independent discovery and Redfish session service.
 
-use crate::{
-    BasicAuthCredentials, CredentialStore, TargetSnapshot, TargetSource, TargetSourceError,
-};
+use crate::{BasicAuthCredentials, CredentialStore, TargetSourceError};
 use crate::{session, wire};
 
 use std::collections::BTreeMap;
@@ -13,7 +11,6 @@ use std::future::{Future, IntoFuture};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -25,20 +22,15 @@ use tokio::sync::{Mutex, RwLock};
 
 use wire::{SessionGrant, SessionRequest, Snapshot, Target};
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const SNAPSHOT_TTL: Duration = Duration::from_secs(120);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CONCURRENT_LOGOUTS: usize = 32;
 
 pub(crate) struct ManagedTarget {
     pub(crate) record: Target,
-    pub(crate) discovered: crate::Target,
+    profile: Option<String>,
+    available: bool,
     pub(crate) credentials: Option<Arc<BasicAuthCredentials>>,
-    // Keep the last resolved account for binding identity, but disable grants
-    // while its profile cannot be resolved from the current credential file.
-    // Shared by every object of one binding so in-flight requests see changes.
-    pub(crate) credentials_available: Arc<AtomicBool>,
-    pub(crate) active: Arc<AtomicBool>,
     pub(crate) session: Arc<Mutex<session::SessionState>>,
 }
 
@@ -47,116 +39,79 @@ struct Registry {
     targets: BTreeMap<String, Arc<ManagedTarget>>,
 }
 
-pub(crate) struct Provider {
+/// Current HTTP snapshot and the sessions associated with its BMCs.
+pub struct Provider {
     registry: RwLock<Registry>,
     pub(crate) hardware: reqwest::Client,
-}
-
-fn same_credentials(a: Option<&BasicAuthCredentials>, b: Option<&BasicAuthCredentials>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.username == b.username && a.password == b.password,
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-pub(crate) fn now() -> Instant {
-    Instant::now()
 }
 
 pub(crate) type ApiResult<T> = Result<T, StatusCode>;
 
 impl Provider {
-    async fn refresh(
-        self: &Arc<Self>,
-        source: &dyn TargetSource,
-        path: Option<&std::path::Path>,
-    ) -> Result<(), TargetSourceError> {
-        let targets = source.discover().await?;
-        let credentials = match path {
-            Some(path) if !targets.is_empty() => Some(CredentialStore::load_async(path).await?),
-            _ => None,
-        };
-        self.accept(targets, credentials.as_ref()).await;
-        Ok(())
+    /// Supply a dedicated BMC client with redirects and ambient proxies disabled.
+    pub fn new(hardware: reqwest::Client) -> Arc<Self> {
+        Arc::new(Self {
+            registry: RwLock::new(Registry {
+                valid_until: Instant::now(),
+                targets: BTreeMap::new(),
+            }),
+            hardware,
+        })
     }
 
-    async fn accept(
+    /// Publish a validated discovery result. Only an unchanged connection and
+    /// account can reuse a session, including any login already in progress.
+    pub async fn publish(
         self: &Arc<Self>,
-        snapshot: TargetSnapshot,
+        snapshot: &[crate::Target],
         credentials: Option<&CredentialStore>,
     ) {
         let mut registry = self.registry.write().await;
-        let mut targets = BTreeMap::new();
-        for target in snapshot.iter() {
+        let mut previous = std::mem::take(&mut registry.targets);
+        for target in snapshot {
             let record = Target::new(target);
+            let profile = target.bmc.credentials_profile.clone();
             let resolved = credentials.and_then(|store| {
-                store.resolve(target.bmc.mac, target.bmc.credentials_profile.as_deref())
+                store.resolve(target.id(), profile.as_deref())
                     .map_err(|error| tracing::warn!(target_id = %record.id, %error, "BMC credentials unavailable"))
                     .ok()
-            }).map(Arc::new);
-            let previous_binding = registry.targets.get(&record.id).filter(|previous| {
-                previous.record.bmc.ip == record.bmc.ip
-                    && previous.record.bmc.port == record.bmc.port
+                    .map(Arc::new)
             });
-            let credentials_available = resolved.is_some();
-            // A transient lookup failure must not revoke a known BMC session.
-            // Recovery compares the next resolved account to this last valid one.
-            let resolved = resolved.or_else(|| {
-                previous_binding
-                    .filter(|previous| {
-                        previous.discovered.bmc.credentials_profile
-                            == target.bmc.credentials_profile
-                    })
-                    .and_then(|previous| previous.credentials.clone())
+            let available = resolved.is_some();
+            let prior = previous
+                .get(&record.id)
+                .filter(|old| old.record.bmc == record.bmc);
+            // Keep the session through a temporary profile outage, but block
+            // grants until the same account resolves again.
+            let credentials = resolved.or_else(|| {
+                prior
+                    .filter(|old| old.profile == profile)
+                    .and_then(|old| old.credentials.clone())
             });
-            let binding = previous_binding.filter(|previous| {
-                same_credentials(previous.credentials.as_deref(), resolved.as_deref())
-            });
-            let previous = binding.filter(|previous| {
-                previous.record == record
-                    && previous.credentials_available.load(Ordering::Acquire)
-                        == credentials_available
-                    && previous.discovered.bmc.credentials_profile == target.bmc.credentials_profile
-            });
-            let target = previous.cloned().unwrap_or_else(|| {
-                let mut target = target.clone();
-                target.bmc.port = Some(record.bmc.port);
+            let session = if let Some(old) = prior.filter(|old| old.credentials == credentials) {
+                let session = old.session.clone();
+                previous.remove(&record.id);
+                session
+            } else {
+                Arc::default()
+            };
+            registry.targets.insert(
+                record.id.clone(),
                 Arc::new(ManagedTarget {
-                    record: record.clone(),
-                    discovered: target,
-                    credentials: resolved,
-                    credentials_available: binding
-                        .map(|previous| previous.credentials_available.clone())
-                        .unwrap_or_default(),
-                    active: binding
-                        .map(|previous| previous.active.clone())
-                        .unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
-                    session: binding
-                        .map(|previous| previous.session.clone())
-                        .unwrap_or_default(),
-                })
-            });
-            target
-                .credentials_available
-                .store(credentials_available, Ordering::Release);
-            targets.insert(record.id, target);
+                    record,
+                    profile,
+                    available,
+                    credentials,
+                    session,
+                }),
+            );
         }
-        for (id, old) in &registry.targets {
-            if !targets
-                .get(id)
-                .is_some_and(|new| Arc::ptr_eq(&old.session, &new.session))
-            {
-                old.active.store(false, Ordering::Release);
-                let provider = self.clone();
-                let old = old.clone();
-                tokio::spawn(async move {
-                    provider.retire_session(&old).await;
-                });
-            }
+        registry.valid_until = Instant::now() + SNAPSHOT_TTL;
+        drop(registry);
+        for old in previous.into_values() {
+            let provider = self.clone();
+            tokio::spawn(async move { provider.retire_session(&old).await });
         }
-        registry.targets = targets;
-        registry.valid_until = now() + SNAPSHOT_TTL;
     }
 
     async fn retire_all(self: &Arc<Self>) {
@@ -164,10 +119,7 @@ impl Provider {
         // hold the session lock while rechecking the registry before a grant.
         let targets = {
             let mut registry = self.registry.write().await;
-            registry.valid_until = now();
-            for target in registry.targets.values() {
-                target.active.store(false, Ordering::Release);
-            }
+            registry.valid_until = Instant::now();
             std::mem::take(&mut registry.targets)
         };
 
@@ -191,13 +143,16 @@ impl Provider {
         }
     }
 
-    /// Whether a binding may issue tokens now: still live, with resolvable
-    /// credentials, under the current (not a captured) snapshot deadline.
+    // The session Arc identifies one continuous connection/account lifetime.
     pub(crate) async fn grantable(&self, target: &ManagedTarget) -> bool {
         let registry = self.registry.read().await;
-        registry.valid_until > now()
-            && target.active.load(Ordering::Acquire)
-            && target.credentials_available.load(Ordering::Acquire)
+        registry.valid_until > Instant::now()
+            && registry
+                .targets
+                .get(&target.record.id)
+                .is_some_and(|current| {
+                    current.available && Arc::ptr_eq(&current.session, &target.session)
+                })
     }
 
     fn router(self: Arc<Self>) -> Router {
@@ -219,7 +174,7 @@ async fn list_targets(
     State(provider): State<Arc<Provider>>,
 ) -> ApiResult<(HeaderMap, Json<Snapshot>)> {
     let registry = provider.registry.read().await;
-    if registry.valid_until <= now() {
+    if registry.valid_until <= Instant::now() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     Ok((
@@ -241,7 +196,7 @@ async fn get_session(
 ) -> ApiResult<(HeaderMap, Json<SessionGrant>)> {
     let target = {
         let registry = provider.registry.read().await;
-        if registry.valid_until <= now() {
+        if registry.valid_until <= Instant::now() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         registry
@@ -274,79 +229,43 @@ async fn get_session(
     Ok((private_headers(), Json(grant)))
 }
 
-/// Serve discovery and session grants until the caller requests shutdown.
-///
-/// The source supplies validated targets with unique MACs and BMC addresses.
-/// The caller supplies a dedicated BMC client with redirects and ambient proxies
-/// disabled. Credentials are reloaded at each refresh.
-pub async fn serve(
-    source: Arc<dyn TargetSource>,
-    credentials_file: Option<PathBuf>,
-    path: PathBuf,
-    hardware: reqwest::Client,
-    shutdown: impl Future<Output = ()>,
-) -> Result<(), TargetSourceError> {
-    let provider = Arc::new(Provider {
-        registry: RwLock::new(Registry {
-            valid_until: now(),
-            targets: BTreeMap::new(),
-        }),
-        hardware,
-    });
-    tokio::pin!(shutdown);
-    tokio::select! {
-        biased;
-        () = &mut shutdown => return Ok(()),
-        result = provider.refresh(source.as_ref(), credentials_file.as_deref()) => result?,
-    }
-    let (stop, mut stopped) = tokio::sync::watch::channel(false);
-    let listener = bind_socket(&path).await?;
-    let _socket = SocketFile::new(path)?;
-    tracing::info!("target provider listening on Unix socket");
-    let server = axum::serve(listener, provider.clone().router())
-        .with_graceful_shutdown(async move {
-            let _ = stopped.changed().await;
-        })
-        .into_future();
-    tokio::pin!(server);
-    let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
-    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    refresh.tick().await;
-    loop {
+impl Provider {
+    /// Serve the latest published targets until shutdown.
+    pub async fn serve(
+        self: Arc<Self>,
+        path: PathBuf,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), TargetSourceError> {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let listener = bind_socket(&path).await?;
+        let _socket = SocketFile::new(path)?;
+        tracing::info!("target provider listening on Unix socket");
+        let server = axum::serve(listener, self.clone().router())
+            .with_graceful_shutdown(async move {
+                let _ = stopped.changed().await;
+            })
+            .into_future();
+        tokio::pin!(server);
         tokio::select! {
             result = &mut server => return result.map_err(Into::into),
-            () = &mut shutdown => break,
-            _ = refresh.tick() => {
-                // Finish discovery before accepting it. Failed refreshes never
-                // change membership or extend the last good snapshot's deadline.
-                let result = provider.refresh(source.as_ref(), credentials_file.as_deref());
-                tokio::select! {
-                    result = &mut server => return result.map_err(Into::into),
-                    () = &mut shutdown => break,
-                    result = result => {
-                        if let Err(error) = result {
-                            tracing::warn!(%error, "target refresh failed; retaining snapshot until expiry");
-                        }
-                    }
-                }
+            () = shutdown => {}
+        }
+        let _ = stop.send(true);
+        // Share one deadline between HTTP drain and best-effort BMC logout.
+        let drain = async {
+            let ((), result) = tokio::join!(biased; self.retire_all(), server);
+            result
+        };
+        match tokio::time::timeout(Duration::from_secs(10), drain).await {
+            Ok(result) => result?,
+            Err(_) => {
+                tracing::warn!(
+                    "target server shutdown timed out while draining requests or retiring BMC sessions"
+                )
             }
         }
+        Ok(())
     }
-    let _ = stop.send(true);
-    // Share one deadline between HTTP drain and best-effort BMC logout.
-    let drain = async {
-        let ((), result) = tokio::join!(biased; provider.retire_all(), server);
-        result
-    };
-    match tokio::time::timeout(Duration::from_secs(10), drain).await {
-        Ok(result) => result?,
-        Err(_) => {
-            tracing::warn!(
-                "target server shutdown timed out while draining requests or retiring BMC sessions"
-            )
-        }
-    }
-    Ok(())
 }
 
 // Do not unlink a live listener, regular file, or symlink at the configured path.

@@ -122,6 +122,7 @@ impl CredentialStore {
 }
 
 /// BMC credentials resolved from the shared JSON secret file.
+#[derive(PartialEq, Eq)]
 pub struct BasicAuthCredentials {
     pub username: String,
     pub password: String,

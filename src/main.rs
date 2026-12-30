@@ -338,60 +338,24 @@ mod server_tests {
     use super::*;
 
     #[test]
-    fn server_socket_requires_unix_mode() {
-        let cli = Cli::try_parse_from([
-            "bmc-collector",
-            "run",
-            "--server-socket",
-            "/tmp/targets.sock",
-        ])
-        .unwrap();
-        let Command::Run(args) = cli.command else {
-            panic!("wrong command")
+    fn unix_socket_is_opt_in() {
+        let socket = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["bmc-collector", "run"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Command::Run(args) = cli.command else {
+                unreachable!()
+            };
+            args.server.into_socket()
         };
-        assert!(args.server.into_socket().is_err());
-        assert!(Cli::try_parse_from(["bmc-collector", "run", "--server-mode", "tcp"]).is_err());
-    }
-
-    #[test]
-    fn unix_mode_defaults_the_socket_and_verifies_bmc_certificates() {
-        let cli = Cli::try_parse_from(["bmc-collector", "run", "--server-mode", "unix"]).unwrap();
-        let Command::Run(args) = cli.command else {
-            panic!("wrong command")
-        };
-        assert!(!args.collector.insecure_tls);
+        assert_eq!(socket(&[]).unwrap(), None);
+        assert!(socket(&["--server-socket", "/tmp/targets.sock"]).is_err());
         assert_eq!(
-            args.server.into_socket().unwrap(),
-            Some("/run/fleetint/targets.sock".into())
-        );
-    }
-
-    #[test]
-    fn target_server_is_disabled_by_default() {
-        let cli = Cli::try_parse_from(["bmc-collector", "run"]).unwrap();
-        let Command::Run(args) = cli.command else {
-            panic!("wrong command")
-        };
-        assert_eq!(args.server.into_socket().unwrap(), None);
-    }
-
-    #[test]
-    fn target_server_can_be_enabled_on_run() {
-        let cli = Cli::try_parse_from([
-            "bmc-collector",
-            "run",
-            "--server-mode",
-            "unix",
-            "--server-socket",
-            "/tmp/targets.sock",
-        ])
-        .unwrap();
-        let Command::Run(args) = cli.command else {
-            panic!("wrong command")
-        };
-        assert_eq!(
-            args.server.into_socket().unwrap(),
-            Some("/tmp/targets.sock".into())
+            socket(&["--server-mode", "unix"]).unwrap(),
+            Some(DEFAULT_TARGET_SOCKET.into())
         );
     }
 }

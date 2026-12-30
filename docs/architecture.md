@@ -91,7 +91,7 @@ Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Unix 
 
 Enabling the API keeps the usual collection checks. For static targets, configure at least one usable BMC and provide valid credentials for each surviving target before startup.
 
-The provider refreshes discovery and credentials every 30 seconds. If a refresh fails, the previous list remains available for up to 120 seconds from the last successful refresh. The provider logs the failure.
+The runtime publishes the targets and credentials it loads for each collection cycle to the local provider. While the API is enabled, the runtime also refreshes them every 30 seconds. If a refresh fails, the previous list remains available for up to 120 seconds from the last successful refresh. The provider logs the failure.
 
 - Discovery ignores invalid names and placement fields. It skips all targets that share a BMC MAC or the same BMC IP and effective port.
 - Each target’s labels override shared labels with the same key. NICo health applies its own label rules and maps placement fields to telemetry labels.

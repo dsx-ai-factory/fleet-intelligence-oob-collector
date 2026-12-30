@@ -270,18 +270,31 @@ async fn shutdown_signal() -> io::Result<()> {
 }
 
 pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> {
-    let (sender, receiver) = watch::channel(false);
-    let server = target_server::run(
-        options.inventory.config.clone(),
-        options.target_socket.clone(),
-        options.inventory.insecure_tls,
-        Shutdown(receiver.clone()),
+    tracing::info!(
+        version = %bmc_inventory::COLLECTOR_VERSION,
+        "starting OOB collector"
     );
-    let runtime = run_runtime_until_shutdown(options, Shutdown(receiver));
+    let collector_config = options.collector_config_from_env(|name| std::env::var(name))?;
+    let signal = shutdown_signal();
+    tokio::pin!(signal);
+    let (targets, initial) = tokio::select! {
+        biased;
+        result = &mut signal => return Ok(result?),
+        config = target_server::Targets::new(&options) => config?,
+    };
+    let (sender, receiver) = watch::channel(false);
+    let server = targets.serve(Shutdown(receiver.clone()));
+    let runtime = run_runtime_until_shutdown(
+        options,
+        collector_config,
+        &targets,
+        initial,
+        Shutdown(receiver),
+    );
     tokio::pin!(runtime, server);
     tokio::select! {
         biased;
-        signal = shutdown_signal() => {
+        signal = &mut signal => {
             sender.send_replace(true);
             tracing::info!("shutdown requested; stopping target server and draining inventory uploads");
             let (runtime_result, server_result) = tokio::join!(runtime, server);
@@ -306,18 +319,11 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
 
 async fn run_runtime_until_shutdown(
     mut options: RuntimeOptions,
+    collector_config: CollectorConfig,
+    targets: &target_server::Targets,
+    target_config: config::CollectorConfig,
     mut shutdown: Shutdown,
 ) -> Result<(), Box<dyn Error>> {
-    tracing::info!(
-        version = %bmc_inventory::COLLECTOR_VERSION,
-        "starting OOB collector"
-    );
-    let collector_config = options.collector_config_from_env(|name| std::env::var(name))?;
-    let target_config = tokio::select! {
-        biased;
-        () = shutdown.wait() => return Ok(()),
-        config = config::load_config_async(&options.inventory.config) => config?,
-    };
     let dispatcher = Arc::new(start_dispatcher(
         &options.inventory,
         &target_config.targets,
@@ -353,7 +359,7 @@ async fn run_runtime_until_shutdown(
                 None => tokio::select! {
                     biased;
                     () = shutdown.wait() => return Ok(()),
-                    config = config::load_config_async(&options.inventory.config) => config?,
+                    config = targets.load() => config?,
                 },
             };
             run_collection_cycle(

@@ -625,6 +625,122 @@ async fn startup_and_collection_failure_are_visible_before_retry_and_upload() {
 }
 
 #[tokio::test]
+async fn target_api_shares_collection_snapshot_and_shutdown() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bmc = unavailable_bmc().await;
+    let config = std::env::temp_dir().join(format!("api-{}.toml", std::process::id()));
+    let credentials = config.with_extension("json");
+    let socket = config.with_extension("sock");
+    std::fs::write(
+        &credentials,
+        r#"{"profiles":{"fixture":{"username":"fixture-user","password":"fixture-password"}}}"#,
+    )
+    .unwrap();
+    let contents = format!(
+        r#"
+compute_zone = "fixture-zone"
+labels = {{ site = "shared", rack = "default" }}
+[credentials]
+file = {credentials:?}
+[[targets]]
+ip = "127.0.0.1"
+port = {}
+mac = "001122334455"
+credentials_profile = "fixture"
+labels = {{ rack = "local" }}
+"#,
+        bmc.port()
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bmc-collector"));
+    command
+        .args(["run", "--config"])
+        .arg(&config)
+        .args(["--server-mode", "unix", "--server-socket"])
+        .arg(&socket)
+        .args([
+            "--interval-seconds",
+            "1",
+            "--target-retry-delay-seconds",
+            "0",
+            "--disable-latency-probe",
+        ])
+        .env("FLEETINT_SERVICE_KEY", "fixture-key")
+        .env(
+            "FLEETINT_BACKEND_URL",
+            format!("http://{}", backend.local_addr().unwrap()),
+        )
+        .env("NO_PROXY", "*")
+        .kill_on_drop(true);
+    std::fs::write(
+        &config,
+        contents.replace(
+            r#"credentials_profile = "fixture""#,
+            r#"credentials_profile = "missing""#,
+        ),
+    )
+    .unwrap();
+    let invalid = timeout(Duration::from_secs(5), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown credentials_profile"));
+    assert!(!socket.exists());
+
+    std::fs::write(&config, &contents).unwrap();
+    let mut runtime = Runtime {
+        child: command.spawn().unwrap(),
+        config,
+        credentials,
+    };
+    let (mut enrollment, _) = accept_request(&backend).await;
+    let client = reqwest::Client::builder()
+        .unix_socket(socket.as_path())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let list = || async {
+        client
+            .get("http://localhost/v1/targets")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let snapshot = list().await;
+    let target = &snapshot["targets"][0];
+    assert_eq!(target["compute_zone"], "fixture-zone");
+    assert_eq!(
+        target["labels"],
+        serde_json::json!({"site":"shared","rack":"local"})
+    );
+    assert_eq!(
+        target["bmc"],
+        serde_json::json!({"ip":"127.0.0.1","port":bmc.port(),"mac":"00:11:22:33:44:55"})
+    );
+    std::fs::write(
+        &runtime.config,
+        contents.replace("001122334455", "001122334466"),
+    )
+    .unwrap();
+    reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
+    for mac in ["00:11:22:33:44:55", "00:11:22:33:44:66"] {
+        let (mut inventory, request) = accept_request(&backend).await;
+        assert!(request.contains(mac));
+        assert_eq!(list().await["targets"][0]["id"], mac);
+        reply(&mut inventory, r#"{"results":[{"status":"OK"}]}"#).await;
+        complete_attestation(&backend, mac, "OK").await;
+    }
+    runtime.signal("-TERM").await;
+    runtime.expect_clean_exit().await;
+    assert!(!socket.exists());
+}
+
+#[tokio::test]
 async fn signals_stop_during_pending_enrollment() {
     for signal in ["-INT", "-TERM"] {
         let backend = TcpListener::bind("127.0.0.1:0").await.expect("backend");

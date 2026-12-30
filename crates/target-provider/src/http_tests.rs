@@ -1,7 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::atomic::{AtomicU16, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
@@ -34,6 +34,8 @@ struct Fixture {
     device: Arc<Device>,
     client: reqwest::Client,
     socket: PathBuf,
+    target: SourceTarget,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Drop for Fixture {
@@ -124,46 +126,53 @@ impl Fixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let bmc = tokio::spawn(async move { axum::serve(listener, hardware).await.unwrap() });
-        let provider = Arc::new(Provider {
-            registry: RwLock::new(Registry {
-                valid_until: now(),
-                targets: BTreeMap::new(),
-            }),
-            hardware: reqwest::Client::builder()
+        let provider = Provider::new(
+            reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
-        });
+        );
+        let target = SourceTarget {
+            kind: TargetKind::Compute,
+            name: Some("fixture-node".into()),
+            compute_zone: None,
+            node_group: None,
+            bmc: crate::BmcEndpoint {
+                ip: "127.0.0.1".parse().unwrap(),
+                port: Some(port),
+                mac: MAC.parse().unwrap(),
+                credentials_profile: Some("fixture".into()),
+            },
+            labels: BTreeMap::new(),
+        };
         provider
-            .accept(
-                vec![SourceTarget {
-                    kind: TargetKind::Compute,
-                    name: Some("fixture-node".into()),
-                    compute_zone: None,
-                    node_group: None,
-                    bmc: crate::BmcEndpoint {
-                        ip: "127.0.0.1".parse().unwrap(),
-                        port: Some(port),
-                        mac: MAC.parse().unwrap(),
-                        credentials_profile: Some("fixture".into()),
-                    },
-                    labels: BTreeMap::new(),
-                }]
-                .into(),
+            .publish(
+                std::slice::from_ref(&target),
                 Some(&credentials("fixture-password")),
             )
             .await;
         let socket = socket_path();
-        let listener = bind_socket(&socket).await.unwrap();
-        let router = provider.clone().router();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let service = provider.clone().serve(socket.clone(), async {
+            let _ = stopped.await;
+        });
+        let server = tokio::spawn(async move { service.await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !socket.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let client = reqwest::Client::builder()
             .unix_socket(socket.as_path())
             .no_proxy()
             .build()
             .unwrap();
         Self {
+            target,
+            stop: Some(stop),
             provider,
             device,
             client,
@@ -179,15 +188,38 @@ impl Fixture {
             .await
             .unwrap()
     }
-    async fn targets(&self) -> Vec<SourceTarget> {
-        self.provider
-            .registry
-            .read()
+    async fn cancel_request_at(&self, started: &tokio::sync::Notify) {
+        let caller = tokio::spawn(get_session(
+            State(self.provider.clone()),
+            Path(MAC.into()),
+            Json(SessionRequest::default()),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
             .await
-            .targets
-            .values()
-            .map(|entry| entry.discovered.clone())
-            .collect()
+            .unwrap();
+        caller.abort();
+        let _ = caller.await;
+    }
+    async fn shutdown(mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(12), self.tasks.pop().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!self.socket.exists());
+        assert_eq!(self.device.deletes.load(Ordering::SeqCst), 1);
+    }
+    async fn publish(&self, targets: &[SourceTarget], password: &str) {
+        self.provider
+            .publish(targets, Some(&credentials(password)))
+            .await;
+    }
+    async fn list(&self) -> reqwest::Response {
+        self.client
+            .get("http://localhost/v1/targets")
+            .send()
+            .await
+            .unwrap()
     }
 }
 
@@ -215,12 +247,7 @@ fn credential_store(body: Value) -> CredentialStore {
 #[tokio::test]
 async fn discovery_and_concurrent_token_replacement() {
     let fixture = Fixture::new().await;
-    let response = fixture
-        .client
-        .get("http://localhost/v1/targets")
-        .send()
-        .await
-        .unwrap();
+    let response = fixture.list().await;
     assert_eq!(response.headers()["cache-control"], "no-store");
     let text = response.text().await.unwrap();
     assert!(
@@ -262,26 +289,14 @@ async fn discovery_and_concurrent_token_replacement() {
 async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retire_them() {
     let fixture = Fixture::new().await;
     fixture.token(json!({})).await.error_for_status().unwrap();
-    let mut targets = fixture.targets().await;
+    let mut targets = vec![fixture.target.clone()];
     targets[0].labels.insert("rack".into(), "updated".into());
-    fixture
-        .provider
-        .accept(
-            targets.clone().into(),
-            Some(&credentials("fixture-password")),
-        )
-        .await;
+    fixture.publish(&targets, "fixture-password").await;
     fixture.token(json!({})).await.error_for_status().unwrap();
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
     let old = fixture.provider.registry.read().await.targets[MAC].clone();
-    fixture
-        .provider
-        .accept(
-            targets.clone().into(),
-            Some(&credentials("rotated-password")),
-        )
-        .await;
-    assert!(!old.active.load(Ordering::Acquire));
+    fixture.publish(&targets, "rotated-password").await;
+    assert!(!fixture.provider.grantable(&old).await);
     assert_eq!(
         fixture.provider.session(&old, None).await.err(),
         Some(StatusCode::SERVICE_UNAVAILABLE)
@@ -290,11 +305,8 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
     let old = fixture.provider.registry.read().await.targets[MAC].clone();
     targets[0].bmc.port = Some(1);
-    fixture
-        .provider
-        .accept(targets.into(), Some(&credentials("rotated-password")))
-        .await;
-    assert!(!old.active.load(Ordering::Acquire));
+    fixture.publish(&targets, "rotated-password").await;
+    assert!(!fixture.provider.grantable(&old).await);
     let stale = fixture.token(json!({"expected_bmc": old.record.bmc})).await;
     assert_eq!(stale.status(), StatusCode::CONFLICT);
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -309,26 +321,15 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
 #[tokio::test]
 async fn unresolved_profile_blocks_only_its_own_session_grants() {
     let fixture = Fixture::new().await;
-    let mut targets = fixture.targets().await;
+    let mut targets = vec![fixture.target.clone()];
     let mut missing = targets[0].clone();
     missing.bmc.mac = "00:11:22:33:44:66".parse().unwrap();
-    missing.bmc.port = Some(444);
+    missing.bmc.port = None;
     missing.bmc.credentials_profile = Some("missing".into());
     targets.push(missing);
-    fixture
-        .provider
-        .accept(targets.into(), Some(&credentials("fixture-password")))
-        .await;
-    let snapshot: Value = fixture
-        .client
-        .get("http://localhost/v1/targets")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(snapshot["targets"].as_array().unwrap().len(), 2);
+    fixture.publish(&targets, "fixture-password").await;
+    let snapshot: Value = fixture.list().await.json().await.unwrap();
+    assert_eq!(snapshot["targets"][1]["bmc"]["port"], 443);
     assert_eq!(
         fixture
             .client
@@ -341,30 +342,28 @@ async fn unresolved_profile_blocks_only_its_own_session_grants() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     fixture.token(json!({})).await.error_for_status().unwrap();
+
+    let old = fixture.provider.registry.read().await.targets[MAC].clone();
+    fixture
+        .provider
+        .publish(&targets, Some(&credential_store(json!({}))))
+        .await;
+    assert!(!fixture.provider.grantable(&old).await);
+    assert_eq!(
+        fixture.token(json!({})).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fixture.publish(&targets, "fixture-password").await;
+    assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn refresh_failure_preserves_snapshot_without_extending_expiry() {
-    struct Failed;
-    #[async_trait::async_trait]
-    impl TargetSource for Failed {
-        async fn discover(&self) -> Result<TargetSnapshot, TargetSourceError> {
-            Err("fixture unavailable".into())
-        }
-    }
+async fn expired_snapshot_blocks_discovery_and_login() {
     let fixture = Fixture::new().await;
-    let deadline = fixture.provider.registry.read().await.valid_until;
-    assert!(fixture.provider.refresh(&Failed, None).await.is_err());
-    assert_eq!(fixture.provider.registry.read().await.valid_until, deadline);
-    fixture.provider.registry.write().await.valid_until = now();
+    fixture.provider.registry.write().await.valid_until = Instant::now();
     assert_eq!(
-        fixture
-            .client
-            .get("http://localhost/v1/targets")
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        fixture.list().await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
@@ -421,14 +420,8 @@ async fn failed_logins_recover_after_bounded_backoff_without_another_file_edit()
             fixture.token(json!({})).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        let targets = fixture.targets().await;
-        fixture
-            .provider
-            .accept(
-                targets.clone().into(),
-                Some(&credentials("fixture-password")),
-            )
-            .await;
+        let targets = vec![fixture.target.clone()];
+        fixture.publish(&targets, "fixture-password").await;
         let target = fixture.provider.registry.read().await.targets[MAC].clone();
         let remaining = target.session.lock().await.expire_backoff();
         if status == 401 {
@@ -497,50 +490,6 @@ async fn unix_shutdown_preserves_replaced_socket_and_regular_file() {
 }
 
 #[tokio::test]
-async fn unix_shutdown_deletes_cached_session_before_returning() {
-    let fixture = Fixture::new().await;
-    let path = socket_path();
-    let file = path.with_extension("json");
-    std::fs::write(
-        &file,
-        r#"{"profiles":{"fixture":{"username":"fixture-user","password":"fixture-password"}}}"#,
-    )
-    .unwrap();
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(serve(
-        Arc::new(crate::StaticTargetSource::new(fixture.targets().await)),
-        Some(file.clone()),
-        path.clone(),
-        fixture.provider.hardware.clone(),
-        async { stopped.await.unwrap() },
-    ));
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !path.exists() {
-            tokio::task::yield_now().await;
-        }
-        let client = reqwest::Client::builder()
-            .unix_socket(path.as_path())
-            .no_proxy()
-            .build()
-            .unwrap();
-        let response = client
-            .post(format!("http://localhost/v1/targets/{MAC}/bmc/token"))
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        stop.send(()).unwrap();
-        task.await.unwrap().unwrap();
-    })
-    .await
-    .unwrap();
-    std::fs::remove_file(file).unwrap();
-    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 1);
-    assert!(!path.exists());
-}
-
-#[tokio::test]
 async fn shutdown_retires_a_login_in_progress_without_granting_a_token() {
     let fixture = Fixture::new().await;
     fixture.device.pause_login.store(true, Ordering::SeqCst);
@@ -549,7 +498,7 @@ async fn shutdown_retires_a_login_in_progress_without_granting_a_token() {
     let shutdown = async {
         fixture.device.login_started.notified().await;
         let release = async {
-            while target.active.load(Ordering::Acquire) {
+            while fixture.provider.grantable(&target).await {
                 tokio::task::yield_now().await;
             }
             fixture.device.release_login.notify_one();
@@ -569,59 +518,17 @@ async fn shutdown_retires_a_login_in_progress_without_granting_a_token() {
 async fn unix_shutdown_deadline_is_a_clean_stop_with_an_incomplete_request() {
     use tokio::io::AsyncWriteExt;
 
-    let path = socket_path();
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(serve(
-        Arc::new(crate::StaticTargetSource::new(Vec::new())),
-        None,
-        path.clone(),
-        reqwest::Client::new(),
-        async { stopped.await.unwrap() },
-    ));
-    let mut connection = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Ok(connection) = tokio::net::UnixStream::connect(&path).await {
-                break connection;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let fixture = Fixture::new().await;
+    fixture.token(json!({})).await.error_for_status().unwrap();
+    let mut connection = tokio::net::UnixStream::connect(&fixture.socket)
+        .await
+        .unwrap();
     connection.write_all(format!(
         "POST /v1/targets/{MAC}/bmc/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
     ).as_bytes()).await.unwrap();
     // Let the handler start receiving the body before initiating the drain.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(12), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(!path.exists());
-}
-
-#[tokio::test]
-async fn shutdown_cancels_initial_discovery() {
-    struct Pending;
-    #[async_trait::async_trait]
-    impl TargetSource for Pending {
-        async fn discover(&self) -> Result<TargetSnapshot, TargetSourceError> {
-            std::future::pending().await
-        }
-    }
-    let path = socket_path();
-    serve(
-        Arc::new(Pending),
-        None,
-        path.clone(),
-        reqwest::Client::new(),
-        std::future::ready(()),
-    )
-    .await
-    .unwrap();
-    assert!(!path.exists());
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -629,25 +536,13 @@ async fn cancelled_waiter_finishes_login_across_metadata_refresh_or_retirement()
     for retire in [false, true] {
         let fixture = Fixture::new().await;
         fixture.device.pause_login.store(true, Ordering::SeqCst);
-        let provider = fixture.provider.clone();
-        let caller = tokio::spawn(async move {
-            get_session(
-                State(provider),
-                Path(MAC.into()),
-                Json(SessionRequest::default()),
-            )
-            .await
-        });
-        fixture.device.login_started.notified().await;
-        caller.abort();
-        let _ = caller.await;
-        let mut targets = fixture.targets().await;
+        fixture
+            .cancel_request_at(&fixture.device.login_started)
+            .await;
+        let mut targets = vec![fixture.target.clone()];
         targets[0].labels.insert("rack".into(), "updated".into());
         let targets = if retire { Vec::new() } else { targets };
-        fixture
-            .provider
-            .accept(targets.into(), Some(&credentials("fixture-password")))
-            .await;
+        fixture.publish(&targets, "fixture-password").await;
         fixture.device.pause_login.store(false, Ordering::SeqCst);
         fixture.device.release_login.notify_one();
         if retire {
@@ -667,81 +562,44 @@ async fn cancelled_waiter_finishes_login_across_metadata_refresh_or_retirement()
 }
 
 #[tokio::test]
-async fn rejected_tokens_are_checked_before_replacing_and_permission_failures_do_not_spend_cooldown()
- {
-    let fixture = Fixture::new().await;
-    fixture.token(json!({})).await.error_for_status().unwrap();
-    for status in [200, 403, 503] {
-        fixture
-            .device
-            .validation_status
-            .store(status, Ordering::SeqCst);
-        let response = fixture
-            .token(json!({"rejected_token":"fixture-token-1"}))
-            .await;
-        if status == 200 {
-            assert_eq!(
-                response.json::<Value>().await.unwrap()["token"],
-                "fixture-token-1"
-            );
-        } else {
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+async fn only_confirmed_invalid_sessions_spend_the_replacement_cooldown() {
+    for invalid in [401, 404, 410] {
+        let fixture = Fixture::new().await;
+        let device = &fixture.device;
+        fixture.token(json!({})).await.error_for_status().unwrap();
+        let reject = |number: u8, status: u16| {
+            device.validation_status.store(status, Ordering::SeqCst);
+            fixture.token(json!({"rejected_token":format!("fixture-token-{number}")}))
+        };
+        for status in [403, 503] {
+            assert_eq!(reject(1, status).await.status(), StatusCode::BAD_GATEWAY);
         }
-        assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
-        assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
-    }
-    fixture
-        .device
-        .validation_status
-        .store(401, Ordering::SeqCst);
-    assert_eq!(
-        fixture
-            .token(json!({"rejected_token":"fixture-token-1"}))
-            .await
-            .json::<Value>()
-            .await
-            .unwrap()["token"],
-        "fixture-token-2"
-    );
-    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
-    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.device.validations.load(Ordering::SeqCst), 4);
-    // A still-valid token is returned even within the replacement cooldown.
-    fixture
-        .device
-        .validation_status
-        .store(200, Ordering::SeqCst);
-    assert_eq!(
-        fixture
-            .token(json!({"rejected_token":"fixture-token-2"}))
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    // A token confirmed invalid within the cooldown is withdrawn, not granted.
-    fixture
-        .device
-        .validation_status
-        .store(401, Ordering::SeqCst);
-    for body in [json!({"rejected_token":"fixture-token-2"}), json!({})] {
         assert_eq!(
-            fixture.token(body).await.status(),
+            reject(1, 200).await.json::<Value>().await.unwrap()["token"],
+            "fixture-token-1"
+        );
+        assert_eq!(device.deletes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            reject(1, invalid).await.json::<Value>().await.unwrap()["token"],
+            "fixture-token-2"
+        );
+        assert_eq!(device.validations.load(Ordering::SeqCst), 4);
+        assert_eq!(reject(2, 200).await.status(), StatusCode::OK);
+        assert_eq!(
+            reject(2, invalid).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+        assert_eq!(
+            fixture.token(json!({})).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(device.creates.load(Ordering::SeqCst), 2);
+        assert_eq!(device.deletes.load(Ordering::SeqCst), 2);
+        let target = fixture.provider.registry.read().await.targets[MAC].clone();
+        assert!(target.session.lock().await.expire_backoff() <= Duration::from_secs(60));
+        assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
+        assert_eq!(device.creates.load(Ordering::SeqCst), 3);
     }
-    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
-    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 2);
-    let target = fixture.provider.registry.read().await.targets[MAC].clone();
-    assert!(target.session.lock().await.expire_backoff() <= Duration::from_secs(60));
-    assert_eq!(
-        fixture
-            .token(json!({}))
-            .await
-            .json::<Value>()
-            .await
-            .unwrap()["token"],
-        "fixture-token-3"
-    );
 }
 
 #[tokio::test]
@@ -749,18 +607,9 @@ async fn caller_cancellation_during_refused_session_cleanup_preserves_login_reje
     let fixture = Fixture::new().await;
     fixture.device.status.store(401, Ordering::SeqCst);
     fixture.device.pause_cleanup.store(true, Ordering::SeqCst);
-    let provider = fixture.provider.clone();
-    let caller = tokio::spawn(async move {
-        get_session(
-            State(provider),
-            Path(MAC.into()),
-            Json(SessionRequest::default()),
-        )
-        .await
-    });
-    fixture.device.cleanup_started.notified().await;
-    caller.abort();
-    let _ = caller.await;
+    fixture
+        .cancel_request_at(&fixture.device.cleanup_started)
+        .await;
     fixture.device.pause_cleanup.store(false, Ordering::SeqCst);
     fixture.device.release_cleanup.notify_one();
     let target = fixture.provider.registry.read().await.targets[MAC].clone();
@@ -774,114 +623,4 @@ async fn caller_cancellation_during_refused_session_cleanup_preserves_login_reje
     assert!(remaining > Duration::from_secs(14 * 60));
     assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn missing_profile_disables_grants_without_revoking_the_existing_session() {
-    let fixture = Fixture::new().await;
-    fixture.token(json!({})).await.error_for_status().unwrap();
-    let targets = fixture.targets().await;
-    let old = fixture.provider.registry.read().await.targets[MAC].clone();
-    fixture
-        .provider
-        .accept(targets.clone().into(), Some(&credential_store(json!({}))))
-        .await;
-    let unavailable = fixture.provider.registry.read().await.targets[MAC].clone();
-    assert!(Arc::ptr_eq(&old.session, &unavailable.session));
-    assert!(old.active.load(Ordering::Acquire));
-    assert_eq!(
-        fixture.token(json!({})).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
-    fixture
-        .provider
-        .accept(targets.into(), Some(&credentials("fixture-password")))
-        .await;
-    let response = fixture
-        .token(json!({}))
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(response["token"], "fixture-token-1");
-    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn renamed_profile_keeps_its_session_when_the_new_profile_is_missing() {
-    let fixture = Fixture::new().await;
-    fixture.token(json!({})).await.error_for_status().unwrap();
-    let mut targets = fixture.targets().await;
-    targets[0].bmc.credentials_profile = Some("renamed".into());
-    let credentials = credential_store(json!({"profiles": {"renamed": {
-        "username": "fixture-user", "password": "fixture-password"
-    }}}));
-    fixture
-        .provider
-        .accept(targets.clone().into(), Some(&credentials))
-        .await;
-    fixture
-        .provider
-        .accept(targets.clone().into(), Some(&credential_store(json!({}))))
-        .await;
-    assert_eq!(
-        fixture.token(json!({})).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    fixture
-        .provider
-        .accept(targets.into(), Some(&credentials))
-        .await;
-    let response = fixture
-        .token(json!({}))
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(response["token"], "fixture-token-1");
-    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn discovery_and_login_share_the_effective_https_port() {
-    let fixture = Fixture::new().await;
-    let provider = &fixture.provider;
-    let mut targets = fixture.targets().await;
-    targets[0].bmc.port = None;
-    let mut explicit = targets[0].clone();
-    explicit.bmc.mac = "00:11:22:33:44:77".parse().unwrap();
-    explicit.bmc.port = Some(8443);
-    targets.push(explicit);
-    provider
-        .accept(targets.into(), Some(&credentials("fixture-password")))
-        .await;
-    let registry = provider.registry.read().await;
-    assert_eq!(registry.targets.len(), 2);
-    assert_eq!(registry.targets[MAC].record.bmc.port, 443);
-    assert_eq!(registry.targets[MAC].discovered.bmc.port, Some(443));
-    assert_eq!(registry.targets["00:11:22:33:44:77"].record.bmc.port, 8443);
-}
-
-#[tokio::test]
-async fn expired_session_resource_is_replaced_even_when_session_service_is_public() {
-    for status in [401, 404, 410] {
-        let fixture = Fixture::new().await;
-        fixture.token(json!({})).await.error_for_status().unwrap();
-        fixture
-            .device
-            .validation_status
-            .store(status, Ordering::SeqCst);
-        let response = fixture
-            .token(json!({"rejected_token":"fixture-token-1"}))
-            .await;
-        assert_eq!(
-            response.json::<Value>().await.unwrap()["token"],
-            "fixture-token-2"
-        );
-        assert_eq!(fixture.device.validations.load(Ordering::SeqCst), 1);
-        assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
-    }
 }
