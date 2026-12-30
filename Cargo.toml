@@ -21,7 +21,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 bmc-attestation = { path = "crates/bmc-attestation" }
 backend-client = { path = "crates/backend-client" }
@@ -33,7 +33,7 @@ http-proxy = { path = "crates/http-proxy" }
 futures = "0.3"
 http = "1"
 mac_address = "1.2.1"
-nv-redfish = { version = "0.24.0", features = [
+nv-redfish = { version = "0.26.0", features = [
     "bmc-http",
     "oem-nvidia",
     "chassis",
@@ -49,14 +49,14 @@ nv-redfish = { version = "0.24.0", features = [
     "pcie-devices",
     "update-service",
 ] }
-nv-redfish-bmc-mock = "0.24.0"
-nv-redfish-dispatcher = "0.24.0"
+nv-redfish-bmc-mock = "0.26.0"
+nv-redfish-dispatcher = "0.26.0"
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls", "socks", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["full", "tracing"] }
-toml = "0.8"
+toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
