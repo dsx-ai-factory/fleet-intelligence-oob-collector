@@ -44,8 +44,10 @@ paths:
         A successful check returns the same token; 401, 404 or 410 permits replacement.
         Other validation failures preserve the token and return 502.
         Before login the provider reloads credentials. A login 401 blocks further
-        attempts with the same account credentials. Replacements and other failed
-        logins back off for 60 seconds.
+        attempts with the same account credentials. Replacements and transient
+        login failures back off for 60 seconds. If the BMC reports session creation
+        without a safe Location, the provider returns 502 and blocks further logins
+        with 503 until the endpoint is retired or the collector restarts.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
       requestBody:
@@ -72,7 +74,7 @@ paths:
         '404': {description: Unknown target}
         '409': {description: BMC connection changed. Refresh the target list.}
         '502': {description: BMC session creation failed}
-        '503': {description: Snapshot unavailable, target retired, credentials unavailable or rejected, login in cooldown, or 32 token requests already active for this BMC}
+        '503': {description: Snapshot unavailable, target retired, credentials unavailable or rejected, login blocked or in cooldown, or 32 token requests already active for this BMC}
         '504': {description: Waiting for a session exceeded the 20-second deadline; an in-flight login continues}
 components:
   schemas:

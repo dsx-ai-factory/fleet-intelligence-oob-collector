@@ -17,18 +17,34 @@ use crate::{BasicAuthCredentials, CredentialStore};
 const SESSIONS: &str = "/redfish/v1/SessionService/Sessions";
 const BACKOFF: Duration = Duration::from_secs(60);
 
-// Admission and login rejection follow the endpoint across account changes.
+enum LoginBlock {
+    Rejected(Arc<BasicAuthCredentials>),
+    UnusableLocation,
+}
+
+enum CreateError {
+    Request(StatusCode),
+    UnusableLocation,
+}
+
+impl From<StatusCode> for CreateError {
+    fn from(status: StatusCode) -> Self {
+        Self::Request(status)
+    }
+}
+
+// Admission and login blocks follow the endpoint across account changes.
 // Cached tokens and retry deadlines belong to just one account.
 pub(super) struct LoginGate {
     pub(super) slots: Semaphore,
-    rejected: Arc<Mutex<Option<Arc<BasicAuthCredentials>>>>,
+    block: Arc<Mutex<Option<LoginBlock>>>,
 }
 
 impl Default for LoginGate {
     fn default() -> Self {
         Self {
             slots: Semaphore::new(32),
-            rejected: Arc::default(),
+            block: Arc::default(),
         }
     }
 }
@@ -100,7 +116,10 @@ impl Provider {
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let mut rejected_login = target.login.rejected.clone().lock_owned().await;
+        let mut block = target.login.block.clone().lock_owned().await;
+        if matches!(*block, Some(LoginBlock::UnusableLocation)) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let file = target
             .file
             .as_deref()
@@ -111,7 +130,7 @@ impl Provider {
                 tracing::warn!(target_id = %target.record.id, "BMC credentials unavailable for login");
                 StatusCode::SERVICE_UNAVAILABLE
             })?;
-        if rejected_login.as_deref() == Some(&credentials) {
+        if matches!(&*block, Some(LoginBlock::Rejected(account)) if **account == credentials) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let credentials = Arc::new(credentials);
@@ -123,16 +142,25 @@ impl Provider {
         let target = target.clone();
         tokio::spawn(async move {
             state.retry_after = Some(Instant::now() + BACKOFF);
-            let session = provider.create(&target, &credentials).await.map_err(|status| {
-                if status == StatusCode::UNAUTHORIZED {
-                    *rejected_login = Some(credentials);
-                    state.retry_after = None;
+            let session = match provider.create(&target, &credentials).await {
+                Ok(session) => session,
+                Err(CreateError::UnusableLocation) => {
+                    *block = Some(LoginBlock::UnusableLocation);
+                    tracing::warn!(target_id = %target.record.id,
+                        "BMC session has no safe Location for logout; further logins blocked until the endpoint is removed or the collector restarts");
+                    return Err(StatusCode::BAD_GATEWAY);
                 }
-                tracing::warn!(target_id = %target.record.id, %status, "BMC session creation failed");
-                StatusCode::BAD_GATEWAY
-            })?;
-            *rejected_login = None;
-            drop(rejected_login);
+                Err(CreateError::Request(status)) => {
+                    if status == StatusCode::UNAUTHORIZED {
+                        *block = Some(LoginBlock::Rejected(credentials));
+                        state.retry_after = None;
+                    }
+                    tracing::warn!(target_id = %target.record.id, %status, "BMC session creation failed");
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+            };
+            *block = None;
+            drop(block);
             if !provider.grantable(&target).await {
                 provider.delete_session(&target, session).await;
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -183,7 +211,7 @@ impl Provider {
         &self,
         target: &ManagedTarget,
         credentials: &BasicAuthCredentials,
-    ) -> ApiResult<CachedSession> {
+    ) -> Result<CachedSession, CreateError> {
         // Only the in-crate Redfish fixtures use plain HTTP.
         let scheme = if cfg!(test) { "http" } else { "https" };
         let bmc = &target.record.bmc;
@@ -199,7 +227,7 @@ impl Provider {
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(status);
+            return Err(status.into());
         }
         // Only successful responses can have created a session. Never send
         // Basic Auth to clean up a rejected login.
@@ -213,23 +241,29 @@ impl Provider {
             .get("X-Auth-Token")
             .filter(|value| !value.is_empty() && value.to_str().is_ok())
             .cloned();
-        if status != StatusCode::CREATED || token.is_none() || location.is_none() {
-            if let Some(location) = location {
-                let request = self.hardware.delete(location);
-                let request = match token {
-                    Some(token) => request.header("X-Auth-Token", token),
-                    None => request.basic_auth(&credentials.username, Some(&credentials.password)),
-                };
-                self.send_delete(target, request).await;
+        // A successful login without a safe logout URI may have consumed a
+        // session slot. A timed retry could consume another slot every minute.
+        let Some(location) = location else {
+            if status == StatusCode::CREATED || token.is_some() {
+                return Err(CreateError::UnusableLocation);
             }
-            return Err(StatusCode::BAD_GATEWAY);
+            return Err(StatusCode::BAD_GATEWAY.into());
+        };
+        if status != StatusCode::CREATED || token.is_none() {
+            let request = self.hardware.delete(location);
+            let request = match token {
+                Some(token) => request.header("X-Auth-Token", token),
+                None => request.basic_auth(&credentials.username, Some(&credentials.password)),
+            };
+            self.send_delete(target, request).await;
+            return Err(StatusCode::BAD_GATEWAY.into());
         }
         let mut token = token.ok_or(StatusCode::BAD_GATEWAY)?;
         token.set_sensitive(true);
         Ok(CachedSession {
             token,
             last_check: None,
-            location: location.ok_or(StatusCode::BAD_GATEWAY)?,
+            location,
         })
     }
 

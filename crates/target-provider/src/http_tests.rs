@@ -52,7 +52,10 @@ fn fixture_snapshot(targets: &[SourceTarget], credentials: CredentialStore) -> R
 
 impl Fixture {
     async fn new() -> Self {
-        let device = Arc::new(Device::default());
+        let device = Arc::new(Device {
+            location: std::sync::Mutex::new(Some("/redfish/v1/SessionService/Sessions/1".into())),
+            ..Default::default()
+        });
         let create = device.clone();
         let delete = device.clone();
         let validate = device.clone();
@@ -77,17 +80,11 @@ impl Fixture {
                             StatusCode::from_u16(if status == 0 { 201 } else { status })
                                 .unwrap()
                                 .into_response();
-                        response.headers_mut().insert(
-                            "Location",
-                            device
-                                .location
-                                .lock()
-                                .unwrap()
-                                .as_deref()
-                                .unwrap_or("/redfish/v1/SessionService/Sessions/1")
-                                .parse()
-                                .unwrap(),
-                        );
+                        if let Some(location) = device.location.lock().unwrap().as_deref() {
+                            response
+                                .headers_mut()
+                                .insert("Location", location.parse().unwrap());
+                        }
                         if !device.missing_token.load(Ordering::SeqCst) {
                             response.headers_mut().insert(
                                 "X-Auth-Token",
@@ -442,6 +439,48 @@ async fn refused_sessions_are_deleted_and_unsafe_locations_are_never_followed() 
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn unusable_session_location_stops_logins_past_backoff_until_endpoint_retirement() {
+    for location in [
+        None,
+        Some("https://other.example/redfish/v1/SessionService/Sessions/1"),
+        Some("/redfish/v1/Systems/1"),
+    ] {
+        let fixture = Fixture::new().await;
+        *fixture.device.location.lock().unwrap() = location.map(str::to_owned);
+        // The BMC creates a session and returns a token, but there is no safe DELETE URI.
+        assert_eq!(
+            fixture.token(json!({})).await.status(),
+            StatusCode::BAD_GATEWAY
+        );
+        fixture
+            .current()
+            .await
+            .session
+            .lock()
+            .await
+            .expire_backoff();
+        let targets = std::slice::from_ref(&fixture.target);
+        for password in ["fixture-password", "new-password"] {
+            fixture.publish(targets, password).await;
+            assert_eq!(
+                fixture.token(json!({})).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
+
+        // Removing and rediscovering the repaired endpoint allows login again.
+        fixture.publish(&[], "new-password").await;
+        *fixture.device.location.lock().unwrap() =
+            Some("/redfish/v1/SessionService/Sessions/1".into());
+        fixture.publish(targets, "new-password").await;
+        assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
+        assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
     }
 }
 
