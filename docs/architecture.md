@@ -91,7 +91,7 @@ Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Unix 
 
 Enabling the API keeps the usual collection checks. For static targets, configure at least one usable BMC and provide valid credentials for each surviving target before startup.
 
-Discovery publishes a snapshot at startup and at the start of each subsequent collection cycle. The default collection interval is 24 hours. The API serves the latest snapshot until discovery publishes another one. If discovery or credential-file loading fails, the collector logs the failure and the API keeps serving the previous snapshot. Enabling the API does not change the discovery schedule.
+Discovery publishes a snapshot at startup and at the start of each subsequent collection cycle. The default collection interval is 24 hours. The API serves the latest snapshot until discovery publishes another one. If discovery, label validation, or credential-file loading fails, the collector logs the failure and the API keeps serving the previous snapshot. Enabling the API does not change the discovery schedule.
 
 - Discovery ignores invalid names and placement fields. It skips all targets that share a BMC MAC or the same BMC IP and effective port.
 - Each target’s labels override shared labels with the same key. NICo health applies its own label rules and maps placement fields to telemetry labels.
@@ -109,10 +109,10 @@ Session requests honor the same BMC forward proxy and bypass settings as invento
 | Session verification returns `502` | Check BMC connectivity and the provider logs. An inconclusive check preserves the session. |
 | Either endpoint returns `503` during shutdown | Keep existing clients and retry discovery after the collector restarts. A successful empty list means discovery found no targets. |
 | The target list still shows old devices | Check the collection interval and the latest collection cycle logs for discovery or credential-file errors. |
-| One target’s token request returns `503` | Check its credential profile and recent login failures. If a profile disappears after startup, the target stays visible but token requests fail until discovery publishes valid credentials. |
-| A token request returns `504` | The 20-second wait expired. A login already in progress can still finish. |
+| One target’s token request returns `503` | Retry if the BMC already has 32 token requests in progress. Otherwise, check its credential profile and recent login failures. If a profile disappears after startup, the target stays visible but token requests fail until discovery publishes valid credentials. |
+| A token request returns `504` | The 20-second wait expired. Queued requests stop waiting. A login already in progress can still finish. |
 
-The provider reads the credentials file before creating a session. After a BMC login returns `401`, the provider blocks further logins with that username and password for the same BMC. A later token request can use changed credentials without waiting for the next collection cycle. The block is held in memory and ends if the target is removed or the collector restarts. Other login failures trigger a 60-second wait. The provider replaces a rejected session at most once per minute. If the replacement also proves invalid, requests return `503` for the rest of that minute.
+The provider reads the credentials file before creating a session. At the next discovery, it retires the session if the resolved username or password differs from the one used to log in. After a BMC login returns `401`, the provider blocks further logins with that username and password for the same BMC. A later token request can use changed credentials without waiting for the next collection cycle. The block is held in memory and ends if the target is removed or the collector restarts. Other login failures trigger a 60-second wait. The provider replaces a rejected session at most once per minute. If the replacement also proves invalid, requests return `503` for the rest of that minute.
 
 On graceful shutdown, the provider stops issuing tokens and allows up to 10 seconds in total to finish requests and delete BMC sessions. If cleanup times out, remaining sessions may persist until the BMC expires them.
 

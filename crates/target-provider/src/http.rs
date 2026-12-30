@@ -25,13 +25,13 @@ use wire::{SessionGrant, SessionRequest, Snapshot, Target};
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CONCURRENT_LOGOUTS: usize = 32;
 
+#[derive(Clone)]
 pub(crate) struct ManagedTarget {
     pub(crate) record: Target,
     pub(crate) profile: Option<String>,
     pub(crate) mac: mac_address::MacAddress,
     pub(crate) file: Option<PathBuf>,
-    // Serialize logins across credential updates for the same BMC.
-    pub(crate) rejected_login: Arc<Mutex<Option<BasicAuthCredentials>>>,
+    pub(super) login: Arc<session::LoginGate>,
     available: bool,
     credentials: Option<Arc<BasicAuthCredentials>>,
     pub(crate) session: Arc<Mutex<session::SessionState>>,
@@ -99,9 +99,7 @@ impl Provider {
                     .filter(|old| old.profile == profile)
                     .and_then(|old| old.credentials.clone())
             });
-            let rejected_login = prior
-                .map(|old| old.rejected_login.clone())
-                .unwrap_or_default();
+            let login = prior.map(|old| old.login.clone()).unwrap_or_default();
             let session = if let Some(old) = prior.filter(|old| {
                 old.credentials == credentials && old.file == file && old.profile == profile
             }) {
@@ -117,7 +115,7 @@ impl Provider {
                     record,
                     file: file.clone(),
                     mac: target.id(),
-                    rejected_login,
+                    login,
                     profile,
                     available,
                     credentials,
@@ -181,6 +179,29 @@ impl Provider {
             })
     }
 
+    // Record the account used for the POST under the same lock as publish.
+    // A file rotation between discoveries can change it even on the first login.
+    pub(super) async fn bind_login(
+        &self,
+        target: &Arc<ManagedTarget>,
+        account: Arc<BasicAuthCredentials>,
+    ) -> ApiResult<()> {
+        let mut registry = self.targets.write().await;
+        let current = registry
+            .as_mut()
+            .and_then(|targets| targets.get_mut(&target.record.id))
+            .filter(|current| current.available && Arc::ptr_eq(&current.session, &target.session))
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if current.credentials.as_ref() != Some(&account) {
+            // A newer publication won the race with the credential read.
+            if !Arc::ptr_eq(current, target) {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            Arc::make_mut(current).credentials = Some(account);
+        }
+        Ok(())
+    }
+
     fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/v1/targets", get(list_targets))
@@ -230,19 +251,12 @@ async fn get_session(
     {
         return Err(StatusCode::CONFLICT);
     }
-    // The worker must finish a BMC login even if its HTTP caller disconnects
-    // or the wait times out, so a created session is cached or cleaned up.
-    let worker_provider = provider.clone();
-    let worker_target = target.clone();
-    let worker = tokio::spawn(async move {
-        worker_provider
-            .session(&worker_target, request.rejected_token.as_deref())
-            .await
-    });
-    let grant = tokio::time::timeout(SESSION_TIMEOUT, worker)
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::BAD_GATEWAY)??;
+    let grant = tokio::time::timeout(
+        SESSION_TIMEOUT,
+        provider.session(&target, request.rejected_token.as_deref()),
+    )
+    .await
+    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)??;
     if !provider.grantable(&target).await {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }

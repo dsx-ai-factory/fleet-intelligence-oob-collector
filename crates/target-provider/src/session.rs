@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderValue, StatusCode};
 use serde_json::json;
+use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
 use super::http::{ApiResult, ManagedTarget, Provider};
@@ -15,69 +17,113 @@ use crate::{BasicAuthCredentials, CredentialStore};
 const SESSIONS: &str = "/redfish/v1/SessionService/Sessions";
 const BACKOFF: Duration = Duration::from_secs(60);
 
+// Admission and login rejection follow the endpoint across account changes.
+// Cached tokens and retry deadlines belong to just one account.
+pub(super) struct LoginGate {
+    pub(super) slots: Semaphore,
+    rejected: Arc<Mutex<Option<Arc<BasicAuthCredentials>>>>,
+}
+
+impl Default for LoginGate {
+    fn default() -> Self {
+        Self {
+            slots: Semaphore::new(32),
+            rejected: Arc::default(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SessionState {
     cached: Option<CachedSession>,
     retry_after: Option<Instant>,
-    last_replacement: Option<Instant>,
 }
 
 struct CachedSession {
     token: HeaderValue,
     location: Url,
+    last_check: Option<(Instant, ApiResult<bool>)>,
+}
+
+impl CachedSession {
+    fn grant(&self) -> SessionGrant {
+        SessionGrant {
+            kind: "session",
+            token: self
+                .token
+                .to_str()
+                .expect("validated at creation")
+                .to_owned(),
+        }
+    }
 }
 
 impl Provider {
     pub(super) async fn session(
-        &self,
-        target: &ManagedTarget,
+        self: &Arc<Self>,
+        target: &Arc<ManagedTarget>,
         rejected: Option<&str>,
     ) -> ApiResult<SessionGrant> {
-        let mut state = target.session.lock().await;
-        if !self.grantable(target).await
-            || state
-                .retry_after
-                .is_some_and(|deadline| deadline > Instant::now())
+        let _slot = target
+            .login
+            .slots
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let started = Instant::now();
+        let mut state = target.session.clone().lock_owned().await;
+        if !self.grantable(target).await {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let replacing = state.cached.is_some();
+        if let Some(cached) = &mut state.cached {
+            if rejected.map(str::as_bytes) != Some(cached.token.as_bytes()) {
+                return Ok(cached.grant());
+            }
+            // Only callers already waiting for this check share its outcome.
+            let valid = match cached.last_check {
+                Some((finished, result)) if finished >= started => result,
+                _ => {
+                    let result = self.session_works(target, cached).await;
+                    cached.last_check = Some((Instant::now(), result));
+                    result
+                }
+            };
+            if valid? {
+                return Ok(cached.grant());
+            }
+            state.cached = None;
+        }
+        // The deadline limits new logins, never use of a valid cached session.
+        if state
+            .retry_after
+            .is_some_and(|deadline| deadline > Instant::now())
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let replacing = state.cached.as_ref().is_some_and(|session| {
-            rejected.is_some_and(|token| token.as_bytes() == session.token.as_bytes())
-        });
-        if replacing {
-            let cached = state.cached.as_ref().ok_or(StatusCode::BAD_GATEWAY)?;
-            if !self.session_works(target, cached).await? {
-                // A confirmed invalid session no longer needs a DELETE.
-                state.cached = None;
-                if let Some(last) = state
-                    .last_replacement
-                    .filter(|last| last.elapsed() < BACKOFF)
-                {
-                    state.retry_after = Some(last + BACKOFF);
-                    return Err(StatusCode::SERVICE_UNAVAILABLE);
-                }
-                state.last_replacement = Some(Instant::now());
-            }
+        let mut rejected_login = target.login.rejected.clone().lock_owned().await;
+        let file = target
+            .file
+            .as_deref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let credentials = CredentialStore::load_async(file).await
+            .and_then(|store| store.resolve(target.mac, target.profile.as_deref()))
+            .map_err(|_| {
+                tracing::warn!(target_id = %target.record.id, "BMC credentials unavailable for login");
+                StatusCode::SERVICE_UNAVAILABLE
+            })?;
+        if rejected_login.as_deref() == Some(&credentials) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        if state.cached.is_none() {
-            let mut rejected_login = target.rejected_login.lock().await;
-            let file = target
-                .file
-                .as_deref()
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            let credentials = CredentialStore::load_async(file).await
-                .and_then(|store| store.resolve(target.mac, target.profile.as_deref()))
-                .map_err(|_| {
-                    tracing::warn!(target_id = %target.record.id, "BMC credentials unavailable for login");
-                    StatusCode::SERVICE_UNAVAILABLE
-                })?;
-            if rejected_login.as_ref() == Some(&credentials) || !self.grantable(target).await {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            // Uncertain POST results back off. A rejected account stays blocked
-            // until a newly resolved username or password can be used.
+        let credentials = Arc::new(credentials);
+        self.bind_login(target, credentials.clone()).await?;
+
+        // Only a POST can create a session that needs cleanup after cancellation.
+        // Both locks are held before spawning, so no detached waiters accumulate.
+        let provider = self.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
             state.retry_after = Some(Instant::now() + BACKOFF);
-            let session = self.create(target, &credentials).await.map_err(|status| {
+            let session = provider.create(&target, &credentials).await.map_err(|status| {
                 if status == StatusCode::UNAUTHORIZED {
                     *rejected_login = Some(credentials);
                     state.retry_after = None;
@@ -87,24 +133,17 @@ impl Provider {
             })?;
             *rejected_login = None;
             drop(rejected_login);
-            if !self.grantable(target).await {
-                self.delete_session(target, session).await;
+            if !provider.grantable(&target).await {
+                provider.delete_session(&target, session).await;
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
+            if !replacing {
+                state.retry_after = None;
+            }
+            let grant = session.grant();
             state.cached = Some(session);
-            state.retry_after = None;
-        }
-        Ok(SessionGrant {
-            kind: "session",
-            token: state
-                .cached
-                .as_ref()
-                .ok_or(StatusCode::BAD_GATEWAY)?
-                .token
-                .to_str()
-                .map_err(|_| StatusCode::BAD_GATEWAY)?
-                .to_owned(),
-        })
+            Ok(grant)
+        }).await.map_err(|_| StatusCode::BAD_GATEWAY)?
     }
 
     pub(super) async fn retire_session(&self, target: &ManagedTarget) {
@@ -189,6 +228,7 @@ impl Provider {
         token.set_sensitive(true);
         Ok(CachedSession {
             token,
+            last_check: None,
             location: location.ok_or(StatusCode::BAD_GATEWAY)?,
         })
     }

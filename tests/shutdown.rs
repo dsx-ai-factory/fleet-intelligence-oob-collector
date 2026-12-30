@@ -770,7 +770,12 @@ labels = {{ rack = "local" }}
     assert_eq!(response.unwrap().status(), reqwest::StatusCode::BAD_GATEWAY);
     drop(proxy);
     // A failed discovery must leave the last published snapshot available.
-    std::fs::write(&runtime.config, "invalid = [").unwrap();
+    // A syntactically valid reload must pass per-target label validation
+    // before it can replace the snapshot or retire any sessions.
+    let invalid = contents
+        .replace("001122334455", "001122334466")
+        .replace("rack = \"local\"", "oob = \"reserved\"");
+    std::fs::write(&runtime.config, invalid).unwrap();
     let mut logs = BufReader::new(runtime.child.stderr.take().unwrap()).lines();
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
     for mac in ["00:11:22:33:44:55", "00:11:22:33:44:66"] {

@@ -185,7 +185,7 @@ impl TargetConfig {
             .map_err(|error| error as Box<dyn Error>)?;
         require_targets(&targets)?;
         let credentials = self.load_credentials().await?;
-        self.resolve_targets(&targets, credentials.as_ref())
+        RuntimeTargets::new(self.clone(), &targets, credentials)?.resolve()
     }
 
     async fn load_credentials(&self) -> Result<Option<CredentialStore>, Box<dyn Error>> {
@@ -196,19 +196,6 @@ impl TargetConfig {
                 .map_err(|error| error as Box<dyn Error>),
             None => Ok(None),
         }
-    }
-
-    fn resolve_targets(
-        &self,
-        targets: &[Target],
-        credentials: Option<&CredentialStore>,
-    ) -> Result<CollectorConfig, Box<dyn Error>> {
-        Ok(CollectorConfig {
-            targets: resolve_targets(targets, credentials, &self.defaults)?,
-            credentials_file: self.credentials_file.clone(),
-            bmc_proxy: self.bmc_proxy.clone(),
-            nico_health: self.nico_health.clone(),
-        })
     }
 }
 
@@ -317,10 +304,58 @@ pub struct RuntimeTargets {
 }
 
 impl RuntimeTargets {
-    pub fn resolve(&self) -> Result<CollectorConfig, Box<dyn Error>> {
-        require_targets(&self.targets)?;
-        self.settings
-            .resolve_targets(&self.targets, self.credentials.as_ref())
+    fn new(
+        settings: TargetConfig,
+        targets: &[Target],
+        credentials: Option<CredentialStore>,
+    ) -> Result<Self, Box<dyn Error>> {
+        require_targets(targets)?;
+        let defaults = &settings.defaults;
+        let mut macs = HashSet::new();
+        let mut validated = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mac = target.id();
+            if !macs.insert(mac) {
+                return Err(format!("target duplicates BMC MAC {mac}").into());
+            }
+            let (name, compute_zone, node_group) = defaults.effective(target)?;
+            let mut labels = defaults.labels.clone();
+            labels.extend(target.labels.clone());
+            validate_nico_labels("labels", &labels)
+                .map_err(|error| format!("BMC {mac}: {error}"))?;
+            let internal_label_count = 1
+                + usize::from(name.is_some())
+                + usize::from(compute_zone.is_some())
+                + usize::from(node_group.is_some());
+            if labels.len() + internal_label_count > MAX_NICO_LABELS {
+                return Err(format!(
+                    "BMC {mac}: labels supports at most {} user-defined NICo labels because {internal_label_count} labels are added internally",
+                    MAX_NICO_LABELS - internal_label_count
+                ).into());
+            }
+            validated.push(Target {
+                name,
+                compute_zone,
+                node_group,
+                labels,
+                kind: target.kind,
+                bmc: target.bmc.clone(),
+            });
+        }
+        Ok(Self {
+            settings,
+            targets: validated,
+            credentials,
+        })
+    }
+
+    pub fn resolve(self) -> Result<CollectorConfig, Box<dyn Error>> {
+        Ok(CollectorConfig {
+            targets: resolve_targets(self.targets, self.credentials.as_ref())?,
+            credentials_file: self.settings.credentials_file,
+            bmc_proxy: self.settings.bmc_proxy,
+            nico_health: self.settings.nico_health,
+        })
     }
 }
 
@@ -337,21 +372,13 @@ pub async fn load_runtime_targets(path: &str) -> Result<RuntimeTargets, Box<dyn 
     let parsed = prepare_config(raw, path)?;
     // Preserve the static loader's credential-file error precedence.
     let credentials = parsed.settings.load_credentials().await?;
-    let mut selected = parsed.into_source()?;
-    let mut targets = selected.discover().await?;
-    let labels = std::mem::take(&mut selected.settings.defaults.labels);
-    if !labels.is_empty() {
-        for target in &mut targets {
-            let mut merged = labels.clone();
-            merged.append(&mut target.labels);
-            target.labels = merged;
-        }
-    }
-    Ok(RuntimeTargets {
-        settings: selected.settings,
-        targets,
-        credentials,
-    })
+    let selected = parsed.into_source()?;
+    let targets = selected
+        .source
+        .discover()
+        .await
+        .map_err(|error| error as Box<dyn Error>)?;
+    RuntimeTargets::new(selected.settings, &targets, credentials)
 }
 
 pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
@@ -365,9 +392,7 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
     )
     .map_err(|error| error as Box<dyn Error>)?;
     let config = parsed.into_static()?;
-    config
-        .settings
-        .resolve_targets(config.source.targets(), Some(&credentials))
+    RuntimeTargets::new(config.settings, config.source.targets(), Some(credentials))?.resolve()
 }
 
 struct ParsedConfig {
@@ -542,13 +567,11 @@ fn require_targets(targets: &[Target]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-// Apply the same defaults, credential rules, and derived labels to every source.
+// Only collection needs credentials and generated labels.
 fn resolve_targets(
-    targets: &[Target],
+    targets: Vec<Target>,
     credentials: Option<&CredentialStore>,
-    defaults: &TargetDefaults,
 ) -> Result<Vec<ResolvedTarget>, Box<dyn Error>> {
-    let mut macs = HashSet::new();
     let mut resolved = Vec::with_capacity(targets.len());
     for target in targets {
         let mac = target.id();
@@ -566,20 +589,13 @@ fn resolve_targets(
             }
             (String::new(), String::new())
         };
-        let (name, compute_zone, node_group) = defaults.effective(target)?;
-        let mut labels = defaults.labels.clone();
-        labels.extend(target.labels.clone());
-        validate_nico_labels("labels", &labels).map_err(|error| format!("BMC {mac}: {error}"))?;
-        let internal_label_count = 1
-            + usize::from(name.is_some())
-            + usize::from(compute_zone.is_some())
-            + usize::from(node_group.is_some());
-        if labels.len() + internal_label_count > MAX_NICO_LABELS {
-            return Err(format!(
-                "BMC {mac}: labels supports at most {} user-defined NICo labels because {internal_label_count} labels are added internally",
-                MAX_NICO_LABELS - internal_label_count
-            ).into());
-        }
+        let Target {
+            name,
+            compute_zone,
+            node_group,
+            mut labels,
+            ..
+        } = target;
         labels.insert(OOB_LABEL_NAME.into(), OOB_LABEL_VALUE.into());
         for (key, value) in [
             (MACHINE_NAME_LABEL_NAME, &name),
@@ -590,9 +606,6 @@ fn resolve_targets(
                 labels.insert(key.into(), value.clone());
             }
         }
-        if !macs.insert(mac) {
-            return Err(format!("target duplicates BMC MAC {mac}").into());
-        }
         resolved.push(ResolvedTarget {
             kind: target.kind,
             name,
@@ -602,7 +615,7 @@ fn resolve_targets(
             port: target.bmc.port,
             mac: target.bmc.mac,
             address: target.bmc.address(),
-            credentials_profile: target.bmc.credentials_profile.clone(),
+            credentials_profile: target.bmc.credentials_profile,
             username,
             password,
             labels,

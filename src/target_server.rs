@@ -6,43 +6,45 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{RuntimeOptions, Shutdown};
+use bmc_inventory::config;
 use target_provider::Provider;
 
-pub(super) struct TargetServer {
-    socket: PathBuf,
-    pub provider: Arc<Provider>,
-}
+pub(super) struct TargetServer(Option<(Arc<Provider>, PathBuf)>);
 
 impl TargetServer {
-    pub fn new(options: &RuntimeOptions) -> Result<Option<Self>, Box<dyn Error>> {
+    pub fn new(options: &RuntimeOptions) -> Result<Self, Box<dyn Error>> {
         let Some(socket) = &options.target_socket else {
-            return Ok(None);
+            return Ok(Self(None));
         };
         let client = Provider::client_builder()?
             .danger_accept_invalid_certs(options.inventory.insecure_tls)
             .build()?;
-        Ok(Some(Self {
-            socket: socket.clone(),
-            provider: Provider::new(client),
-        }))
+        Ok(Self(Some((Provider::new(client), socket.clone()))))
     }
-}
 
-pub(super) async fn serve(
-    server: Option<&TargetServer>,
-    mut shutdown: Shutdown,
-) -> Result<(), Box<dyn Error>> {
-    let Some(server) = server else {
-        shutdown.wait().await;
-        return Ok(());
-    };
-    if shutdown.is_requested() {
-        return Ok(());
+    pub async fn discover(&self, path: &str) -> Result<config::CollectorConfig, Box<dyn Error>> {
+        let snapshot = config::load_runtime_targets(path).await?;
+        if let Some((provider, _)) = &self.0 {
+            // A missing profile blocks that device's grants. Collection requires all profiles.
+            provider
+                .publish(&snapshot.targets, snapshot.credentials.as_ref())
+                .await;
+        }
+        snapshot.resolve()
     }
-    server
-        .provider
-        .clone()
-        .serve(server.socket.clone(), shutdown.wait())
-        .await
-        .map_err(|error| error as Box<dyn Error>)
+
+    pub async fn serve(&self, mut shutdown: Shutdown) -> Result<(), Box<dyn Error>> {
+        if let Some((provider, socket)) = &self.0 {
+            if !shutdown.is_requested() {
+                provider
+                    .clone()
+                    .serve(socket.clone(), shutdown.wait())
+                    .await
+                    .map_err(|error| error as Box<dyn Error>)?;
+            }
+        } else {
+            shutdown.wait().await;
+        }
+        Ok(())
+    }
 }

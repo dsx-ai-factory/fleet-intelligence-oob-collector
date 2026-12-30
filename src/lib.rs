@@ -47,6 +47,7 @@ use bmc_inventory::sink::{
     InventorySink, JsonSink, NicoHealthConfig, OtelGatewayConfig, RuntimeConfig, TableSink,
 };
 use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource, TcpProbeConfig};
+use futures::FutureExt;
 use futures::stream::{self, Stream, StreamExt};
 use target_server::TargetServer;
 use tokio::sync::watch;
@@ -270,22 +271,6 @@ async fn shutdown_signal() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-// Publish only complete discovery results. A failed load leaves the previous
-// snapshot intact. Collection separately requires credentials for every BMC.
-async fn discover_targets(
-    path: &str,
-    server: Option<&TargetServer>,
-) -> Result<config::CollectorConfig, Box<dyn Error>> {
-    let snapshot = config::load_runtime_targets(path).await?;
-    if let Some(server) = server {
-        server
-            .provider
-            .publish(&snapshot.targets, snapshot.credentials.as_ref())
-            .await;
-    }
-    snapshot.resolve()
-}
-
 pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> {
     tracing::info!(
         version = %bmc_inventory::COLLECTOR_VERSION,
@@ -298,47 +283,42 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
     let initial = tokio::select! {
         biased;
         result = &mut signal => return Ok(result?),
-        config = discover_targets(&options.inventory.config, api.as_ref()) => config?,
+        config = api.discover(&options.inventory.config) => config?,
     };
-    let (sender, receiver) = watch::channel(false);
-    let server = target_server::serve(api.as_ref(), Shutdown(receiver.clone()));
-    let runtime = run_runtime_until_shutdown(
-        options,
-        collector_config,
-        api.as_ref(),
-        initial,
-        Shutdown(receiver),
-    );
-    tokio::pin!(runtime, server);
+    let (stop, receiver) = watch::channel(false);
+    let shutdown = Shutdown(receiver);
+    let collection =
+        run_runtime_until_shutdown(options, collector_config, &api, initial, shutdown.clone());
+    // Poll collection first so startup checks precede binding the socket.
+    // Either service exiting stops its peer. Always drain both before returning.
+    let services = async {
+        let stop_peer = |_: &Result<(), Box<dyn Error>>| {
+            stop.send_replace(true);
+        };
+        let (runtime, server) = tokio::join!(biased;
+            collection.inspect(stop_peer),
+            api.serve(shutdown).inspect(stop_peer),
+        );
+        runtime.and(server)
+    };
+    tokio::pin!(services);
     tokio::select! {
         biased;
-        signal = &mut signal => {
-            sender.send_replace(true);
+        result = &mut signal => {
+            stop.send_replace(true);
             tracing::info!("shutdown requested; draining inventory uploads");
-            let (runtime_result, server_result) = tokio::join!(runtime, server);
-            signal?;
-            runtime_result?;
-            server_result
-        }
-        result = &mut runtime => {
-            sender.send_replace(true);
-            let server_result = server.await;
+            let drained = services.await;
             result?;
-            server_result
+            drained
         }
-        result = &mut server => {
-            sender.send_replace(true);
-            let runtime_result = runtime.await;
-            result?;
-            runtime_result
-        }
+        result = &mut services => result,
     }
 }
 
 async fn run_runtime_until_shutdown(
     mut options: RuntimeOptions,
     collector_config: CollectorConfig,
-    api: Option<&TargetServer>,
+    api: &TargetServer,
     target_config: config::CollectorConfig,
     mut shutdown: Shutdown,
 ) -> Result<(), Box<dyn Error>> {
@@ -377,7 +357,7 @@ async fn run_runtime_until_shutdown(
                 None => tokio::select! {
                     biased;
                     () = shutdown.wait() => return Ok(()),
-                    config = discover_targets(&options.inventory.config, api) => config?,
+                    config = api.discover(&options.inventory.config) => config?,
                 },
             };
             run_collection_cycle(

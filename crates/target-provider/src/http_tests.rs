@@ -286,6 +286,57 @@ async fn discovery_and_concurrent_token_replacement() {
 }
 
 #[tokio::test]
+async fn refresh_compares_the_account_used_for_login_after_a_file_rotation() {
+    let fixture = Fixture::new().await;
+    credentials(&fixture.socket, "new-password");
+    fixture.token(json!({})).await.error_for_status().unwrap();
+    // The file rolls back before discovery ever saw the intermediate login.
+    fixture
+        .publish(std::slice::from_ref(&fixture.target), "fixture-password")
+        .await;
+    let grant = fixture
+        .token(json!({}))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(grant["token"], "fixture-token-2");
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn concurrent_rejections_share_one_inconclusive_check_and_cancelled_waiters_drop() {
+    let fixture = Fixture::new().await;
+    fixture.token(json!({})).await.error_for_status().unwrap();
+    let device = &fixture.device;
+    let target = fixture.current().await;
+    let guard = target.session.lock().await;
+    let reject = || fixture.provider.session(&target, Some("fixture-token-1"));
+    device.validation_status.store(503, Ordering::SeqCst);
+    // Hold one slot for a cancelled request and exhaust the rest.
+    let slots = &target.login.slots;
+    let remaining = slots
+        .try_acquire_many(slots.available_permits() as u32 - 1)
+        .unwrap();
+    tokio::select! {
+        biased;
+        _ = reject() => panic!("session is locked"),
+        () = async { assert_eq!(reject().await.err(), Some(StatusCode::SERVICE_UNAVAILABLE)); } => {}
+    }
+    assert_eq!(slots.available_permits(), 1);
+    drop(remaining);
+    // Queue both requests before releasing the session lock.
+    let (first, second, ()) = tokio::join!(biased; reject(), reject(), async { drop(guard) });
+    assert_eq!(first.err(), Some(StatusCode::BAD_GATEWAY));
+    assert_eq!(second.err(), Some(StatusCode::BAD_GATEWAY));
+    assert_eq!(device.validations.load(Ordering::SeqCst), 1);
+    // A later independent report must probe the BMC again.
+    device.validation_status.store(200, Ordering::SeqCst);
+    assert!(reject().await.is_ok());
+    assert_eq!(device.validations.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retire_them() {
     let fixture = Fixture::new().await;
     fixture.token(json!({})).await.error_for_status().unwrap();

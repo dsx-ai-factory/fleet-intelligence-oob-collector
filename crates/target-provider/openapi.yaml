@@ -38,7 +38,7 @@ paths:
       description: >-
         Send the discovered bmc object as expected_bmc to guard against address changes.
         An empty object requests a token without this check. After a BMC 401, send
-        rejected_token with that token; concurrent rejections share one replacement.
+        rejected_token with that token. Concurrent reports share the session check and any replacement.
         BMC 403 is a permission failure and must not trigger replacement.
         The provider checks rejected tokens with GET to the session's validated Location.
         A successful check returns the same token; 401, 404 or 410 permits replacement.
@@ -72,7 +72,7 @@ paths:
         '404': {description: Unknown target}
         '409': {description: BMC connection changed. Refresh the target list.}
         '502': {description: BMC session creation failed}
-        '503': {description: Snapshot unavailable, target retired, credentials unavailable or rejected, or login in cooldown}
+        '503': {description: Snapshot unavailable, target retired, credentials unavailable or rejected, login in cooldown, or 32 token requests already active for this BMC}
         '504': {description: Waiting for a session exceeded the 20-second deadline; an in-flight login continues}
 components:
   schemas:
