@@ -75,7 +75,7 @@ class NoticeTests(unittest.TestCase):
             root = Path(directory)
             self.copy_inputs(root)
             lock = root / "Cargo.lock"
-            old = 'name = "aho-corasick"\nversion = "1.1.4"'
+            old = 'name = "aho-corasick"\nversion = "1.1.5"'
             self.assertIn(old, lock.read_text())
             lock.write_text(lock.read_text().replace(old, 'name = "aho-corasick"\nversion = "999.0.0"'))
             self.assertIn("Missing NOTICE entry for locked dependency: aho-corasick (999.0.0)",
@@ -94,8 +94,8 @@ class NoticeTests(unittest.TestCase):
             self.assertEqual(notice.check_notice(TEXT, root), [])
 
     def test_missing_dependency_entry_is_not_satisfied_by_references(self):
-        text = TEXT.replace("aho-corasick (1.1.4)\nLicense:", "removed-entry (1.1.4)\nLicense:")
-        self.assertIn("Missing NOTICE entry for locked dependency: aho-corasick (1.1.4)",
+        text = TEXT.replace("matchers (0.2.0)\nLicense:", "removed-entry (0.2.0)\nLicense:")
+        self.assertIn("Missing NOTICE entry for locked dependency: matchers (0.2.0)",
                       notice.check_notice(text))
 
     def test_source_pin_requires_matching_revision(self):
@@ -140,8 +140,8 @@ class NoticeTests(unittest.TestCase):
 
     def test_wrong_dependency_label(self):
         self.assertTrue(notice.check_notice(TEXT.replace(
-            "[See shared dependency notice D001: aho-corasick (1.1.4).]",
-            "[See shared dependency notice D001: wrong-dependency (1.1.4).]", 1)))
+            "[See shared dependency notice D015: matchers (0.2.0).]",
+            "[See shared dependency notice D015: wrong-dependency (0.2.0).]", 1)))
 
     def test_malformed_reference(self):
         self.assertTrue(notice.check_notice(TEXT.replace(
@@ -150,7 +150,7 @@ class NoticeTests(unittest.TestCase):
     def test_incomplete_reference_with_another_valid_use(self):
         for reference in (
             "[See shared license text A01 below.]",
-            "[See shared dependency notice D001: aho-corasick (1.1.4).]",
+            "[See shared dependency notice D015: matchers (0.2.0).]",
         ):
             with self.subTest(reference=reference):
                 self.assertGreater(TEXT.count(reference), 1)
@@ -167,12 +167,14 @@ class NoticeTests(unittest.TestCase):
         # both bundled regex-syntax versions' Unicode data license.
         required = {
             ("aws-lc-sys", "0.47.0"): ("aws-lc/third_party/fiat/LICENSE",),
+            ("aws-lc-sys", "0.48.0"): ("aws-lc/third_party/fiat/LICENSE",),
             ("petgraph", "0.8.3"): ("assets/images/LICENSE.md",),
             ("regex-syntax", "0.8.10"): ("src/unicode_tables/LICENSE-UNICODE",),
-            ("regex-syntax", "0.8.11"): ("src/unicode_tables/LICENSE-UNICODE",),
+            ("regex-syntax", "0.8.12"): ("src/unicode_tables/LICENSE-UNICODE",),
             ("ring", "0.17.14"): ("src/polyfill/once_cell/LICENSE-APACHE",
                                   "src/polyfill/once_cell/LICENSE-MIT", "third_party/fiat/LICENSE"),
             ("tracing-core", "0.1.36"): ("src/spin/LICENSE",),
+            ("tracing-core", "0.1.37"): ("src/spin/LICENSE",),
         }
         headers = list(re.finditer(r"^([-A-Za-z0-9_]+) \(([0-9][^\n]*)\)\nLicense: ", TEXT, re.M))
         for key, paths in required.items():
