@@ -14,7 +14,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::net::IpAddr;
@@ -24,55 +24,15 @@ use mac_address::MacAddress;
 use serde::Deserialize;
 
 use super::{NicoHealthSettings, TargetKind};
-use target_provider::MAX_LABEL_VALUE_BYTES as MAX_NICO_LABEL_VALUE_BYTES;
 use target_provider::credentials::{CredentialStore, CredentialsConfig};
 use target_provider::nico_source::{NicoRestConfig, NicoRestTargetSource};
-use target_provider::normalize_value as normalize_config_value;
+use target_provider::snapshot::{
+    COMPUTE_ZONE_LABEL_NAME, MACHINE_NAME_LABEL_NAME, NODE_GROUP_LABEL_NAME, OOB_LABEL_NAME,
+};
 use target_provider::static_source::{StaticTargetConfig, discover_static_targets};
-use target_provider::{StaticTargetSource, Target, TargetSource};
+use target_provider::{RuntimeTargets, StaticTargetSource, Target, TargetDefaults, TargetSource};
 
-const MAX_NICO_LABELS: usize = 32;
-const OOB_LABEL_NAME: &str = "oob";
 const OOB_LABEL_VALUE: &str = "true";
-const MACHINE_NAME_LABEL_NAME: &str = "machine_name";
-const COMPUTE_ZONE_LABEL_NAME: &str = "compute_zone";
-const NODE_GROUP_LABEL_NAME: &str = "node_group";
-const RESERVED_NICO_LABELS: &[&str] = &[
-    "bmc_endpoint",
-    "bmc_ip",
-    "collector_type",
-    "component_type",
-    "driver_version",
-    "endpoint_ip",
-    "endpoint_key",
-    "endpoint_mac",
-    "gpu_chassis_serial",
-    "gpu_model",
-    "gpu_serial",
-    "gpu_uuid",
-    "machine_id",
-    "machine_serial",
-    "machine_slot_number",
-    "machine_tray_index",
-    MACHINE_NAME_LABEL_NAME,
-    COMPUTE_ZONE_LABEL_NAME,
-    NODE_GROUP_LABEL_NAME,
-    "nvlink_domain_uuid",
-    OOB_LABEL_NAME,
-    "power_shelf_id",
-    "power_shelf_serial_number",
-    "rack_id",
-    "serial_number",
-    "switch_endpoint",
-    "switch_endpoint_role",
-    "switch_id",
-    "switch_ip",
-    "switch_is_primary",
-    "switch_serial_number",
-    "switch_slot_number",
-    "switch_tray_index",
-    "system_uuid",
-];
 
 #[derive(Clone, Debug)]
 pub struct CollectorConfig {
@@ -92,23 +52,11 @@ impl SourceConfig {
     /// Discover targets with effective placement applied, without reading BMC
     /// credentials. Use this for diagnostics such as the `discover` command.
     pub async fn discover(&self) -> Result<Vec<Target>, Box<dyn Error>> {
-        let targets = self
-            .source
-            .discover()
+        self.settings
+            .defaults
+            .discover_for_diagnostics(self.source.as_ref())
             .await
-            .map_err(|error| error as Box<dyn Error>)?;
-        targets
-            .iter()
-            .map(|target| {
-                let (name, compute_zone, node_group) = self.settings.defaults.effective(target)?;
-                Ok(Target {
-                    name,
-                    compute_zone,
-                    node_group,
-                    ..target.clone()
-                })
-            })
-            .collect()
+            .map_err(|error| error as Box<dyn Error>)
     }
 }
 
@@ -129,49 +77,6 @@ pub struct TargetConfig {
     defaults: TargetDefaults,
 }
 
-/// Normalized `(name, compute_zone, node_group)` for one target.
-type EffectivePlacement = (Option<String>, Option<String>, Option<String>);
-
-#[derive(Clone, Debug)]
-struct TargetDefaults {
-    compute_zone: Option<String>,
-    node_group: Option<String>,
-    labels: BTreeMap<String, String>,
-}
-
-impl TargetDefaults {
-    /// Effective compute zone and node group, chosen independently: the
-    /// target's own value, else the configured default. Discovery sources
-    /// reject configured defaults, so discovered placement is used as is.
-    fn placement(&self, target: &Target) -> (Option<String>, Option<String>) {
-        (
-            target
-                .compute_zone
-                .clone()
-                .or_else(|| self.compute_zone.clone()),
-            target
-                .node_group
-                .clone()
-                .or_else(|| self.node_group.clone()),
-        )
-    }
-
-    /// Normalized name, compute zone, and node group that collection uses.
-    /// The `discover` command shares this so its output matches collection.
-    fn effective(&self, target: &Target) -> Result<EffectivePlacement, Box<dyn Error>> {
-        let (compute_zone, node_group) = self.placement(target);
-        let normalize = |field, value| {
-            normalize_config_value(field, value)
-                .map_err(|error| format!("BMC {}: {error}", target.id()))
-        };
-        Ok((
-            normalize("name", target.name.clone())?,
-            normalize("compute_zone", compute_zone)?,
-            normalize("node_group", node_group)?,
-        ))
-    }
-}
-
 impl TargetConfig {
     /// Discover from any provider and apply shared Fleet normalization and
     /// credentials. No static target definitions are needed.
@@ -179,13 +84,22 @@ impl TargetConfig {
         &self,
         source: &dyn TargetSource,
     ) -> Result<CollectorConfig, Box<dyn Error>> {
-        let targets = source
-            .discover()
+        let snapshot = RuntimeTargets::discover(source, &self.defaults)
             .await
             .map_err(|error| error as Box<dyn Error>)?;
-        require_targets(&targets)?;
-        let credentials = self.load_credentials().await?;
-        RuntimeTargets::new(self.clone(), &targets, credentials)?.resolve()
+        self.clone()
+            .resolve(snapshot.with_credentials(self.load_credentials().await?))
+    }
+
+    /// Apply inventory-specific credentials and generated labels after publication.
+    pub fn resolve(self, snapshot: RuntimeTargets) -> Result<CollectorConfig, Box<dyn Error>> {
+        let (targets, credentials) = snapshot.into_parts();
+        Ok(CollectorConfig {
+            targets: resolve_targets(targets, credentials.as_ref())?,
+            credentials_file: self.credentials_file,
+            bmc_proxy: self.bmc_proxy,
+            nico_health: self.nico_health,
+        })
     }
 
     async fn load_credentials(&self) -> Result<Option<CredentialStore>, Box<dyn Error>> {
@@ -295,75 +209,14 @@ pub fn load_target_credentials(
     Ok((resolved.username, resolved.password))
 }
 
-/// One discovery result shared by collection and optional local consumers.
-/// Credentials stay separate from the device records.
-pub struct RuntimeTargets {
-    settings: TargetConfig,
-    pub targets: Vec<Target>,
-    pub credentials: Option<CredentialStore>,
-}
-
-impl RuntimeTargets {
-    fn new(
-        settings: TargetConfig,
-        targets: &[Target],
-        credentials: Option<CredentialStore>,
-    ) -> Result<Self, Box<dyn Error>> {
-        require_targets(targets)?;
-        let defaults = &settings.defaults;
-        let mut macs = HashSet::new();
-        let mut validated = Vec::with_capacity(targets.len());
-        for target in targets {
-            let mac = target.id();
-            if !macs.insert(mac) {
-                return Err(format!("target duplicates BMC MAC {mac}").into());
-            }
-            let (name, compute_zone, node_group) = defaults.effective(target)?;
-            let mut labels = defaults.labels.clone();
-            labels.extend(target.labels.clone());
-            validate_nico_labels("labels", &labels)
-                .map_err(|error| format!("BMC {mac}: {error}"))?;
-            let internal_label_count = 1
-                + usize::from(name.is_some())
-                + usize::from(compute_zone.is_some())
-                + usize::from(node_group.is_some());
-            if labels.len() + internal_label_count > MAX_NICO_LABELS {
-                return Err(format!(
-                    "BMC {mac}: labels supports at most {} user-defined NICo labels because {internal_label_count} labels are added internally",
-                    MAX_NICO_LABELS - internal_label_count
-                ).into());
-            }
-            validated.push(Target {
-                name,
-                compute_zone,
-                node_group,
-                labels,
-                kind: target.kind,
-                bmc: target.bmc.clone(),
-            });
-        }
-        Ok(Self {
-            settings,
-            targets: validated,
-            credentials,
-        })
-    }
-
-    pub fn resolve(self) -> Result<CollectorConfig, Box<dyn Error>> {
-        Ok(CollectorConfig {
-            targets: resolve_targets(self.targets, self.credentials.as_ref())?,
-            credentials_file: self.settings.credentials_file,
-            bmc_proxy: self.settings.bmc_proxy,
-            nico_health: self.settings.nico_health,
-        })
-    }
-}
-
 pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
-    load_runtime_targets(path).await?.resolve()
+    let (settings, snapshot) = load_runtime_targets(path).await?;
+    settings.resolve(snapshot)
 }
 
-pub async fn load_runtime_targets(path: &str) -> Result<RuntimeTargets, Box<dyn Error>> {
+pub async fn load_runtime_targets(
+    path: &str,
+) -> Result<(TargetConfig, RuntimeTargets), Box<dyn Error>> {
     let contents = tokio::fs::read_to_string(path).await?;
     let raw = parse_raw_config(&contents, path)?;
     if matches!(raw.target_source, SourceSelection::Static) {
@@ -373,12 +226,10 @@ pub async fn load_runtime_targets(path: &str) -> Result<RuntimeTargets, Box<dyn 
     // Preserve the static loader's credential-file error precedence.
     let credentials = parsed.settings.load_credentials().await?;
     let selected = parsed.into_source()?;
-    let targets = selected
-        .source
-        .discover()
+    let snapshot = RuntimeTargets::discover(selected.source.as_ref(), &selected.settings.defaults)
         .await
         .map_err(|error| error as Box<dyn Error>)?;
-    RuntimeTargets::new(selected.settings, &targets, credentials)
+    Ok((selected.settings, snapshot.with_credentials(credentials)))
 }
 
 pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig, Box<dyn Error>> {
@@ -392,7 +243,11 @@ pub(super) fn parse_config(contents: &str, path: &str) -> Result<CollectorConfig
     )
     .map_err(|error| error as Box<dyn Error>)?;
     let config = parsed.into_static()?;
-    RuntimeTargets::new(config.settings, config.source.targets(), Some(credentials))?.resolve()
+    let snapshot = RuntimeTargets::new(config.source.targets(), &config.settings.defaults)
+        .map_err(|error| error as Box<dyn Error>)?;
+    config
+        .settings
+        .resolve(snapshot.with_credentials(Some(credentials)))
 }
 
 struct ParsedConfig {
@@ -515,14 +370,8 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
     }
     let nico_health = config.nico_health.unwrap_or_default();
     nico_health.validate()?;
-    validate_nico_labels("labels", &config.labels)?;
-    let defaults = TargetDefaults {
-        compute_zone: normalize_config_value("compute_zone", config.compute_zone)
-            .map_err(|error| error as Box<dyn Error>)?,
-        node_group: normalize_config_value("node_group", config.node_group)
-            .map_err(|error| error as Box<dyn Error>)?,
-        labels: config.labels,
-    };
+    let defaults = TargetDefaults::new(config.compute_zone, config.node_group, config.labels)
+        .map_err(|error| error as Box<dyn Error>)?;
     let config_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
     let bmc_proxy = if let SourceSelection::Nico(source) = &mut config.target_source {
         for path in [
@@ -558,13 +407,6 @@ fn prepare_config(mut config: Config, path: &str) -> Result<ParsedConfig, Box<dy
             defaults,
         },
     })
-}
-
-fn require_targets(targets: &[Target]) -> Result<(), Box<dyn Error>> {
-    if targets.is_empty() {
-        return Err("no BMC targets found in target source".into());
-    }
-    Ok(())
 }
 
 // Only collection needs credentials and generated labels.
@@ -622,33 +464,6 @@ fn resolve_targets(
         });
     }
     Ok(resolved)
-}
-
-fn validate_nico_labels(
-    context: &str,
-    labels: &BTreeMap<String, String>,
-) -> Result<(), Box<dyn Error>> {
-    for (name, value) in labels {
-        let mut chars = name.chars();
-        let valid_start = chars
-            .next()
-            .is_some_and(|character| character.is_ascii_alphabetic() || character == '_');
-        let valid_rest =
-            chars.all(|character| character.is_ascii_alphanumeric() || character == '_');
-        if !valid_start || !valid_rest {
-            return Err(format!("{context} key {name:?} must match [a-zA-Z_][a-zA-Z0-9_]*").into());
-        }
-        if RESERVED_NICO_LABELS.contains(&name.as_str()) {
-            return Err(format!("{context} key {name:?} is reserved by NICo").into());
-        }
-        if value.len() > MAX_NICO_LABEL_VALUE_BYTES {
-            return Err(format!(
-                "{context} value for {name:?} exceeds {MAX_NICO_LABEL_VALUE_BYTES} bytes"
-            )
-            .into());
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

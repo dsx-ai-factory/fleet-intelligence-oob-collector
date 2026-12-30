@@ -15,7 +15,9 @@ Static and NICo discovery use the same validator. Each candidate retains its val
 
 ## Collection
 
-The collector applies placement defaults, validates labels and identity, and builds `bmc_inventory::config::ResolvedTarget` records for collection. For static targets, `CredentialStore::resolve` takes the BMC MAC and optional profile name. Each field in a MAC override takes precedence over the corresponding profile field. Reload the store to pick up a rotated file. Resolved credentials stay separate from the discovered target.
+`RuntimeTargets::discover` reads the source once, checks that the listing is nonempty and has unique MACs, applies placement defaults, and merges user labels. Target labels override shared values. Validation reserves space for the labels that inventory adds later. Diagnostic discovery applies the same placement rules and leaves user labels unmerged.
+
+The collector attaches the cycle’s credential store to `RuntimeTargets`. The optional Unix API borrows this snapshot for publication. Inventory consumes it to build `bmc_inventory::config::ResolvedTarget` records. For static targets, `CredentialStore::resolve` takes the BMC MAC and optional profile name. Each field in a MAC override takes precedence over the corresponding profile field. Reload the store to pick up a rotated file. Resolved credentials stay separate from the discovered target.
 
 Run `cargo test -p target-provider --locked` for the source and credential tests and `cargo test -p bmc-inventory --locked` for the collector integration. See the [configuration guide](../../docs/configuration.md) and [implementation notes](../../CONTRIBUTING.md#implementation-notes).
 

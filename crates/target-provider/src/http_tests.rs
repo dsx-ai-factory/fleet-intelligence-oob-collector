@@ -7,7 +7,7 @@ use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::{Target as SourceTarget, TargetKind};
+use crate::{CredentialStore, Target as SourceTarget, TargetDefaults, TargetKind};
 
 const MAC: &str = "00:11:22:33:44:55";
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -44,6 +44,12 @@ impl Drop for Fixture {
         let _ = std::fs::remove_file(self.socket.with_extension("json"));
     }
 }
+fn fixture_snapshot(targets: &[SourceTarget], credentials: CredentialStore) -> RuntimeTargets {
+    RuntimeTargets::new(targets, &TargetDefaults::default())
+        .unwrap()
+        .with_credentials(Some(credentials))
+}
+
 impl Fixture {
     async fn new() -> Self {
         let device = Arc::new(Device::default());
@@ -146,10 +152,10 @@ impl Fixture {
         };
         let socket = socket_path();
         provider
-            .publish(
+            .publish(&fixture_snapshot(
                 std::slice::from_ref(&target),
-                Some(&credentials(&socket, "fixture-password")),
-            )
+                credentials(&socket, "fixture-password"),
+            ))
             .await;
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let service = provider.clone().serve(socket.clone(), async {
@@ -212,7 +218,10 @@ impl Fixture {
     }
     async fn publish(&self, targets: &[SourceTarget], password: &str) {
         self.provider
-            .publish(targets, Some(&credentials(&self.socket, password)))
+            .publish(&fixture_snapshot(
+                targets,
+                credentials(&self.socket, password),
+            ))
             .await;
     }
     async fn list(&self) -> reqwest::Response {
@@ -395,12 +404,10 @@ async fn unresolved_profile_blocks_only_its_own_session_grants() {
     fixture.token(json!({})).await.error_for_status().unwrap();
 
     let old = fixture.current().await;
+    let empty_profiles = credential_store(&fixture.socket, json!({}));
     fixture
         .provider
-        .publish(
-            &targets,
-            Some(&credential_store(&fixture.socket, json!({}))),
-        )
+        .publish(&fixture_snapshot(&targets, empty_profiles))
         .await;
     assert!(!fixture.provider.grantable(&old).await);
     assert_eq!(
@@ -668,7 +675,10 @@ async fn rejected_login_is_latched_until_credentials_rotate_without_discovery() 
 #[tokio::test]
 async fn unavailable_snapshot_is_distinct_from_successful_empty_discovery() {
     let fixture = Fixture::new().await;
-    fixture.provider.publish(&[], None).await;
+    fixture
+        .provider
+        .publish(&RuntimeTargets::new(&[], &TargetDefaults::default()).unwrap())
+        .await;
     assert_eq!(
         fixture.list().await.json::<Value>().await.unwrap(),
         json!({"targets":[]})

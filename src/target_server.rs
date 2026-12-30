@@ -23,14 +23,12 @@ impl TargetServer {
     }
 
     pub async fn discover(&self, path: &str) -> Result<config::CollectorConfig, Box<dyn Error>> {
-        let snapshot = config::load_runtime_targets(path).await?;
+        let (settings, snapshot) = config::load_runtime_targets(path).await?;
         if let Some((provider, _)) = &self.0 {
             // A missing profile blocks that device's grants. Collection requires all profiles.
-            provider
-                .publish(&snapshot.targets, snapshot.credentials.as_ref())
-                .await;
+            provider.publish(&snapshot).await;
         }
-        snapshot.resolve()
+        settings.resolve(snapshot)
     }
 
     pub async fn serve(&self, mut shutdown: Shutdown) -> Result<(), Box<dyn Error>> {

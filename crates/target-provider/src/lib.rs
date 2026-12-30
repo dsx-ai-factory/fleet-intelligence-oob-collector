@@ -14,9 +14,11 @@ use async_trait::async_trait;
 
 mod http;
 mod session;
+pub mod snapshot;
 mod wire;
 
 pub use http::Provider;
+pub use snapshot::{RuntimeTargets, TargetDefaults};
 
 pub mod credentials;
 pub mod models;

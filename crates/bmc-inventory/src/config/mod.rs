@@ -23,6 +23,6 @@ pub use crate::models::TargetKind;
 pub use nico::{NicoConfigOptions, render_nico_config};
 pub use services::{NicoHealthSettings, NicoLogMode, NicoReachabilityLogMode};
 pub use targets::{
-    CollectorConfig, ResolvedTarget, RuntimeTargets, SourceConfig, TargetConfig, load_config,
-    load_config_async, load_runtime_targets, load_source_config, load_target_credentials,
+    CollectorConfig, ResolvedTarget, SourceConfig, TargetConfig, load_config, load_config_async,
+    load_runtime_targets, load_source_config, load_target_credentials,
 };

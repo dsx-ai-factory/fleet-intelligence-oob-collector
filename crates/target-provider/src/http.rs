@@ -3,7 +3,7 @@
 
 //! Backend-independent discovery and Redfish session service.
 
-use crate::{BasicAuthCredentials, CredentialStore, TargetSourceError};
+use crate::{BasicAuthCredentials, RuntimeTargets, TargetSourceError};
 use crate::{session, wire};
 
 use std::collections::BTreeMap;
@@ -70,16 +70,13 @@ impl Provider {
 
     /// Publish a validated discovery result. Only an unchanged connection and
     /// account can reuse a session, including any login already in progress.
-    pub async fn publish(
-        self: &Arc<Self>,
-        snapshot: &[crate::Target],
-        credentials: Option<&CredentialStore>,
-    ) {
+    pub async fn publish(self: &Arc<Self>, snapshot: &RuntimeTargets) {
+        let credentials = snapshot.credentials();
         let mut registry = self.targets.write().await;
         let mut previous = registry.take().unwrap_or_default();
         let mut next = Targets::new();
         let file = credentials.map(|store| store.path.clone());
-        for target in snapshot {
+        for target in snapshot.targets() {
             let record = Target::new(target);
             let profile = target.bmc.credentials_profile.clone();
             let resolved = credentials.and_then(|store| {
