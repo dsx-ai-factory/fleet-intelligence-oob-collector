@@ -4,7 +4,7 @@
 //! Backend-independent discovery and Redfish session service.
 
 use crate::{BasicAuthCredentials, RuntimeTargets, TargetSourceError};
-use crate::{session, wire};
+use crate::{SessionClient, session, wire};
 
 use std::collections::BTreeMap;
 use std::future::{Future, IntoFuture};
@@ -32,6 +32,7 @@ pub(crate) struct ManagedTarget {
     pub(crate) mac: mac_address::MacAddress,
     pub(crate) file: Option<PathBuf>,
     pub(super) login: Arc<session::LoginGate>,
+    pub(super) hardware: Arc<dyn SessionClient>,
     available: bool,
     credentials: Option<Arc<BasicAuthCredentials>>,
     pub(crate) session: Arc<Mutex<session::SessionState>>,
@@ -39,12 +40,14 @@ pub(crate) struct ManagedTarget {
 
 type Targets = BTreeMap<String, Arc<ManagedTarget>>;
 
+type ClientFactory = dyn Fn(&str) -> Option<Arc<dyn SessionClient>> + Send + Sync;
+
 /// Current HTTP snapshot and the sessions associated with its BMCs.
 pub struct Provider {
     // None means unavailable. Some(empty) is authoritative discovery.
     targets: RwLock<Option<Targets>>,
     logout_slots: tokio::sync::Semaphore,
-    pub(crate) hardware: reqwest::Client,
+    factory: Box<ClientFactory>,
 }
 
 pub(crate) type ApiResult<T> = Result<T, StatusCode>;
@@ -59,24 +62,35 @@ impl Provider {
             .timeout(Duration::from_secs(10)))
     }
 
-    /// Supply a dedicated BMC client with redirects and ambient proxies disabled.
-    pub fn new(hardware: reqwest::Client) -> Arc<Self> {
+    /// Bind a dedicated client to each target ID for the lifetime of its sessions.
+    pub fn new(
+        factory: impl Fn(&str) -> Option<Arc<dyn SessionClient>> + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             targets: RwLock::default(),
             logout_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_LOGOUTS),
-            hardware,
+            factory: Box::new(factory),
         })
     }
 
     /// Publish a validated discovery result. Only an unchanged connection and
     /// account can reuse a session, including any login already in progress.
-    pub async fn publish(self: &Arc<Self>, snapshot: &RuntimeTargets) {
+    pub async fn publish(self: &Arc<Self>, snapshot: &RuntimeTargets) -> io::Result<()> {
+        // Bind before replacing the snapshot so failed admission preserves the old one.
+        let clients = snapshot
+            .targets()
+            .iter()
+            .map(|target| {
+                (self.factory)(&target.id().to_string())
+                    .ok_or_else(|| io::Error::other("missing BMC session client"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let credentials = snapshot.credentials();
         let mut registry = self.targets.write().await;
         let mut previous = registry.take().unwrap_or_default();
         let mut next = Targets::new();
         let file = credentials.map(|store| store.path.clone());
-        for target in snapshot.targets() {
+        for (target, hardware) in snapshot.targets().iter().zip(clients) {
             let record = Target::new(target);
             let profile = target.bmc.credentials_profile.clone();
             let resolved = credentials.and_then(|store| {
@@ -109,6 +123,7 @@ impl Provider {
             next.insert(
                 record.id.clone(),
                 Arc::new(ManagedTarget {
+                    hardware,
                     record,
                     file: file.clone(),
                     mac: target.id(),
@@ -126,6 +141,7 @@ impl Provider {
             let provider = self.clone();
             tokio::spawn(async move { provider.retire(previous).await });
         }
+        Ok(())
     }
 
     async fn retire_all(self: &Arc<Self>) {

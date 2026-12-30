@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::{SessionAuth, SessionError, SessionRequest};
 use axum::http::{HeaderValue, StatusCode};
-use serde_json::json;
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
@@ -23,13 +23,13 @@ enum LoginBlock {
 }
 
 enum CreateError {
-    Request(StatusCode),
+    Request(SessionError),
     UnusableLocation,
 }
 
 impl From<StatusCode> for CreateError {
     fn from(status: StatusCode) -> Self {
-        Self::Request(status)
+        Self::Request(SessionError::Http(status))
     }
 }
 
@@ -150,12 +150,16 @@ impl Provider {
                         "BMC session has no safe Location for logout; further logins blocked until the endpoint is removed or the collector restarts");
                     return Err(StatusCode::BAD_GATEWAY);
                 }
-                Err(CreateError::Request(status)) => {
-                    if status == StatusCode::UNAUTHORIZED {
+                Err(CreateError::Request(SessionError::Unavailable)) => {
+                    state.retry_after = None;
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Err(CreateError::Request(error)) => {
+                    if error == SessionError::Http(StatusCode::UNAUTHORIZED) {
                         *block = Some(LoginBlock::Rejected(credentials));
                         state.retry_after = None;
                     }
-                    tracing::warn!(target_id = %target.record.id, %status, "BMC session creation failed");
+                    tracing::warn!(target_id = %target.record.id, ?error, "BMC session creation failed");
                     return Err(StatusCode::BAD_GATEWAY);
                 }
             };
@@ -186,22 +190,21 @@ impl Provider {
         target: &ManagedTarget,
         session: &CachedSession,
     ) -> ApiResult<bool> {
-        let response = self
+        match target
             .hardware
-            .get(session.location.clone())
-            .header("X-Auth-Token", session.token.clone())
-            .header("Cache-Control", "no-cache, no-store")
-            .send()
+            .send(SessionRequest::Verify(
+                session.location.clone(),
+                &session.token,
+            ))
             .await
-            .map_err(|_| {
-                tracing::warn!(target_id = %target.record.id, "BMC session check failed");
-                StatusCode::BAD_GATEWAY
-            })?;
-        match response.status() {
-            status if status.is_success() => Ok(true),
-            StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::GONE => Ok(false),
-            status => {
-                tracing::warn!(target_id = %target.record.id, %status, "BMC session check inconclusive");
+        {
+            Ok(_) => Ok(true),
+            Err(SessionError::Http(
+                StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::GONE,
+            )) => Ok(false),
+            Err(SessionError::Unavailable) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            Err(error) => {
+                tracing::warn!(target_id = %target.record.id, ?error, "BMC session check inconclusive");
                 Err(StatusCode::BAD_GATEWAY)
             }
         }
@@ -218,17 +221,13 @@ impl Provider {
         let address = SocketAddr::new(bmc.ip, bmc.port);
         let origin =
             Url::parse(&format!("{scheme}://{address}/")).map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let response = self
+        let url = origin.join(SESSIONS).map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let response = target
             .hardware
-            .post(origin.join(SESSIONS).map_err(|_| StatusCode::BAD_GATEWAY)?)
-            .json(&json!({"UserName": credentials.username, "Password": credentials.password}))
-            .send()
+            .send(SessionRequest::Create(url, credentials))
             .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            .map_err(CreateError::Request)?;
         let status = response.status();
-        if !status.is_success() {
-            return Err(status.into());
-        }
         // Only successful responses can have created a session. Never send
         // Basic Auth to clean up a rejected login.
         let location = response
@@ -250,12 +249,10 @@ impl Provider {
             return Err(StatusCode::BAD_GATEWAY.into());
         };
         if status != StatusCode::CREATED || token.is_none() {
-            let request = self.hardware.delete(location);
-            let request = match token {
-                Some(token) => request.header("X-Auth-Token", token),
-                None => request.basic_auth(&credentials.username, Some(&credentials.password)),
-            };
-            self.send_delete(target, request).await;
+            let auth = token
+                .as_ref()
+                .map_or(SessionAuth::Basic(credentials), SessionAuth::Token);
+            self.send_delete(target, location, auth).await;
             return Err(StatusCode::BAD_GATEWAY.into());
         }
         let mut token = token.ok_or(StatusCode::BAD_GATEWAY)?;
@@ -268,23 +265,19 @@ impl Provider {
     }
 
     async fn delete_session(&self, target: &ManagedTarget, session: CachedSession) {
-        let request = self
-            .hardware
-            .delete(session.location)
-            .header("X-Auth-Token", session.token);
-        self.send_delete(target, request).await;
+        self.send_delete(target, session.location, SessionAuth::Token(&session.token))
+            .await;
     }
 
-    async fn send_delete(&self, target: &ManagedTarget, request: reqwest::RequestBuilder) {
-        match request.send().await {
-            Ok(response)
-                if response.status().is_success()
-                    || matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) => {}
-            Ok(response) => {
-                tracing::warn!(target_id = %target.record.id, status = %response.status(), "BMC refused session cleanup");
-            }
-            Err(_) => {
-                tracing::warn!(target_id = %target.record.id, "BMC session cleanup failed");
+    async fn send_delete(&self, target: &ManagedTarget, location: Url, auth: SessionAuth<'_>) {
+        match target
+            .hardware
+            .send(SessionRequest::Delete(location, auth))
+            .await
+        {
+            Ok(_) | Err(SessionError::Http(StatusCode::NOT_FOUND | StatusCode::GONE)) => {}
+            Err(error) => {
+                tracing::warn!(target_id = %target.record.id, ?error, "BMC session cleanup failed")
             }
         }
     }

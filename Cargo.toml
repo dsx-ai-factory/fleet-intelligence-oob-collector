@@ -74,6 +74,7 @@ name = "bmc-collector"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 target-provider.workspace = true
 bmc-error.workspace = true
 backend-client.workspace = true

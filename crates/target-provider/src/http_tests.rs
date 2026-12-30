@@ -127,13 +127,14 @@ impl Fixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let bmc = tokio::spawn(async move { axum::serve(listener, hardware).await.unwrap() });
-        let provider = Provider::new(
+        let client = Arc::new(
             reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
         );
+        let provider = Provider::new(move |_| Some(client.clone()));
         let target = SourceTarget {
             kind: TargetKind::Compute,
             name: Some("fixture-node".into()),
@@ -153,7 +154,8 @@ impl Fixture {
                 std::slice::from_ref(&target),
                 credentials(&socket, "fixture-password"),
             ))
-            .await;
+            .await
+            .unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let service = provider.clone().serve(socket.clone(), async {
             let _ = stopped.await;
@@ -219,7 +221,8 @@ impl Fixture {
                 targets,
                 credentials(&self.socket, password),
             ))
-            .await;
+            .await
+            .unwrap();
     }
     async fn list(&self) -> reqwest::Response {
         self.client
@@ -405,7 +408,8 @@ async fn unresolved_profile_blocks_only_its_own_session_grants() {
     fixture
         .provider
         .publish(&fixture_snapshot(&targets, empty_profiles))
-        .await;
+        .await
+        .unwrap();
     assert!(!fixture.provider.grantable(&old).await);
     assert_eq!(
         fixture.token(json!({})).await.status(),
@@ -717,7 +721,8 @@ async fn unavailable_snapshot_is_distinct_from_successful_empty_discovery() {
     fixture
         .provider
         .publish(&RuntimeTargets::new(&[], &TargetDefaults::default()).unwrap())
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
         fixture.list().await.json::<Value>().await.unwrap(),
         json!({"targets":[]})
@@ -735,4 +740,34 @@ async fn unavailable_snapshot_is_distinct_from_successful_empty_discovery() {
         fixture.token(json!({})).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+}
+
+#[tokio::test]
+async fn refused_admission_does_not_start_a_login_cooldown() {
+    struct Busy;
+    #[async_trait::async_trait]
+    impl SessionClient for Busy {
+        async fn send(
+            &self,
+            _: crate::SessionRequest<'_>,
+        ) -> Result<reqwest::Response, crate::SessionError> {
+            Err(crate::SessionError::Unavailable)
+        }
+    }
+
+    let fixture = Fixture::new().await;
+    {
+        let mut registry = fixture.provider.targets.write().await;
+        let target = registry.as_mut().unwrap().get_mut(MAC).unwrap();
+        Arc::make_mut(target).hardware = Arc::new(Busy);
+    }
+    assert_eq!(
+        fixture.token(json!({})).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fixture
+        .publish(std::slice::from_ref(&fixture.target), "fixture-password")
+        .await;
+    assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
+    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
 }

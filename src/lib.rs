@@ -279,7 +279,8 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
     let collector_config = options.collector_config_from_env(|name| std::env::var(name))?;
     let signal = shutdown_signal();
     tokio::pin!(signal);
-    let api = TargetServer::new(&options)?;
+    let dispatcher = Arc::new(start_dispatcher(&options.inventory, &[])?);
+    let api = TargetServer::new(&options, dispatcher)?;
     let initial = tokio::select! {
         biased;
         result = &mut signal => return Ok(result?),
@@ -322,10 +323,7 @@ async fn run_runtime_until_shutdown(
     target_config: config::CollectorConfig,
     mut shutdown: Shutdown,
 ) -> Result<(), Box<dyn Error>> {
-    let dispatcher = Arc::new(start_dispatcher(
-        &options.inventory,
-        &target_config.targets,
-    )?);
+    let dispatcher = &api.dispatcher;
     let backend_url = required_backend_option(options.backend_url.take(), "backend URL")?;
     let endpoints = BackendEndpoints::resolve(&backend_url)?;
     let service_key = required_backend_option(options.service_key.take(), "service key")?;
@@ -365,7 +363,7 @@ async fn run_runtime_until_shutdown(
                 &collector_config,
                 &endpoints,
                 &mut session,
-                Arc::clone(&dispatcher),
+                Arc::clone(dispatcher),
                 target_config,
                 shutdown.clone(),
             )
@@ -417,9 +415,6 @@ async fn run_collection_cycle(
     let collector_config = collector_config
         .clone()
         .with_nico_health_settings(nico_health);
-    dispatcher.sync_endpoints(targets.iter().map(|target| target.mac.to_string()))?;
-    // Each cycle reloads credentials, so give every BMC one fresh attempt.
-    dispatcher.clear_credential_rejections();
     let attestation_targets = build_attestation_targets(&targets);
     match collect_and_upload_inventory(
         options.inventory.clone(),
@@ -2240,7 +2235,7 @@ mod tests {
     /// answering every other authenticated request with 404, or never when
     /// `good_hangs`. Returns its port and the number of requests it rejected
     /// with 401.
-    async fn spawn_bmc_accepting_good_password(
+    pub(super) async fn spawn_bmc_accepting_good_password(
         good_hangs: bool,
     ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
