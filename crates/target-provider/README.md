@@ -21,6 +21,6 @@ Run `cargo test -p target-provider --locked` for the source and credential tests
 
 ## Local target API
 
-The collector enables the [Unix socket API](openapi.yaml) with `run --server-mode unix`. The runtime supplies the socket path and a dedicated HTTPS client configured with the collector’s BMC certificate policy. The runtime shares discovery results with collection and refreshes them between cycles. The provider caches and cleans up BMC sessions.
+The collector enables the [Unix socket API](openapi.yaml) with `run --server-mode unix`. The runtime supplies the socket path and a dedicated HTTPS client configured with the collector’s BMC certificate policy. The runtime publishes discovery results at startup and on subsequent collection cycles. The API serves the last published snapshot without polling or expiring it. The provider caches and cleans up BMC sessions.
 
 `GET /v1/targets` returns device metadata and a nested `bmc` connection without credential profiles or secrets. `POST /v1/targets/{id}/bmc/token` accepts the discovered connection as `expected_bmc` and returns HTTP 409 if the connection changed. See the [operator guide](../../docs/architecture.md#http-target-provider) for token renewal and timeout behavior.

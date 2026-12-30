@@ -670,6 +670,8 @@ labels = {{ rack = "local" }}
             format!("http://{}", backend.local_addr().unwrap()),
         )
         .env("NO_PROXY", "*")
+        .env("RUST_LOG", "info")
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     std::fs::write(
         &config,
@@ -722,11 +724,9 @@ labels = {{ rack = "local" }}
         target["bmc"],
         serde_json::json!({"ip":"127.0.0.1","port":bmc.port(),"mac":"00:11:22:33:44:55"})
     );
-    std::fs::write(
-        &runtime.config,
-        contents.replace("001122334455", "001122334466"),
-    )
-    .unwrap();
+    // A failed discovery must leave the last published snapshot available.
+    std::fs::write(&runtime.config, "invalid = [").unwrap();
+    let mut logs = BufReader::new(runtime.child.stderr.take().unwrap()).lines();
     reply(&mut enrollment, r#"{"jwtAssertion":"example-jwt"}"#).await;
     for mac in ["00:11:22:33:44:55", "00:11:22:33:44:66"] {
         let (mut inventory, request) = accept_request(&backend).await;
@@ -734,6 +734,25 @@ labels = {{ rack = "local" }}
         assert_eq!(list().await["targets"][0]["id"], mac);
         reply(&mut inventory, r#"{"results":[{"status":"OK"}]}"#).await;
         complete_attestation(&backend, mac, "OK").await;
+        if mac == "00:11:22:33:44:55" {
+            timeout(Duration::from_secs(10), async {
+                while !logs
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .contains("collection cycle failed")
+                {}
+            })
+            .await
+            .expect("failed discovery cycle");
+            assert_eq!(list().await, snapshot);
+            std::fs::write(
+                &runtime.config,
+                contents.replace("001122334455", "001122334466"),
+            )
+            .unwrap();
+        }
     }
     runtime.signal("-TERM").await;
     runtime.expect_clean_exit().await;

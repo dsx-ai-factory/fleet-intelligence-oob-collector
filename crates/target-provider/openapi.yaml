@@ -4,7 +4,7 @@ info:
   version: 1.0.0
   description: >-
     HTTP over a Unix socket (mode 0660); filesystem permissions control access.
-    Discovery refreshes every 30 seconds; snapshots expire internally after 120 seconds.
+    The API serves the latest snapshot published by collector discovery.
 paths:
   /v1/targets:
     get:
@@ -31,7 +31,6 @@ paths:
                         node_group: {type: [string, 'null']}
                         labels: {type: object, description: Shared labels merged with target labels., additionalProperties: {type: string}}
                         bmc: {$ref: '#/components/schemas/Bmc'}
-        '503': {description: Snapshot unavailable or expired}
   /v1/targets/{id}/bmc/token:
     post:
       operationId: getBmcToken
@@ -71,7 +70,7 @@ paths:
         '404': {description: Unknown target}
         '409': {description: BMC connection changed. Refresh the target list.}
         '502': {description: BMC session creation failed}
-        '503': {description: Snapshot expired or target retired; credentials unavailable or login in cooldown}
+        '503': {description: Target retired, credentials unavailable or login in cooldown}
         '504': {description: Waiting for a session exceeded the 20-second deadline; an in-flight login continues}
 components:
   schemas:

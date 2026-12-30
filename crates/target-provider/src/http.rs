@@ -11,7 +11,7 @@ use std::future::{Future, IntoFuture};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -22,7 +22,6 @@ use tokio::sync::{Mutex, RwLock};
 
 use wire::{SessionGrant, SessionRequest, Snapshot, Target};
 
-const SNAPSHOT_TTL: Duration = Duration::from_secs(120);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CONCURRENT_LOGOUTS: usize = 32;
 
@@ -34,14 +33,9 @@ pub(crate) struct ManagedTarget {
     pub(crate) session: Arc<Mutex<session::SessionState>>,
 }
 
-struct Registry {
-    valid_until: Instant,
-    targets: BTreeMap<String, Arc<ManagedTarget>>,
-}
-
 /// Current HTTP snapshot and the sessions associated with its BMCs.
 pub struct Provider {
-    registry: RwLock<Registry>,
+    targets: RwLock<BTreeMap<String, Arc<ManagedTarget>>>,
     pub(crate) hardware: reqwest::Client,
 }
 
@@ -51,10 +45,7 @@ impl Provider {
     /// Supply a dedicated BMC client with redirects and ambient proxies disabled.
     pub fn new(hardware: reqwest::Client) -> Arc<Self> {
         Arc::new(Self {
-            registry: RwLock::new(Registry {
-                valid_until: Instant::now(),
-                targets: BTreeMap::new(),
-            }),
+            targets: RwLock::default(),
             hardware,
         })
     }
@@ -66,8 +57,8 @@ impl Provider {
         snapshot: &[crate::Target],
         credentials: Option<&CredentialStore>,
     ) {
-        let mut registry = self.registry.write().await;
-        let mut previous = std::mem::take(&mut registry.targets);
+        let mut registry = self.targets.write().await;
+        let mut previous = std::mem::take(&mut *registry);
         for target in snapshot {
             let record = Target::new(target);
             let profile = target.bmc.credentials_profile.clone();
@@ -95,7 +86,7 @@ impl Provider {
             } else {
                 Arc::default()
             };
-            registry.targets.insert(
+            registry.insert(
                 record.id.clone(),
                 Arc::new(ManagedTarget {
                     record,
@@ -106,7 +97,6 @@ impl Provider {
                 }),
             );
         }
-        registry.valid_until = Instant::now() + SNAPSHOT_TTL;
         drop(registry);
         for old in previous.into_values() {
             let provider = self.clone();
@@ -117,11 +107,7 @@ impl Provider {
     async fn retire_all(self: &Arc<Self>) {
         // Invalidate every binding before waiting for logins. Login workers
         // hold the session lock while rechecking the registry before a grant.
-        let targets = {
-            let mut registry = self.registry.write().await;
-            registry.valid_until = Instant::now();
-            std::mem::take(&mut registry.targets)
-        };
+        let targets = std::mem::take(&mut *self.targets.write().await);
 
         // Avoid opening a connection per BMC at once on large fleets.
         let mut targets = targets.into_values();
@@ -145,14 +131,13 @@ impl Provider {
 
     // The session Arc identifies one continuous connection/account lifetime.
     pub(crate) async fn grantable(&self, target: &ManagedTarget) -> bool {
-        let registry = self.registry.read().await;
-        registry.valid_until > Instant::now()
-            && registry
-                .targets
-                .get(&target.record.id)
-                .is_some_and(|current| {
-                    current.available && Arc::ptr_eq(&current.session, &target.session)
-                })
+        self.targets
+            .read()
+            .await
+            .get(&target.record.id)
+            .is_some_and(|current| {
+                current.available && Arc::ptr_eq(&current.session, &target.session)
+            })
     }
 
     fn router(self: Arc<Self>) -> Router {
@@ -170,23 +155,15 @@ fn private_headers() -> HeaderMap {
     headers
 }
 
-async fn list_targets(
-    State(provider): State<Arc<Provider>>,
-) -> ApiResult<(HeaderMap, Json<Snapshot>)> {
-    let registry = provider.registry.read().await;
-    if registry.valid_until <= Instant::now() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    Ok((
-        private_headers(),
-        Json(Snapshot {
-            targets: registry
-                .targets
-                .values()
-                .map(|e| e.record.clone())
-                .collect(),
-        }),
-    ))
+async fn list_targets(State(provider): State<Arc<Provider>>) -> (HeaderMap, Json<Snapshot>) {
+    let targets = provider
+        .targets
+        .read()
+        .await
+        .values()
+        .map(|entry| entry.record.clone())
+        .collect();
+    (private_headers(), Json(Snapshot { targets }))
 }
 
 async fn get_session(
@@ -194,17 +171,13 @@ async fn get_session(
     Path(id): Path<String>,
     Json(request): Json<SessionRequest>,
 ) -> ApiResult<(HeaderMap, Json<SessionGrant>)> {
-    let target = {
-        let registry = provider.registry.read().await;
-        if registry.valid_until <= Instant::now() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        registry
-            .targets
-            .get(&id)
-            .cloned()
-            .ok_or(StatusCode::NOT_FOUND)?
-    };
+    let target = provider
+        .targets
+        .read()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
     if let Some(expected) = request.expected_bmc
         && expected != target.record.bmc
     {

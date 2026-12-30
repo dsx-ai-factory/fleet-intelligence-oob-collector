@@ -322,10 +322,6 @@ impl RuntimeTargets {
         self.settings
             .resolve_targets(&self.targets, self.credentials.as_ref())
     }
-
-    pub fn credentials_file(&self) -> Option<&Path> {
-        self.settings.credentials_file.as_deref()
-    }
 }
 
 pub async fn load_config_async(path: &str) -> Result<CollectorConfig, Box<dyn Error>> {

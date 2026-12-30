@@ -48,6 +48,7 @@ use bmc_inventory::sink::{
 };
 use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource, TcpProbeConfig};
 use futures::stream::{self, Stream, StreamExt};
+use target_server::TargetServer;
 use tokio::sync::watch;
 
 use backend::{
@@ -269,6 +270,22 @@ async fn shutdown_signal() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
+// Publish only complete discovery results. A failed load leaves the previous
+// snapshot intact. Collection separately requires credentials for every BMC.
+async fn discover_targets(
+    path: &str,
+    server: Option<&TargetServer>,
+) -> Result<config::CollectorConfig, Box<dyn Error>> {
+    let snapshot = config::load_runtime_targets(path).await?;
+    if let Some(server) = server {
+        server
+            .provider
+            .publish(&snapshot.targets, snapshot.credentials.as_ref())
+            .await;
+    }
+    snapshot.resolve()
+}
+
 pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> {
     tracing::info!(
         version = %bmc_inventory::COLLECTOR_VERSION,
@@ -277,17 +294,18 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
     let collector_config = options.collector_config_from_env(|name| std::env::var(name))?;
     let signal = shutdown_signal();
     tokio::pin!(signal);
-    let (targets, initial) = tokio::select! {
+    let api = TargetServer::new(&options)?;
+    let initial = tokio::select! {
         biased;
         result = &mut signal => return Ok(result?),
-        config = target_server::Targets::new(&options) => config?,
+        config = discover_targets(&options.inventory.config, api.as_ref()) => config?,
     };
     let (sender, receiver) = watch::channel(false);
-    let server = targets.serve(Shutdown(receiver.clone()));
+    let server = target_server::serve(api.as_ref(), Shutdown(receiver.clone()));
     let runtime = run_runtime_until_shutdown(
         options,
         collector_config,
-        &targets,
+        api.as_ref(),
         initial,
         Shutdown(receiver),
     );
@@ -320,7 +338,7 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
 async fn run_runtime_until_shutdown(
     mut options: RuntimeOptions,
     collector_config: CollectorConfig,
-    targets: &target_server::Targets,
+    api: Option<&TargetServer>,
     target_config: config::CollectorConfig,
     mut shutdown: Shutdown,
 ) -> Result<(), Box<dyn Error>> {
@@ -359,7 +377,7 @@ async fn run_runtime_until_shutdown(
                 None => tokio::select! {
                     biased;
                     () = shutdown.wait() => return Ok(()),
-                    config = targets.load() => config?,
+                    config = discover_targets(&options.inventory.config, api) => config?,
                 },
             };
             run_collection_cycle(

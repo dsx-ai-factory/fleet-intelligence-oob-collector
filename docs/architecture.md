@@ -91,7 +91,7 @@ Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Unix 
 
 Enabling the API keeps the usual collection checks. For static targets, configure at least one usable BMC and provide valid credentials for each surviving target before startup.
 
-The runtime publishes the targets and credentials it loads for each collection cycle to the local provider. While the API is enabled, the runtime also refreshes them every 30 seconds. If a refresh fails, the previous list remains available for up to 120 seconds from the last successful refresh. The provider logs the failure.
+Discovery publishes a snapshot at startup and at the start of each subsequent collection cycle. The default collection interval is 24 hours. The API serves the latest snapshot until discovery publishes another one. If discovery or credential-file loading fails, the collector logs the failure and the API keeps serving the previous snapshot. Enabling the API does not change the discovery schedule.
 
 - Discovery ignores invalid names and placement fields. It skips all targets that share a BMC MAC or the same BMC IP and effective port.
 - Each target’s labels override shared labels with the same key. NICo health applies its own label rules and maps placement fields to telemetry labels.
@@ -107,8 +107,8 @@ Session requests use a separate BMC client outside the collector’s per-BMC con
 | A BMC returns `401` for a resource request | Send the token as `rejected_token`. The provider checks the session and returns the same token if it still works. |
 | A BMC returns `403` | Check the account’s permissions for that resource. |
 | Session verification returns `502` | Check BMC connectivity and the provider logs. An inconclusive check preserves the session. |
-| The target list returns `503` | The last successful refresh is at least 120 seconds old. Check the discovery and credential refresh logs. |
-| One target’s token request returns `503` | Check its credential profile and recent login failures. If a profile disappears after startup, the target stays visible during refresh. Restart the collector if you changed the credential-file path. |
+| The target list still shows old devices | Check the collection interval and the latest collection cycle logs for discovery or credential-file errors. |
+| One target’s token request returns `503` | Check its credential profile and recent login failures. If a profile disappears after startup, the target stays visible but token requests fail until discovery publishes valid credentials. |
 | A token request returns `504` | The 20-second wait expired. A login already in progress can still finish. |
 
 After a BMC login returns `401`, the provider waits 15 minutes before retrying. Other login failures trigger a 60-second wait. The provider replaces a rejected session at most once per minute. If the replacement also proves invalid, requests return `503` for the rest of that minute.

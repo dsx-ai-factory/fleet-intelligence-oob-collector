@@ -294,7 +294,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
     fixture.publish(&targets, "fixture-password").await;
     fixture.token(json!({})).await.error_for_status().unwrap();
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
-    let old = fixture.provider.registry.read().await.targets[MAC].clone();
+    let old = fixture.provider.targets.read().await[MAC].clone();
     fixture.publish(&targets, "rotated-password").await;
     assert!(!fixture.provider.grantable(&old).await);
     assert_eq!(
@@ -303,7 +303,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
     );
     fixture.token(json!({})).await.error_for_status().unwrap();
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
-    let old = fixture.provider.registry.read().await.targets[MAC].clone();
+    let old = fixture.provider.targets.read().await[MAC].clone();
     targets[0].bmc.port = Some(1);
     fixture.publish(&targets, "rotated-password").await;
     assert!(!fixture.provider.grantable(&old).await);
@@ -343,7 +343,7 @@ async fn unresolved_profile_blocks_only_its_own_session_grants() {
     );
     fixture.token(json!({})).await.error_for_status().unwrap();
 
-    let old = fixture.provider.registry.read().await.targets[MAC].clone();
+    let old = fixture.provider.targets.read().await[MAC].clone();
     fixture
         .provider
         .publish(&targets, Some(&credential_store(json!({}))))
@@ -356,21 +356,6 @@ async fn unresolved_profile_blocks_only_its_own_session_grants() {
     fixture.publish(&targets, "fixture-password").await;
     assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn expired_snapshot_blocks_discovery_and_login() {
-    let fixture = Fixture::new().await;
-    fixture.provider.registry.write().await.valid_until = Instant::now();
-    assert_eq!(
-        fixture.list().await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        fixture.token(json!({})).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -422,7 +407,7 @@ async fn failed_logins_recover_after_bounded_backoff_without_another_file_edit()
         );
         let targets = vec![fixture.target.clone()];
         fixture.publish(&targets, "fixture-password").await;
-        let target = fixture.provider.registry.read().await.targets[MAC].clone();
+        let target = fixture.provider.targets.read().await[MAC].clone();
         let remaining = target.session.lock().await.expire_backoff();
         if status == 401 {
             assert!(remaining > Duration::from_secs(14 * 60));
@@ -493,7 +478,7 @@ async fn unix_shutdown_preserves_replaced_socket_and_regular_file() {
 async fn shutdown_retires_a_login_in_progress_without_granting_a_token() {
     let fixture = Fixture::new().await;
     fixture.device.pause_login.store(true, Ordering::SeqCst);
-    let target = fixture.provider.registry.read().await.targets[MAC].clone();
+    let target = fixture.provider.targets.read().await[MAC].clone();
     let request = fixture.token(json!({}));
     let shutdown = async {
         fixture.device.login_started.notified().await;
@@ -595,7 +580,7 @@ async fn only_confirmed_invalid_sessions_spend_the_replacement_cooldown() {
         );
         assert_eq!(device.creates.load(Ordering::SeqCst), 2);
         assert_eq!(device.deletes.load(Ordering::SeqCst), 2);
-        let target = fixture.provider.registry.read().await.targets[MAC].clone();
+        let target = fixture.provider.targets.read().await[MAC].clone();
         assert!(target.session.lock().await.expire_backoff() <= Duration::from_secs(60));
         assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
         assert_eq!(device.creates.load(Ordering::SeqCst), 3);
@@ -612,7 +597,7 @@ async fn caller_cancellation_during_refused_session_cleanup_preserves_login_reje
         .await;
     fixture.device.pause_cleanup.store(false, Ordering::SeqCst);
     fixture.device.release_cleanup.notify_one();
-    let target = fixture.provider.registry.read().await.targets[MAC].clone();
+    let target = fixture.provider.targets.read().await[MAC].clone();
     fixture.device.status.store(201, Ordering::SeqCst);
     assert_eq!(
         fixture.token(json!({})).await.status(),
