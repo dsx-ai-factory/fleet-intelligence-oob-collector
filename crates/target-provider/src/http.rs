@@ -27,25 +27,43 @@ const MAX_CONCURRENT_LOGOUTS: usize = 32;
 
 pub(crate) struct ManagedTarget {
     pub(crate) record: Target,
-    profile: Option<String>,
+    pub(crate) profile: Option<String>,
+    pub(crate) mac: mac_address::MacAddress,
+    pub(crate) file: Option<PathBuf>,
+    // Serialize logins across credential updates for the same BMC.
+    pub(crate) rejected_login: Arc<Mutex<Option<BasicAuthCredentials>>>,
     available: bool,
-    pub(crate) credentials: Option<Arc<BasicAuthCredentials>>,
+    credentials: Option<Arc<BasicAuthCredentials>>,
     pub(crate) session: Arc<Mutex<session::SessionState>>,
 }
 
+type Targets = BTreeMap<String, Arc<ManagedTarget>>;
+
 /// Current HTTP snapshot and the sessions associated with its BMCs.
 pub struct Provider {
-    targets: RwLock<BTreeMap<String, Arc<ManagedTarget>>>,
+    // None means unavailable. Some(empty) is authoritative discovery.
+    targets: RwLock<Option<Targets>>,
+    logout_slots: tokio::sync::Semaphore,
     pub(crate) hardware: reqwest::Client,
 }
 
 pub(crate) type ApiResult<T> = Result<T, StatusCode>;
 
 impl Provider {
+    /// Apply the BMC forward proxy and restrict session traffic to HTTPS.
+    pub fn client_builder() -> Result<reqwest::ClientBuilder, http_proxy::ProxyConfigError> {
+        Ok(http_proxy::client_builder(http_proxy::ProxyScope::Bmc)?
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10)))
+    }
+
     /// Supply a dedicated BMC client with redirects and ambient proxies disabled.
     pub fn new(hardware: reqwest::Client) -> Arc<Self> {
         Arc::new(Self {
             targets: RwLock::default(),
+            logout_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_LOGOUTS),
             hardware,
         })
     }
@@ -58,7 +76,9 @@ impl Provider {
         credentials: Option<&CredentialStore>,
     ) {
         let mut registry = self.targets.write().await;
-        let mut previous = std::mem::take(&mut *registry);
+        let mut previous = registry.take().unwrap_or_default();
+        let mut next = Targets::new();
+        let file = credentials.map(|store| store.path.clone());
         for target in snapshot {
             let record = Target::new(target);
             let profile = target.bmc.credentials_profile.clone();
@@ -79,17 +99,25 @@ impl Provider {
                     .filter(|old| old.profile == profile)
                     .and_then(|old| old.credentials.clone())
             });
-            let session = if let Some(old) = prior.filter(|old| old.credentials == credentials) {
+            let rejected_login = prior
+                .map(|old| old.rejected_login.clone())
+                .unwrap_or_default();
+            let session = if let Some(old) = prior.filter(|old| {
+                old.credentials == credentials && old.file == file && old.profile == profile
+            }) {
                 let session = old.session.clone();
                 previous.remove(&record.id);
                 session
             } else {
                 Arc::default()
             };
-            registry.insert(
+            next.insert(
                 record.id.clone(),
                 Arc::new(ManagedTarget {
                     record,
+                    file: file.clone(),
+                    mac: target.id(),
+                    rejected_login,
                     profile,
                     available,
                     credentials,
@@ -97,18 +125,23 @@ impl Provider {
                 }),
             );
         }
+        *registry = Some(next);
         drop(registry);
-        for old in previous.into_values() {
+        if !previous.is_empty() {
             let provider = self.clone();
-            tokio::spawn(async move { provider.retire_session(&old).await });
+            tokio::spawn(async move { provider.retire(previous).await });
         }
     }
 
     async fn retire_all(self: &Arc<Self>) {
-        // Invalidate every binding before waiting for logins. Login workers
-        // hold the session lock while rechecking the registry before a grant.
-        let targets = std::mem::take(&mut *self.targets.write().await);
+        // Release the registry lock before waiting for any login workers.
+        let targets = self.targets.write().await.take();
+        if let Some(targets) = targets {
+            self.retire(targets).await;
+        }
+    }
 
+    async fn retire(self: &Arc<Self>, targets: Targets) {
         // Avoid opening a connection per BMC at once on large fleets.
         let mut targets = targets.into_values();
         let mut cleanup = tokio::task::JoinSet::new();
@@ -118,7 +151,14 @@ impl Provider {
                 .take(MAX_CONCURRENT_LOGOUTS - cleanup.len())
             {
                 let provider = self.clone();
-                cleanup.spawn(async move { provider.retire_session(&target).await });
+                cleanup.spawn(async move {
+                    let _slot = provider
+                        .logout_slots
+                        .acquire()
+                        .await
+                        .expect("logout semaphore stays open");
+                    provider.retire_session(&target).await
+                });
             }
             let Some(result) = cleanup.join_next().await else {
                 break;
@@ -134,7 +174,8 @@ impl Provider {
         self.targets
             .read()
             .await
-            .get(&target.record.id)
+            .as_ref()
+            .and_then(|targets| targets.get(&target.record.id))
             .is_some_and(|current| {
                 current.available && Arc::ptr_eq(&current.session, &target.session)
             })
@@ -155,15 +196,19 @@ fn private_headers() -> HeaderMap {
     headers
 }
 
-async fn list_targets(State(provider): State<Arc<Provider>>) -> (HeaderMap, Json<Snapshot>) {
+async fn list_targets(
+    State(provider): State<Arc<Provider>>,
+) -> ApiResult<(HeaderMap, Json<Snapshot>)> {
     let targets = provider
         .targets
         .read()
         .await
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .values()
         .map(|entry| entry.record.clone())
         .collect();
-    (private_headers(), Json(Snapshot { targets }))
+    Ok((private_headers(), Json(Snapshot { targets })))
 }
 
 async fn get_session(
@@ -175,6 +220,8 @@ async fn get_session(
         .targets
         .read()
         .await
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .get(&id)
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -219,13 +266,17 @@ impl Provider {
             })
             .into_future();
         tokio::pin!(server);
-        tokio::select! {
-            result = &mut server => return result.map_err(Into::into),
-            () = shutdown => {}
-        }
+        let completed = tokio::select! {
+            result = &mut server => Some(result),
+            () = shutdown => None,
+        };
         let _ = stop.send(true);
         // Share one deadline between HTTP drain and best-effort BMC logout.
         let drain = async {
+            if let Some(result) = completed {
+                self.retire_all().await;
+                return result;
+            }
             let ((), result) = tokio::join!(biased; self.retire_all(), server);
             result
         };

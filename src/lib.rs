@@ -314,7 +314,7 @@ pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> 
         biased;
         signal = &mut signal => {
             sender.send_replace(true);
-            tracing::info!("shutdown requested; stopping target server and draining inventory uploads");
+            tracing::info!("shutdown requested; draining inventory uploads");
             let (runtime_result, server_result) = tokio::join!(runtime, server);
             signal?;
             runtime_result?;

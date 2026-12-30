@@ -4,7 +4,6 @@
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::{RuntimeOptions, Shutdown};
 use target_provider::Provider;
@@ -15,17 +14,12 @@ pub(super) struct TargetServer {
 }
 
 impl TargetServer {
-    pub fn new(options: &RuntimeOptions) -> Result<Option<Self>, reqwest::Error> {
+    pub fn new(options: &RuntimeOptions) -> Result<Option<Self>, Box<dyn Error>> {
         let Some(socket) = &options.target_socket else {
             return Ok(None);
         };
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        let client = Provider::client_builder()?
             .danger_accept_invalid_certs(options.inventory.insecure_tls)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
             .build()?;
         Ok(Some(Self {
             socket: socket.clone(),
@@ -42,6 +36,9 @@ pub(super) async fn serve(
         shutdown.wait().await;
         return Ok(());
     };
+    if shutdown.is_requested() {
+        return Ok(());
+    }
     server
         .provider
         .clone()

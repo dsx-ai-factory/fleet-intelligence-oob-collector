@@ -24,9 +24,6 @@ struct Device {
     release_login: tokio::sync::Notify,
     validation_status: AtomicU16,
     validations: AtomicUsize,
-    pause_cleanup: AtomicBool,
-    cleanup_started: tokio::sync::Notify,
-    release_cleanup: tokio::sync::Notify,
 }
 
 struct Fixture {
@@ -44,6 +41,7 @@ impl Drop for Fixture {
             task.abort();
         }
         let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(self.socket.with_extension("json"));
     }
 }
 impl Fixture {
@@ -64,7 +62,11 @@ impl Fixture {
                         if device.pause_login.load(Ordering::SeqCst) {
                             device.release_login.notified().await;
                         }
-                        let status = device.status.load(Ordering::SeqCst);
+                        let status = if body["Password"] == "new-password" {
+                            201
+                        } else {
+                            device.status.load(Ordering::SeqCst)
+                        };
                         let mut response =
                             StatusCode::from_u16(if status == 0 { 201 } else { status })
                                 .unwrap()
@@ -96,10 +98,6 @@ impl Fixture {
                     let device = delete.clone();
                     async move {
                         device.deletes.fetch_add(1, Ordering::SeqCst);
-                        device.cleanup_started.notify_one();
-                        if device.pause_cleanup.load(Ordering::SeqCst) {
-                            device.release_cleanup.notified().await;
-                        }
                         StatusCode::NO_CONTENT
                     }
                 }),
@@ -146,13 +144,13 @@ impl Fixture {
             },
             labels: BTreeMap::new(),
         };
+        let socket = socket_path();
         provider
             .publish(
                 std::slice::from_ref(&target),
-                Some(&credentials("fixture-password")),
+                Some(&credentials(&socket, "fixture-password")),
             )
             .await;
-        let socket = socket_path();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let service = provider.clone().serve(socket.clone(), async {
             let _ = stopped.await;
@@ -179,6 +177,9 @@ impl Fixture {
             socket,
             tasks: vec![bmc, server],
         }
+    }
+    async fn current(&self) -> Arc<ManagedTarget> {
+        self.provider.targets.read().await.as_ref().unwrap()[MAC].clone()
     }
     async fn token(&self, body: Value) -> reqwest::Response {
         self.client
@@ -211,7 +212,7 @@ impl Fixture {
     }
     async fn publish(&self, targets: &[SourceTarget], password: &str) {
         self.provider
-            .publish(targets, Some(&credentials(password)))
+            .publish(targets, Some(&credentials(&self.socket, password)))
             .await;
     }
     async fn list(&self) -> reqwest::Response {
@@ -230,18 +231,17 @@ fn socket_path() -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }
-fn credentials(password: &str) -> CredentialStore {
+fn credentials(socket: &std::path::Path, password: &str) -> CredentialStore {
     credential_store(
+        socket,
         json!({"profiles":{"fixture":{"username":"fixture-user","password":password}}}),
     )
 }
 
-fn credential_store(body: Value) -> CredentialStore {
-    let path = socket_path().with_extension("json");
+fn credential_store(socket: &std::path::Path, body: Value) -> CredentialStore {
+    let path = socket.with_extension("json");
     std::fs::write(&path, body.to_string()).unwrap();
-    let result = CredentialStore::load(&path).unwrap();
-    std::fs::remove_file(path).unwrap();
-    result
+    CredentialStore::load(&path).unwrap()
 }
 
 #[tokio::test]
@@ -275,7 +275,7 @@ async fn discovery_and_concurrent_token_replacement() {
         }
     }
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
-    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
     assert_eq!(
         fixture
             .token(json!({"rejected_token":"fixture-token-2"}))
@@ -294,7 +294,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
     fixture.publish(&targets, "fixture-password").await;
     fixture.token(json!({})).await.error_for_status().unwrap();
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
-    let old = fixture.provider.targets.read().await[MAC].clone();
+    let old = fixture.current().await;
     fixture.publish(&targets, "rotated-password").await;
     assert!(!fixture.provider.grantable(&old).await);
     assert_eq!(
@@ -303,7 +303,7 @@ async fn metadata_refresh_preserves_sessions_but_credentials_and_addresses_retir
     );
     fixture.token(json!({})).await.error_for_status().unwrap();
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
-    let old = fixture.provider.targets.read().await[MAC].clone();
+    let old = fixture.current().await;
     targets[0].bmc.port = Some(1);
     fixture.publish(&targets, "rotated-password").await;
     assert!(!fixture.provider.grantable(&old).await);
@@ -343,10 +343,13 @@ async fn unresolved_profile_blocks_only_its_own_session_grants() {
     );
     fixture.token(json!({})).await.error_for_status().unwrap();
 
-    let old = fixture.provider.targets.read().await[MAC].clone();
+    let old = fixture.current().await;
     fixture
         .provider
-        .publish(&targets, Some(&credential_store(json!({}))))
+        .publish(
+            &targets,
+            Some(&credential_store(&fixture.socket, json!({}))),
+        )
         .await;
     assert!(!fixture.provider.grantable(&old).await);
     assert_eq!(
@@ -394,7 +397,7 @@ async fn trailing_slash_session_location_is_accepted() {
 
 #[tokio::test]
 async fn failed_logins_recover_after_bounded_backoff_without_another_file_edit() {
-    for status in [401, 403, 503] {
+    for status in [403, 503] {
         let fixture = Fixture::new().await;
         fixture.device.status.store(status, Ordering::SeqCst);
         assert_eq!(
@@ -407,14 +410,9 @@ async fn failed_logins_recover_after_bounded_backoff_without_another_file_edit()
         );
         let targets = vec![fixture.target.clone()];
         fixture.publish(&targets, "fixture-password").await;
-        let target = fixture.provider.targets.read().await[MAC].clone();
+        let target = fixture.current().await;
         let remaining = target.session.lock().await.expire_backoff();
-        if status == 401 {
-            assert!(remaining > Duration::from_secs(14 * 60));
-            assert!(remaining <= Duration::from_secs(15 * 60));
-        } else {
-            assert!(remaining <= Duration::from_secs(60));
-        }
+        assert!(remaining <= Duration::from_secs(60));
         fixture.device.status.store(0, Ordering::SeqCst);
         assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
         assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
@@ -478,7 +476,7 @@ async fn unix_shutdown_preserves_replaced_socket_and_regular_file() {
 async fn shutdown_retires_a_login_in_progress_without_granting_a_token() {
     let fixture = Fixture::new().await;
     fixture.device.pause_login.store(true, Ordering::SeqCst);
-    let target = fixture.provider.targets.read().await[MAC].clone();
+    let target = fixture.current().await;
     let request = fixture.token(json!({}));
     let shutdown = async {
         fixture.device.login_started.notified().await;
@@ -579,8 +577,8 @@ async fn only_confirmed_invalid_sessions_spend_the_replacement_cooldown() {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(device.creates.load(Ordering::SeqCst), 2);
-        assert_eq!(device.deletes.load(Ordering::SeqCst), 2);
-        let target = fixture.provider.targets.read().await[MAC].clone();
+        assert_eq!(device.deletes.load(Ordering::SeqCst), 0);
+        let target = fixture.current().await;
         assert!(target.session.lock().await.expire_backoff() <= Duration::from_secs(60));
         assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
         assert_eq!(device.creates.load(Ordering::SeqCst), 3);
@@ -588,24 +586,53 @@ async fn only_confirmed_invalid_sessions_spend_the_replacement_cooldown() {
 }
 
 #[tokio::test]
-async fn caller_cancellation_during_refused_session_cleanup_preserves_login_rejection() {
+async fn rejected_login_is_latched_until_credentials_rotate_without_discovery() {
     let fixture = Fixture::new().await;
     fixture.device.status.store(401, Ordering::SeqCst);
-    fixture.device.pause_cleanup.store(true, Ordering::SeqCst);
+    fixture.device.missing_token.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fixture.token(json!({})).await.status(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(fixture.device.deletes.load(Ordering::SeqCst), 0);
     fixture
-        .cancel_request_at(&fixture.device.cleanup_started)
+        .publish(std::slice::from_ref(&fixture.target), "fixture-password")
         .await;
-    fixture.device.pause_cleanup.store(false, Ordering::SeqCst);
-    fixture.device.release_cleanup.notify_one();
-    let target = fixture.provider.targets.read().await[MAC].clone();
-    fixture.device.status.store(201, Ordering::SeqCst);
+    fixture.device.missing_token.store(false, Ordering::SeqCst);
+    assert_eq!(
+        fixture.token(json!({})).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::write(fixture.socket.with_extension("json"), "{").unwrap();
     assert_eq!(
         fixture.token(json!({})).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 1);
-    let remaining = target.session.lock().await.expire_backoff();
-    assert!(remaining > Duration::from_secs(14 * 60));
+    credentials(&fixture.socket, "new-password");
     assert_eq!(fixture.token(json!({})).await.status(), StatusCode::OK);
     assert_eq!(fixture.device.creates.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn unavailable_snapshot_is_distinct_from_successful_empty_discovery() {
+    let fixture = Fixture::new().await;
+    fixture.provider.publish(&[], None).await;
+    assert_eq!(
+        fixture.list().await.json::<Value>().await.unwrap(),
+        json!({"targets":[]})
+    );
+    assert_eq!(
+        fixture.token(json!({})).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    fixture.provider.retire_all().await;
+    assert_eq!(
+        fixture.list().await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        fixture.token(json!({})).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }

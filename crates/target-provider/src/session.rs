@@ -10,10 +10,10 @@ use url::Url;
 
 use super::http::{ApiResult, ManagedTarget, Provider};
 use super::wire::SessionGrant;
+use crate::{BasicAuthCredentials, CredentialStore};
 
 const SESSIONS: &str = "/redfish/v1/SessionService/Sessions";
 const BACKOFF: Duration = Duration::from_secs(60);
-const LOGIN_REJECTED_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 pub(super) struct SessionState {
@@ -35,7 +35,6 @@ impl Provider {
     ) -> ApiResult<SessionGrant> {
         let mut state = target.session.lock().await;
         if !self.grantable(target).await
-            || target.credentials.is_none()
             || state
                 .retry_after
                 .is_some_and(|deadline| deadline > Instant::now())
@@ -45,52 +44,51 @@ impl Provider {
         let replacing = state.cached.as_ref().is_some_and(|session| {
             rejected.is_some_and(|token| token.as_bytes() == session.token.as_bytes())
         });
-        // A resource permission failure does not prove the shared session is
-        // invalid. Check the session resource rather than the often-public service.
-        let replacing = if replacing {
+        if replacing {
             let cached = state.cached.as_ref().ok_or(StatusCode::BAD_GATEWAY)?;
-            !self.session_works(cached).await?
-        } else {
-            false
-        };
-        if replacing
-            && let Some(last) = state
-                .last_replacement
-                .filter(|last| last.elapsed() < BACKOFF)
-        {
-            // The session is confirmed invalid: stop granting it, and wait for
-            // the replacement cooldown before creating another one.
-            state.retry_after = Some(last + BACKOFF);
-            if let Some(invalid) = state.cached.take() {
-                self.delete_session(target, invalid.location, Some(invalid.token))
-                    .await;
-            }
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        // Validation and cleanup can take seconds; recheck before logging in.
-        if (state.cached.is_none() || replacing) && !self.grantable(target).await {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if state.cached.is_none() || replacing {
-            // Set before I/O: cancellation and uncertain POST results must back off too.
-            state.retry_after = Some(Instant::now() + BACKOFF);
-            if replacing {
-                state.last_replacement = Some(Instant::now());
-            }
-            if let Some(previous) = state.cached.take() {
-                self.delete_session(target, previous.location, Some(previous.token))
-                    .await;
-                if !self.grantable(target).await {
+            if !self.session_works(target, cached).await? {
+                // A confirmed invalid session no longer needs a DELETE.
+                state.cached = None;
+                if let Some(last) = state
+                    .last_replacement
+                    .filter(|last| last.elapsed() < BACKOFF)
+                {
+                    state.retry_after = Some(last + BACKOFF);
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
+                state.last_replacement = Some(Instant::now());
             }
-            let session = self.create(target, &mut state).await.map_err(|status| {
+        }
+        if state.cached.is_none() {
+            let mut rejected_login = target.rejected_login.lock().await;
+            let file = target
+                .file
+                .as_deref()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let credentials = CredentialStore::load_async(file).await
+                .and_then(|store| store.resolve(target.mac, target.profile.as_deref()))
+                .map_err(|_| {
+                    tracing::warn!(target_id = %target.record.id, "BMC credentials unavailable for login");
+                    StatusCode::SERVICE_UNAVAILABLE
+                })?;
+            if rejected_login.as_ref() == Some(&credentials) || !self.grantable(target).await {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            // Uncertain POST results back off. A rejected account stays blocked
+            // until a newly resolved username or password can be used.
+            state.retry_after = Some(Instant::now() + BACKOFF);
+            let session = self.create(target, &credentials).await.map_err(|status| {
+                if status == StatusCode::UNAUTHORIZED {
+                    *rejected_login = Some(credentials);
+                    state.retry_after = None;
+                }
                 tracing::warn!(target_id = %target.record.id, %status, "BMC session creation failed");
                 StatusCode::BAD_GATEWAY
             })?;
+            *rejected_login = None;
+            drop(rejected_login);
             if !self.grantable(target).await {
-                self.delete_session(target, session.location, Some(session.token))
-                    .await;
+                self.delete_session(target, session).await;
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
             state.cached = Some(session);
@@ -112,12 +110,15 @@ impl Provider {
     pub(super) async fn retire_session(&self, target: &ManagedTarget) {
         let mut state = target.session.lock().await;
         if let Some(session) = state.cached.take() {
-            self.delete_session(target, session.location, Some(session.token))
-                .await;
+            self.delete_session(target, session).await;
         }
     }
 
-    async fn session_works(&self, session: &CachedSession) -> ApiResult<bool> {
+    async fn session_works(
+        &self,
+        target: &ManagedTarget,
+        session: &CachedSession,
+    ) -> ApiResult<bool> {
         let response = self
             .hardware
             .get(session.location.clone())
@@ -125,23 +126,25 @@ impl Provider {
             .header("Cache-Control", "no-cache, no-store")
             .send()
             .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            .map_err(|_| {
+                tracing::warn!(target_id = %target.record.id, "BMC session check failed");
+                StatusCode::BAD_GATEWAY
+            })?;
         match response.status() {
             status if status.is_success() => Ok(true),
             StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::GONE => Ok(false),
-            _ => Err(StatusCode::BAD_GATEWAY),
+            status => {
+                tracing::warn!(target_id = %target.record.id, %status, "BMC session check inconclusive");
+                Err(StatusCode::BAD_GATEWAY)
+            }
         }
     }
 
     async fn create(
         &self,
         target: &ManagedTarget,
-        state: &mut SessionState,
+        credentials: &BasicAuthCredentials,
     ) -> ApiResult<CachedSession> {
-        let credentials = target
-            .credentials
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         // Only the in-crate Redfish fixtures use plain HTTP.
         let scheme = if cfg!(test) { "http" } else { "https" };
         let bmc = &target.record.bmc;
@@ -155,8 +158,12 @@ impl Provider {
             .send()
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        // Only a same-origin session resource authorizes cleanup, including when
-        // the status or token is refused. Session response bodies are not needed.
+        let status = response.status();
+        if !status.is_success() {
+            return Err(status);
+        }
+        // Only successful responses can have created a session. Never send
+        // Basic Auth to clean up a rejected login.
         let location = response
             .headers()
             .get("Location")
@@ -167,20 +174,16 @@ impl Provider {
             .get("X-Auth-Token")
             .filter(|value| !value.is_empty() && value.to_str().is_ok())
             .cloned();
-        let status = response.status();
-        // Record the rejection before cleanup I/O, but allow delayed password
-        // rotation at the BMC to recover without another file edit or restart.
-        if status == StatusCode::UNAUTHORIZED {
-            state.retry_after = Some(Instant::now() + LOGIN_REJECTED_BACKOFF);
-        }
         if status != StatusCode::CREATED || token.is_none() || location.is_none() {
             if let Some(location) = location {
-                self.delete_session(target, location, token).await;
+                let request = self.hardware.delete(location);
+                let request = match token {
+                    Some(token) => request.header("X-Auth-Token", token),
+                    None => request.basic_auth(&credentials.username, Some(&credentials.password)),
+                };
+                self.send_delete(target, request).await;
             }
-            return Err(match status {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => status,
-                _ => StatusCode::BAD_GATEWAY,
-            });
+            return Err(StatusCode::BAD_GATEWAY);
         }
         let mut token = token.ok_or(StatusCode::BAD_GATEWAY)?;
         token.set_sensitive(true);
@@ -190,20 +193,15 @@ impl Provider {
         })
     }
 
-    async fn delete_session(
-        &self,
-        target: &ManagedTarget,
-        location: Url,
-        token: Option<HeaderValue>,
-    ) {
-        let request = self.hardware.delete(location);
-        let request = if let Some(token) = token {
-            request.header("X-Auth-Token", token)
-        } else if let Some(credentials) = &target.credentials {
-            request.basic_auth(&credentials.username, Some(&credentials.password))
-        } else {
-            return;
-        };
+    async fn delete_session(&self, target: &ManagedTarget, session: CachedSession) {
+        let request = self
+            .hardware
+            .delete(session.location)
+            .header("X-Auth-Token", session.token);
+        self.send_delete(target, request).await;
+    }
+
+    async fn send_delete(&self, target: &ManagedTarget, request: reqwest::RequestBuilder) {
         match request.send().await {
             Ok(response)
                 if response.status().is_success()

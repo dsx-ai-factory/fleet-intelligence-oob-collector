@@ -31,6 +31,7 @@ paths:
                         node_group: {type: [string, 'null']}
                         labels: {type: object, description: Shared labels merged with target labels., additionalProperties: {type: string}}
                         bmc: {$ref: '#/components/schemas/Bmc'}
+        '503': {description: No published snapshot available during startup or shutdown}
   /v1/targets/{id}/bmc/token:
     post:
       operationId: getBmcToken
@@ -42,8 +43,9 @@ paths:
         The provider checks rejected tokens with GET to the session's validated Location.
         A successful check returns the same token; 401, 404 or 410 permits replacement.
         Other validation failures preserve the token and return 502.
-        Replacements and other failed logins back off for 60 seconds. Login 401
-        backs off for 15 minutes. Account or address changes reset the cooldown.
+        Before login the provider reloads credentials. A login 401 blocks further
+        attempts with the same account credentials. Replacements and other failed
+        logins back off for 60 seconds.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
       requestBody:
@@ -70,7 +72,7 @@ paths:
         '404': {description: Unknown target}
         '409': {description: BMC connection changed. Refresh the target list.}
         '502': {description: BMC session creation failed}
-        '503': {description: Target retired, credentials unavailable or login in cooldown}
+        '503': {description: Snapshot unavailable, target retired, credentials unavailable or rejected, or login in cooldown}
         '504': {description: Waiting for a session exceeded the 20-second deadline; an in-flight login continues}
 components:
   schemas:

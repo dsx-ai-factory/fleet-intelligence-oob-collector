@@ -628,7 +628,18 @@ async fn startup_and_collection_failure_are_visible_before_retry_and_upload() {
 async fn target_api_shares_collection_snapshot_and_shutdown() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bmc = unavailable_bmc().await;
-    let config = std::env::temp_dir().join(format!("api-{}.toml", std::process::id()));
+    use std::os::unix::fs::DirBuilderExt;
+    struct TestDir(PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("api-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let dir = TestDir(dir);
+    let config = dir.0.join("test.toml");
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let credentials = config.with_extension("json");
     let socket = config.with_extension("sock");
     std::fs::write(
@@ -664,7 +675,12 @@ labels = {{ rack = "local" }}
             "0",
             "--disable-latency-probe",
         ])
-        .env("FLEETINT_SERVICE_KEY", "fixture-key")
+        .env_remove("FLEETINT_SERVICE_KEY")
+        .env(
+            "FLEETINT_BMC_HTTPS_PROXY",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        )
+        .env_remove("FLEETINT_BMC_NO_PROXY")
         .env(
             "FLEETINT_BACKEND_URL",
             format!("http://{}", backend.local_addr().unwrap()),
@@ -690,12 +706,30 @@ labels = {{ rack = "local" }}
     assert!(!socket.exists());
 
     std::fs::write(&config, &contents).unwrap();
+    // Startup validation must not replace a stale socket before reporting the missing key.
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let missing_key = timeout(Duration::from_secs(5), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!missing_key.status.success());
+    assert!(String::from_utf8_lossy(&missing_key.stderr).contains("service key is required"));
+    assert!(socket.exists());
+    std::fs::remove_file(&socket).unwrap();
+    command.env("FLEETINT_SERVICE_KEY", "fixture-key");
     let mut runtime = Runtime {
         child: command.spawn().unwrap(),
         config,
         credentials,
     };
     let (mut enrollment, _) = accept_request(&backend).await;
+    timeout(Duration::from_secs(5), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("target socket ready");
     let client = reqwest::Client::builder()
         .unix_socket(socket.as_path())
         .no_proxy()
@@ -724,6 +758,17 @@ labels = {{ rack = "local" }}
         target["bmc"],
         serde_json::json!({"ip":"127.0.0.1","port":bmc.port(),"mac":"00:11:22:33:44:55"})
     );
+    let token = client
+        .post("http://localhost/v1/targets/00:11:22:33:44:55/bmc/token")
+        .json(&serde_json::json!({}))
+        .send();
+    let (response, ()) = tokio::join!(token, async {
+        let (mut stream, request) = accept_request(&proxy).await;
+        assert!(request.starts_with(&format!("CONNECT 127.0.0.1:{} ", bmc.port())));
+        reply_status(&mut stream, 502, "").await;
+    });
+    assert_eq!(response.unwrap().status(), reqwest::StatusCode::BAD_GATEWAY);
+    drop(proxy);
     // A failed discovery must leave the last published snapshot available.
     std::fs::write(&runtime.config, "invalid = [").unwrap();
     let mut logs = BufReader::new(runtime.child.stderr.take().unwrap()).lines();

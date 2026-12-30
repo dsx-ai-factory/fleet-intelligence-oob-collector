@@ -48,7 +48,7 @@ The collector keeps whatever it could collect, and reports failures node by node
 
 - **Part of a BMC fails.** If one area, such as memory or firmware, can't be read, the rest of the node's inventory is still uploaded, and the failure is listed in `domainErrors`. Fleet Intelligence keeps its previously stored data for that area. See the [domain error contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/bmc-inventory/README.md#domain-error-contract).
 - **A request times out or the BMC is busy.** If a read times out, loses its connection, or gets `429`, `502`, `503`, or `504`, the collector sends it again after about 1 and then 2 seconds. Requests that change BMC state, such as the attestation measurement request, are sent once.
-- **A BMC rejects the password.** Every rejected login counts toward the BMC's account lockout, which also locks out other clients that share the account. After a `401 Unauthorized`, neither inventory nor attestation sends that password to the BMC again until the next cycle. The collector sends one BMC's requests one at a time, so each rejected password costs one failed login per cycle. A new password from the credentials file is still tried, and costs one more failed login if the BMC rejects it too.
+- **A BMC rejects the password.** Every rejected login counts toward the BMC's account lockout, which also locks out other clients that share the account. After a `401 Unauthorized`, neither inventory nor attestation sends that password to the BMC again until the next cycle. Inventory and attestation share this protection. The optional session API tracks login rejections separately. A new password from the credentials file is still tried, and costs one more failed login if the BMC rejects it too.
 - **A whole BMC fails.** If the BMC can't be read at all, for example because its Redfish service is down or it rejected the password, the collector holds the node back, waits five minutes, reloads the credentials file, and collects it once more. Attestation does the same for a BMC that rejected the password, or where the BMC or any GPU's evidence kept failing transiently. Only the second result is uploaded, unless it read nothing and the first read part of the node's inventory, in which case the first is kept. If neither read anything, the node is uploaded with a `targetError` and no inventory. On shutdown during the wait or the second attempt, held inventory nodes whose second attempt hasn't finished are uploaded as they were; attestation stops without uploading.
 - **An upload is partly rejected.** The collector logs whether Fleet Intelligence accepted or rejected each node, or didn't confirm it either way. One bad node doesn't hold back the rest of its batch, and later batches still run unless the collector is shutting down or can't enroll again.
 - **A nonce request fails.** That BMC's attestation is skipped until the next cycle. Skipped BMCs are logged and counted.
@@ -80,7 +80,7 @@ bmc-collector run --config config.toml --backend-url https://api.example.com \
   --server-mode unix
 ```
 
-Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Unix mode listens on `/run/fleetint/targets.sock` unless you set `--server-socket`. Create the socket’s parent directory and arrange shared group access for the collector and NICo health. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
+Set `FLEETINT_SERVICE_KEY` for collection. The API is disabled by default. Unix mode listens on `/run/fleetint/targets.sock` unless you set `--server-socket`. Use a dedicated parent directory owned by the collector, with group access for NICo health and mode `0750`. This limits access while the collector binds the socket and sets its permissions. The socket has mode `0660`; its permissions control API access. Startup removes a stale socket, and shutdown removes the owned socket. An active listener or a non-socket file is preserved and causes startup to fail. Collection and serving share shutdown handling.
 
 | Route | Request and response |
 | --- | --- |
@@ -99,7 +99,7 @@ Discovery publishes a snapshot at startup and at the start of each subsequent co
 
 ### Session tokens and recovery
 
-Session requests use a separate BMC client outside the collector’s per-BMC concurrency and rate limits. The client verifies BMC certificates unless you pass `--insecure-tls`. Keep tokens out of logs and persistent storage. Sessions have no periodic renewal or keepalive.
+Session requests honor the same BMC forward proxy and bypass settings as inventory and attestation. They use a separate client outside the collector’s per-BMC concurrency and rate limits. The client verifies BMC certificates unless you pass `--insecure-tls`. Keep tokens out of logs and persistent storage. Sessions have no periodic renewal or keepalive.
 
 | What you see | What to do |
 | --- | --- |
@@ -107,11 +107,12 @@ Session requests use a separate BMC client outside the collector’s per-BMC con
 | A BMC returns `401` for a resource request | Send the token as `rejected_token`. The provider checks the session and returns the same token if it still works. |
 | A BMC returns `403` | Check the account’s permissions for that resource. |
 | Session verification returns `502` | Check BMC connectivity and the provider logs. An inconclusive check preserves the session. |
+| Either endpoint returns `503` during shutdown | Keep existing clients and retry discovery after the collector restarts. A successful empty list means discovery found no targets. |
 | The target list still shows old devices | Check the collection interval and the latest collection cycle logs for discovery or credential-file errors. |
 | One target’s token request returns `503` | Check its credential profile and recent login failures. If a profile disappears after startup, the target stays visible but token requests fail until discovery publishes valid credentials. |
 | A token request returns `504` | The 20-second wait expired. A login already in progress can still finish. |
 
-After a BMC login returns `401`, the provider waits 15 minutes before retrying. Other login failures trigger a 60-second wait. The provider replaces a rejected session at most once per minute. If the replacement also proves invalid, requests return `503` for the rest of that minute.
+The provider reads the credentials file before creating a session. After a BMC login returns `401`, the provider blocks further logins with that username and password for the same BMC. A later token request can use changed credentials without waiting for the next collection cycle. The block is held in memory and ends if the target is removed or the collector restarts. Other login failures trigger a 60-second wait. The provider replaces a rejected session at most once per minute. If the replacement also proves invalid, requests return `503` for the rest of that minute.
 
 On graceful shutdown, the provider stops issuing tokens and allows up to 10 seconds in total to finish requests and delete BMC sessions. If cleanup times out, remaining sessions may persist until the BMC expires them.
 

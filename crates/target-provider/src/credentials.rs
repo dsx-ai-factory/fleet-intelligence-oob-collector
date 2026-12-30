@@ -45,6 +45,7 @@ struct CredentialFile {
 /// One validated credential snapshot. Reload the file to observe rotated secrets.
 /// Values are deliberately excluded from Debug and serialization.
 pub struct CredentialStore {
+    pub(crate) path: PathBuf,
     profiles: BTreeMap<String, CredentialFields>,
     overrides: BTreeMap<String, CredentialFields>,
 }
@@ -91,6 +92,7 @@ impl CredentialStore {
             }
         }
         Ok(Self {
+            path: path.to_owned(),
             profiles: credentials.profiles,
             overrides: normalized,
         })
