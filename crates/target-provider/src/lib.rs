@@ -12,6 +12,16 @@ use std::error::Error;
 
 use async_trait::async_trait;
 
+mod http;
+mod session;
+mod session_client;
+pub use session_client::{SessionAuth, SessionClient, SessionError, SessionRequest};
+pub mod snapshot;
+mod wire;
+
+pub use http::Provider;
+pub use snapshot::{RuntimeTargets, TargetDefaults};
+
 pub mod credentials;
 pub mod models;
 pub mod nico_source;

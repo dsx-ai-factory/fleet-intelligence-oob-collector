@@ -207,6 +207,8 @@ Then [install the collector](installation.md#install) and [verify collection](in
 
 ## Rotation and ownership
 
+When NICo health uses the optional Unix socket API, the collector manages BMC sessions. It reads the credentials file before each new login. A password rejection in inventory, attestation or the session API blocks the same credentials on that BMC for the rest of the cycle. A token rejection leaves password access unchanged. After a session login returns `401`, subsequent token requests skip the rejected credentials until the username or password changes. A valid cached session can continue working across a password change.
+
 To rotate a BMC password or service key, replace it where it was issued, then update the credentials used by your deployment. On Linux hosts, update the protected files described in [host configuration](host-configuration.md#configuration-files-and-permissions) and retain their ownership and permissions. In Kubernetes, update the secrets manager or Secret; an operator syncs the new value on its next refresh (`refreshAfter` for VSO, `refreshInterval` for ESO).
 
 What happens next depends on what changed:

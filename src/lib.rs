@@ -15,6 +15,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod backend;
+mod target_server;
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -46,7 +47,9 @@ use bmc_inventory::sink::{
     InventorySink, JsonSink, NicoHealthConfig, OtelGatewayConfig, RuntimeConfig, TableSink,
 };
 use bmc_inventory::source::{InventorySource, LatencyProbe, RedfishSource, TcpProbeConfig};
+use futures::FutureExt;
 use futures::stream::{self, Stream, StreamExt};
+use target_server::TargetServer;
 use tokio::sync::watch;
 
 use backend::{
@@ -90,6 +93,8 @@ pub struct InventoryOptions {
 
 #[derive(Clone, Debug)]
 pub struct RuntimeOptions {
+    /// Unix socket for the local target API. None disables serving.
+    pub target_socket: Option<std::path::PathBuf>,
     pub inventory: InventoryOptions,
     pub backend_url: Option<String>,
     pub service_key: Option<String>,
@@ -267,39 +272,58 @@ async fn shutdown_signal() -> io::Result<()> {
 }
 
 pub async fn run_runtime(options: RuntimeOptions) -> Result<(), Box<dyn Error>> {
-    let (sender, receiver) = watch::channel(false);
-    let runtime = run_runtime_until_shutdown(options, Shutdown(receiver));
-    tokio::pin!(runtime);
-    tokio::select! {
-        biased;
-        signal = shutdown_signal() => {
-            signal?;
-            tracing::info!("shutdown requested; stopping collection and draining inventory uploads");
-            sender.send_replace(true);
-            runtime.await
-        }
-        result = &mut runtime => result,
-    }
-}
-
-async fn run_runtime_until_shutdown(
-    mut options: RuntimeOptions,
-    mut shutdown: Shutdown,
-) -> Result<(), Box<dyn Error>> {
     tracing::info!(
         version = %bmc_inventory::COLLECTOR_VERSION,
         "starting OOB collector"
     );
     let collector_config = options.collector_config_from_env(|name| std::env::var(name))?;
-    let target_config = tokio::select! {
+    let signal = shutdown_signal();
+    tokio::pin!(signal);
+    let dispatcher = Arc::new(start_dispatcher(&options.inventory, &[])?);
+    let api = TargetServer::new(&options, dispatcher)?;
+    let initial = tokio::select! {
         biased;
-        () = shutdown.wait() => return Ok(()),
-        config = config::load_config_async(&options.inventory.config) => config?,
+        result = &mut signal => return Ok(result?),
+        config = api.discover(&options.inventory.config) => config?,
     };
-    let dispatcher = Arc::new(start_dispatcher(
-        &options.inventory,
-        &target_config.targets,
-    )?);
+    let (stop, receiver) = watch::channel(false);
+    let shutdown = Shutdown(receiver);
+    let collection =
+        run_runtime_until_shutdown(options, collector_config, &api, initial, shutdown.clone());
+    // Poll collection first so startup checks precede binding the socket.
+    // Either service exiting stops its peer. Always drain both before returning.
+    let services = async {
+        let stop_peer = |_: &Result<(), Box<dyn Error>>| {
+            stop.send_replace(true);
+        };
+        let (runtime, server) = tokio::join!(biased;
+            collection.inspect(stop_peer),
+            api.serve(shutdown).inspect(stop_peer),
+        );
+        runtime.and(server)
+    };
+    tokio::pin!(services);
+    tokio::select! {
+        biased;
+        result = &mut signal => {
+            stop.send_replace(true);
+            tracing::info!("shutdown requested; draining inventory uploads");
+            let drained = services.await;
+            result?;
+            drained
+        }
+        result = &mut services => result,
+    }
+}
+
+async fn run_runtime_until_shutdown(
+    mut options: RuntimeOptions,
+    collector_config: CollectorConfig,
+    api: &TargetServer,
+    target_config: config::CollectorConfig,
+    mut shutdown: Shutdown,
+) -> Result<(), Box<dyn Error>> {
+    let dispatcher = &api.dispatcher;
     let backend_url = required_backend_option(options.backend_url.take(), "backend URL")?;
     let endpoints = BackendEndpoints::resolve(&backend_url)?;
     let service_key = required_backend_option(options.service_key.take(), "service key")?;
@@ -331,7 +355,7 @@ async fn run_runtime_until_shutdown(
                 None => tokio::select! {
                     biased;
                     () = shutdown.wait() => return Ok(()),
-                    config = config::load_config_async(&options.inventory.config) => config?,
+                    config = api.discover(&options.inventory.config) => config?,
                 },
             };
             run_collection_cycle(
@@ -339,7 +363,7 @@ async fn run_runtime_until_shutdown(
                 &collector_config,
                 &endpoints,
                 &mut session,
-                Arc::clone(&dispatcher),
+                Arc::clone(dispatcher),
                 target_config,
                 shutdown.clone(),
             )
@@ -391,9 +415,6 @@ async fn run_collection_cycle(
     let collector_config = collector_config
         .clone()
         .with_nico_health_settings(nico_health);
-    dispatcher.sync_endpoints(targets.iter().map(|target| target.mac.to_string()))?;
-    // Each cycle reloads credentials, so give every BMC one fresh attempt.
-    dispatcher.clear_credential_rejections();
     let attestation_targets = build_attestation_targets(&targets);
     match collect_and_upload_inventory(
         options.inventory.clone(),
@@ -1972,6 +1993,7 @@ mod tests {
 
     fn reporting_options() -> RuntimeOptions {
         RuntimeOptions {
+            target_socket: None,
             inventory: InventoryOptions {
                 config: "unused-targets.toml".to_string(),
                 insecure_tls: false,
@@ -2213,7 +2235,7 @@ mod tests {
     /// answering every other authenticated request with 404, or never when
     /// `good_hangs`. Returns its port and the number of requests it rejected
     /// with 401.
-    async fn spawn_bmc_accepting_good_password(
+    pub(super) async fn spawn_bmc_accepting_good_password(
         good_hangs: bool,
     ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};

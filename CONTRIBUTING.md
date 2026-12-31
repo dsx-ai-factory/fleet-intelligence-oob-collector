@@ -139,7 +139,7 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | --- | --- |
 | `discover` | Lists devices without reading BMC passwords or querying hardware. Each JSON array entry has a `bmc` object with `ip`, `port`, `mac`, and `credentials_profile`. |
 | `inventory` | Collects once and prints a table. Add `--format json` for JSON or `--detail` for more columns. |
-| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. |
+| `run` | Enrolls with Fleet Intelligence, then collects and uploads inventory and attestation on a schedule. Add `--server-mode unix` to serve the [target API](docs/architecture.md#http-target-provider) concurrently. |
 | `render-nico-config --output nico.toml` | Generates NICo configuration that references the credentials file without copying passwords. The Helm chart runs it in NICo's init container. |
 | `diagnose --bmc-mac <MAC>` | Reads the named BMCs once without uploading and prints a JSON report of their inventory and Redfish requests. See [Collect diagnostics for a BMC](docs/installation.md#collect-diagnostics-for-a-bmc). |
 | `diagnose --bmc-mac <MAC> --attestation` | Runs the Redfish attestation evidence collection check and prints a local JSON report. See [Check attestation evidence collection](docs/installation.md#check-attestation-evidence-collection). |
@@ -165,6 +165,15 @@ The executable is `bmc-collector`. Add `--help` to any command to list its optio
 | `FLEETINT_SERVICE_KEY` or `--service-key` | Service key for Fleet Intelligence with the **Enroll Machines** scope. Prefer the environment variable. |
 | `--interval-seconds` | Wait time after a cycle ends before the next starts. Defaults to `86400`; `0` is treated as one second. |
 
+Target serving is opt-in and accepts these `run` options. These settings currently have no environment variables or Helm values.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--server-mode` | `none` | `none` or `unix`. |
+| `--server-socket` | `/run/fleetint/targets.sock` in Unix mode | Unix socket with mode `0660`; its parent directory must exist. Rejected unless `--server-mode unix`. |
+
+Session requests use `--insecure-tls` like collection, use their own BMC client, and bypass inventory/attestation per-BMC request limits.
+
 `RUST_LOG` sets the log level and defaults to `info`.
 
 `render-nico-config` also accepts `--otlp-endpoint` (default `http://localhost:4317`), `--metrics-endpoint` (default `0.0.0.0:9009`), `--resource-status-firmware-poll-interval-seconds` (default `1800`), and `--disable-resource-status-collection`. The generated configuration omits `metrics.prefix` so NICo uses its own default. These options only configure NICo; they don't start a gateway. The interval controls FirmwareInventory status; System and Chassis use NICo's discovery cadence, and Manager uses NICo's manager cadence.
@@ -185,7 +194,7 @@ These notes describe how the collector works internally. Read them before changi
 | `crates/backend-client` | Backend URL validation, HTTP policy, enrollment transport, and typed HTTP errors |
 | `crates/http-proxy` | Independent backend, BMC, and target-source proxy environment settings; no workspace crate dependencies |
 | `crates/bmc-dispatch` | Shared per-BMC concurrency, rate limiting, and fair scheduling |
-| `crates/target-provider` | Target discovery, source configuration, credential-file loading and Basic Auth resolution; shares only the HTTP proxy policy with other workspace crates |
+| `crates/target-provider` | Target discovery, source configuration, credential-file loading, Basic Auth resolution, HTTP discovery and Redfish session tokens; shares only the HTTP proxy policy with other workspace crates |
 | `crates/bmc-inventory` | Collector configuration, provider integration, NICo health rendering, Redfish inventory collection, mapping, and output |
 | `crates/bmc-attestation` | Nonce retrieval, GPU evidence collection, and upload |
 
@@ -195,7 +204,13 @@ These notes describe how the collector works internally. Read them before changi
 
 **Target discovery.** `target_provider::TargetSource` returns a complete, credential-free `TargetSnapshot` or an error. Each `Target` describes a device and owns a `BmcEndpoint` with the connection details and credential profile reference. `Target::id()` returns the BMC MAC for device identity. Static and NICo REST sources handle their own field mapping, scope validation, authentication, lifecycle filtering, and pagination. Both use the shared discovery validator for device fields and conflicts. A record that fails a field check still contributes its usable MAC and address to conflict detection. The provider owns `StaticTargetConfig` and `NicoRestConfig`. The collector owns the enclosing TOML document, proxy settings, and reload policy.
 
-**Collection targets.** `bmc_inventory::config::TargetConfig` applies placement defaults, validates labels, adds generated labels, and rejects empty or duplicate-MAC listings. It resolves static credentials through `CredentialStore` and builds `bmc_inventory::config::ResolvedTarget` records for inventory. The runtime derives attestation inputs from the same records. NICo targets use the authenticated proxy. The `discover` command stops after applying placement defaults and serializes the devices before credential resolution.
+**Collection targets.** `target_provider::RuntimeTargets::discover` rejects empty or duplicate-MAC listings, applies placement defaults, and validates merged user labels. The runtime attaches the cycle’s credential store and publishes the snapshot to the optional Unix API before collection resolves individual profiles. `bmc_inventory::config::TargetConfig::resolve` consumes that same snapshot, resolves static credentials through `CredentialStore`, and adds generated labels to the inventory’s `ResolvedTarget` records. The runtime derives attestation inputs from the same records. NICo targets use the authenticated proxy. The `discover` command stops after applying placement defaults and serializes the devices before credential resolution.
+
+**Target API sessions.** The collector injects a `SessionClient` for each BMC. Its session queue shares rate, concurrency and password rejection limits with inventory and attestation. Only login and Basic Auth cleanup can record a password rejection. Token checks and token logout still run when a password is blocked. A retiring binding holds its queue through logout. The dispatcher prunes unused queues at the next discovery.
+
+A binding shares its session across label changes and temporarily unresolved profiles. While a profile is unresolved, the provider blocks grants and never logs in with the previous password. Restoring the same account allows reuse. Account or address changes retire the old binding and reset its cooldown. The provider reloads credentials before each login and suppresses further attempts with the same credentials after a login `401`. Discovery compares the resolved account with the credentials used for login, including rotations between publications. Concurrent reports of a rejected token share the verification result and any replacement. Up to 32 requests per BMC can wait for a token. The collector admits up to 32 pending logins across all BMCs. Only the login POST and its cleanup can outlive a cancelled request. Only a `GET` to the validated session location returning `401`, `404`, or `410` confirms invalidation.
+
+On shutdown the provider invalidates all bindings before waiting for session locks. A login that finishes after invalidation deletes its session without granting a token. Cached session deletion runs concurrently with the HTTP drain under one deadline.
 
 **NICo site scope.** Optional `target_source.site_id` (Helm `targetSource.siteId`) selects a single site: fetch its details for placement, filter every machine page by `siteId`, and reject any mismatched machine before eligibility filtering. Missing or forbidden site details fail discovery. Without an explicit site, list visible sites for placement and machines at organization scope, then reject more than one distinct machine `siteId`, listing bounded safe site IDs and directing the operator to select one site. The site check covers all listed machines, including records later skipped for invalid metadata or decommissioning. Empty usable snapshots remain errors.
 

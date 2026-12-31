@@ -30,6 +30,38 @@ use fleet_intelligence_oob::{
     run_runtime,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ServerMode {
+    None,
+    Unix,
+}
+
+const DEFAULT_TARGET_SOCKET: &str = "/run/fleetint/targets.sock";
+
+#[derive(Debug, Args)]
+struct ServerArgs {
+    /// Target API listener; disabled unless explicitly enabled.
+    #[arg(long = "server-mode", value_enum, default_value = "none")]
+    mode: ServerMode,
+    #[arg(
+        long = "server-socket",
+        help = format!("Unix socket path for the target API (default {DEFAULT_TARGET_SOCKET} in Unix mode)")
+    )]
+    socket: Option<std::path::PathBuf>,
+}
+
+impl ServerArgs {
+    fn into_socket(self) -> Result<Option<std::path::PathBuf>, &'static str> {
+        match (self.mode, self.socket) {
+            (ServerMode::None, None) => Ok(None),
+            (ServerMode::None, Some(_)) => Err("--server-socket requires --server-mode unix"),
+            (ServerMode::Unix, path) => {
+                Ok(Some(path.unwrap_or_else(|| DEFAULT_TARGET_SOCKET.into())))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "fleet-intelligence-oob", version = bmc_inventory::COLLECTOR_VERSION)]
 #[command(about = "Fleet Intelligence out-of-band collector")]
@@ -136,6 +168,9 @@ struct DiagnoseArgs {
 
 #[derive(Debug, Parser)]
 struct RuntimeArgs {
+    #[command(flatten)]
+    server: ServerArgs,
+
     #[command(flatten)]
     collector: CollectorArgs,
 
@@ -256,6 +291,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 target_retry_delay: (args.target_retry_delay_seconds > 0)
                     .then(|| std::time::Duration::from_secs(args.target_retry_delay_seconds)),
                 log_level,
+                target_socket: args.server.into_socket()?,
             })
             .await?
         }
@@ -295,4 +331,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+
+    #[test]
+    fn unix_socket_is_opt_in() {
+        let socket = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["bmc-collector", "run"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Command::Run(args) = cli.command else {
+                unreachable!()
+            };
+            args.server.into_socket()
+        };
+        assert_eq!(socket(&[]).unwrap(), None);
+        assert!(socket(&["--server-socket", "/tmp/targets.sock"]).is_err());
+        assert_eq!(
+            socket(&["--server-mode", "unix"]).unwrap(),
+            Some(DEFAULT_TARGET_SOCKET.into())
+        );
+    }
 }

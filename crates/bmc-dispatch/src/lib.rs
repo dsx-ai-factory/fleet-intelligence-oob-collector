@@ -154,10 +154,10 @@ impl Dispatcher {
                 )));
             }
 
-            let (endpoint, inventory_queue, attestation_queue) = build_endpoint(endpoint_config);
+            let (endpoint, queues) = build_endpoint(endpoint_config);
             let child_id = root.add_child(endpoint);
             child_ids.insert(endpoint_id.clone(), child_id);
-            pending_gates.insert(endpoint_id, (inventory_queue, attestation_queue));
+            pending_gates.insert(endpoint_id, queues);
         }
 
         let mut runtime = Runtime::new(
@@ -201,14 +201,9 @@ impl Dispatcher {
 
         let gates = pending_gates
             .into_iter()
-            .map(|(id, (inventory, attestation))| {
-                let gates = EndpointGates::new(
-                    &id,
-                    inventory,
-                    attestation,
-                    endpoint_config.queue_capacity,
-                    &lifecycle,
-                );
+            .map(|(id, queues)| {
+                let gates =
+                    EndpointGates::new(&id, queues, endpoint_config.queue_capacity, &lifecycle);
                 (id, gates)
             })
             .collect();
@@ -228,6 +223,7 @@ impl Dispatcher {
             .ok()?
             .gates
             .get(endpoint_id)
+            .filter(|gates| gates.active)
             .map(|gates| gates.inventory.clone())
     }
 
@@ -239,13 +235,24 @@ impl Dispatcher {
             .ok()?
             .gates
             .get(endpoint_id)
+            .filter(|gates| gates.active)
             .map(|gates| gates.attestation.clone())
     }
 
-    /// Make the dispatcher endpoint set match the supplied identifiers.
-    ///
-    /// Call this between collection cycles, when no request gates from the
-    /// previous endpoint set are still in use.
+    /// Hold the session queue while an endpoint is published or logging out.
+    #[must_use]
+    pub fn session_gate(&self, endpoint_id: &str) -> Option<Arc<RequestGate>> {
+        self.registry
+            .lock()
+            .ok()?
+            .gates
+            .get(endpoint_id)
+            .filter(|gates| gates.active)
+            .map(|gates| gates.session.clone())
+    }
+
+    /// Synchronize between collection cycles. A removed endpoint stays scheduled
+    /// for outstanding session clients only, until the next sync after logout.
     pub fn sync_endpoints(
         &self,
         endpoint_ids: impl IntoIterator<Item = String>,
@@ -266,15 +273,18 @@ impl Dispatcher {
         let removals = registry
             .child_ids
             .iter()
-            .filter(|(id, _)| !desired.contains(*id))
+            .filter(|(id, _)| {
+                !desired.contains(*id) && Arc::strong_count(&registry.gates[*id].session) == 1
+            })
             .map(|(id, child_id)| (id.clone(), *child_id))
             .collect::<Vec<_>>();
         let additions = desired
-            .into_iter()
-            .filter(|id| !registry.child_ids.contains_key(id))
+            .iter()
+            .filter(|id| !registry.child_ids.contains_key(*id))
+            .cloned()
             .map(|id| {
-                let (endpoint, inventory, attestation) = build_endpoint(self.endpoint_config);
-                (id, endpoint, inventory, attestation)
+                let (endpoint, queues) = build_endpoint(self.endpoint_config);
+                (id, endpoint, queues)
             })
             .collect::<Vec<_>>();
 
@@ -291,9 +301,9 @@ impl Dispatcher {
                 }
                 Ok(additions
                     .into_iter()
-                    .map(|(id, endpoint, inventory, attestation)| {
+                    .map(|(id, endpoint, queues)| {
                         let child_id = root.add_child(endpoint);
-                        (id, child_id, inventory, attestation)
+                        (id, child_id, queues)
                     })
                     .collect::<Vec<_>>())
             })
@@ -303,11 +313,13 @@ impl Dispatcher {
             registry.child_ids.remove(&id);
             registry.gates.remove(&id);
         }
-        for (id, child_id, inventory, attestation) in changes {
+        for (id, gates) in &mut registry.gates {
+            gates.active = desired.contains(id);
+        }
+        for (id, child_id, queues) in changes {
             let gates = EndpointGates::new(
                 &id,
-                inventory,
-                attestation,
+                queues,
                 self.endpoint_config.queue_capacity,
                 &self.lifecycle,
             );
@@ -345,6 +357,8 @@ impl Dispatcher {
 }
 
 struct EndpointGates {
+    active: bool,
+    session: Arc<RequestGate>,
     inventory: RequestGate,
     attestation: RequestGate,
     credentials: Arc<CredentialLatch>,
@@ -353,8 +367,7 @@ struct EndpointGates {
 impl EndpointGates {
     fn new(
         endpoint_id: &str,
-        inventory: Queue,
-        attestation: Queue,
+        [inventory, attestation, session]: [Queue; 3],
         capacity: usize,
         lifecycle: &Arc<DispatcherLifecycle>,
     ) -> Self {
@@ -370,6 +383,8 @@ impl EndpointGates {
             credentials: Arc::clone(&credentials),
         };
         Self {
+            active: true,
+            session: Arc::new(make_gate(session)),
             inventory: make_gate(inventory),
             attestation: make_gate(attestation),
             credentials,
@@ -593,12 +608,12 @@ fn classify_bmc_error<E: BmcError>(error: &E) -> FailureKind {
     }
 }
 
-fn build_endpoint(config: EndpointConfig) -> (Endpoint, Queue, Queue) {
-    let inventory_queue = Arc::new(Mutex::new(VecDeque::new()));
-    let attestation_queue = Arc::new(Mutex::new(VecDeque::new()));
+fn build_endpoint(config: EndpointConfig) -> (Endpoint, [Queue; 3]) {
+    let queues: [Queue; 3] = Default::default();
     let mut workflows = WorkflowQueues::new();
-    workflows.add_child(QueueLeaf::new(Arc::clone(&inventory_queue)));
-    workflows.add_child(QueueLeaf::new(Arc::clone(&attestation_queue)));
+    for queue in &queues {
+        workflows.add_child(QueueLeaf::new(Arc::clone(queue)));
+    }
 
     let costed = FixedCost::new(CostUnits::new(1), workflows);
     let rate_limited = TokenBucket::new(
@@ -612,8 +627,7 @@ fn build_endpoint(config: EndpointConfig) -> (Endpoint, Queue, Queue) {
     );
     (
         BoundedConcurrency::new(config.max_in_flight, rate_limited),
-        inventory_queue,
-        attestation_queue,
+        queues,
     )
 }
 
@@ -1520,10 +1534,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keeps_inventory_and_attestation_queues_independent() {
+    async fn provides_gates_for_all_workflows() {
         let dispatcher = Dispatcher::start(config(), ["bmc-1".to_string()]).expect("dispatcher");
         assert!(dispatcher.inventory_gate("bmc-1").is_some());
         assert!(dispatcher.attestation_gate("bmc-1").is_some());
+        assert!(dispatcher.session_gate("bmc-1").is_some());
         assert!(dispatcher.inventory_gate("missing").is_none());
     }
 
@@ -1554,8 +1569,10 @@ mod tests {
 
         let inventory_task = run(inventory);
         let attestation_task = run(attestation);
+        let session_task = run((*dispatcher.session_gate("bmc-1").unwrap()).clone());
         inventory_task.await.expect("task").expect("inventory");
         attestation_task.await.expect("task").expect("attestation");
+        session_task.await.expect("task").expect("session");
         assert_eq!(peak.load(Ordering::SeqCst), 1);
     }
 
@@ -1615,6 +1632,26 @@ mod tests {
         let _ = release_tx.send(());
         first.await.expect("first task").expect("first request");
         second.await.expect("second task").expect("second request");
+    }
+
+    #[tokio::test]
+    async fn retired_session_can_log_out_before_its_queue_is_pruned() {
+        let dispatcher = Dispatcher::start(config(), []).unwrap();
+        dispatcher.sync_endpoints(["bmc".into()]).unwrap();
+        let session = dispatcher.session_gate("bmc").unwrap();
+        dispatcher.sync_endpoints([]).unwrap();
+        assert!(dispatcher.session_gate("bmc").is_none());
+        assert!(dispatcher.inventory_gate("bmc").is_none());
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            session.execute(async { Ok::<_, Infallible>(()) }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(session);
+        dispatcher.sync_endpoints([]).unwrap();
+        assert!(dispatcher.registry.lock().unwrap().child_ids.is_empty());
     }
 
     #[tokio::test]
